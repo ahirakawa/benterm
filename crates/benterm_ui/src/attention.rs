@@ -4,17 +4,25 @@
 //!
 //! The user looks at a pane when the window is active and the pane is
 //! the focused one of the selected tab of the selected workspace.
+//!
+//! The `[attention.*]` sections of the config choose, for each state of
+//! an agent, whether it marks, notifies, counts in the Dock badge and
+//! plays a sound.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use benterm_agent::{AgentState, WaitReason, builtin};
+use benterm_config::{Alerts, AttentionState};
 use benterm_layout::{PaneId, TabId, WorkspaceId};
 use benterm_terminal::Notification;
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{App, Context, SystemNotification, Task, Window};
+use objc2::runtime::{AnyObject, Bool};
+use objc2::{class, msg_send};
+use objc2_foundation::NSString;
 
 use crate::{APP_NAME, AgentFeed, AgentNews, BentermWindow, MainView};
 
@@ -55,15 +63,33 @@ pub struct Attention {
     notified: HashMap<PaneId, SystemTime>,
 }
 
+/// What to do for an event besides its mark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fired {
+    pub notification: bool,
+    pub sound: bool,
+}
+
 impl Attention {
-    /// Takes an event. Returns whether to post a notification for it.
-    ///
-    /// The pane the user looks at is not marked and not notified.
+    /// Takes an event that marks and notifies. Returns whether to post a
+    /// notification for it.
     pub fn take(&mut self, event: &AttentionEvent) -> bool {
+        self.take_with(event, Alerts::default()).notification
+    }
+
+    /// Takes an event that does what `alerts` choose. Returns what to do
+    /// for it besides the mark.
+    ///
+    /// The pane the user looks at is not marked, not notified and plays
+    /// no sound. An event soon after an earlier one of its pane neither
+    /// notifies nor plays a sound, also when the earlier one did neither.
+    pub fn take_with(&mut self, event: &AttentionEvent, alerts: Alerts) -> Fired {
         if self.viewing == Some(event.pane) {
-            return false;
+            return Fired::default();
         }
-        self.marked.insert(event.pane);
+        if alerts.mark {
+            self.marked.insert(event.pane);
+        }
         let repeated = self.notified.get(&event.pane).is_some_and(|last| {
             event
                 .at
@@ -71,10 +97,13 @@ impl Attention {
                 .is_ok_and(|since| since < REPEAT_WINDOW)
         });
         if repeated {
-            return false;
+            return Fired::default();
         }
         self.notified.insert(event.pane, event.at);
-        true
+        Fired {
+            notification: alerts.notification,
+            sound: alerts.sound,
+        }
     }
 
     /// The user now looks at `pane`, or at none. Returns whether a mark
@@ -107,19 +136,67 @@ impl Attention {
     }
 }
 
-/// Posts the notifications of a window. The app posts with GPUI; a test
-/// puts in one that keeps them.
+/// Posts the notifications of a window, shows its Dock badge and plays
+/// its sounds. The app does so through macOS; a test puts in one that
+/// keeps them.
 pub trait Notifier {
     fn show(&self, notification: SystemNotification, cx: &mut App);
+
+    /// Shows `count` on the Dock icon, or nothing for 0.
+    fn set_badge(&self, _count: usize, _cx: &mut App) {}
+
+    fn play_sound(&self, _cx: &mut App) {}
 }
 
 /// Posts with GPUI, which asks macOS for permission before the first one
 /// and posts nothing outside an app bundle, such as under `cargo run`.
+/// The badge and the sound are left out there too.
 pub struct SystemNotifier;
+
+/// The macOS sound the app plays, one of those in /System/Library/Sounds.
+const SOUND: &str = "Glass";
 
 impl Notifier for SystemNotifier {
     fn show(&self, notification: SystemNotification, cx: &mut App) {
         cx.show_system_notification(notification);
+    }
+
+    fn set_badge(&self, count: usize, _: &mut App) {
+        if !in_app_bundle() {
+            return;
+        }
+        let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let tile: *mut AnyObject = msg_send![app, dockTile];
+            let _: () = msg_send![tile, setBadgeLabel: label.as_deref()];
+        }
+    }
+
+    fn play_sound(&self, _: &mut App) {
+        if !in_app_bundle() {
+            return;
+        }
+        let name = NSString::from_str(SOUND);
+        unsafe {
+            let sound: *mut AnyObject = msg_send![class!(NSSound), soundNamed: &*name];
+            if !sound.is_null() {
+                let _: Bool = msg_send![sound, play];
+            }
+        }
+    }
+}
+
+/// Whether the app runs as an app bundle with an identifier, as GPUI
+/// needs to post a notification.
+fn in_app_bundle() -> bool {
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        if bundle.is_null() {
+            return false;
+        }
+        let id: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+        !id.is_null()
     }
 }
 
@@ -130,6 +207,11 @@ pub(crate) struct WindowAttention {
     /// The notifications in a corner of the window, shown whether or not
     /// macOS shows the ones `notifier` posts.
     pub(crate) toasts: crate::toast::WindowToasts,
+    /// The state of each agent that waits, failed or finished, for the
+    /// Dock badge.
+    states: HashMap<PaneId, AttentionState>,
+    /// The number the Dock badge shows, 0 for none.
+    badge: usize,
     /// Hands the agent news to the window outside the update it came in.
     _agents: Option<Task<()>>,
 }
@@ -140,6 +222,8 @@ impl Default for WindowAttention {
             rules: Attention::default(),
             notifier: Rc::new(SystemNotifier),
             toasts: Default::default(),
+            states: HashMap::new(),
+            badge: 0,
             _agents: None,
         }
     }
@@ -228,6 +312,7 @@ impl BentermWindow {
         self.attention._agents = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some((pane, news, at)) = news.next().await {
                 let taken = this.update_in(cx, |this, window, cx| {
+                    this.note_session_state(pane, news, at);
                     this.take_agent_news(pane, news, at, window, cx);
                     // After the marks, which the session list reads.
                     this.session_news(pane, window, cx);
@@ -254,6 +339,8 @@ impl BentermWindow {
                 if self.attention.rules.forget(pane) {
                     self.show_marks(cx);
                 }
+                self.attention.states.remove(&pane);
+                self.show_badge(cx);
                 return;
             }
         };
@@ -261,21 +348,54 @@ impl BentermWindow {
         // 7501) is shown with it and asks for no attention: at rest it
         // has finished no turn.
         if status.agent.is_none() {
+            self.attention.states.remove(&pane);
+            self.show_badge(cx);
             return;
         }
-        let kind = match status.state {
+        let (kind, state) = match status.state {
             // A turn that failed leaves the agent at its prompt and the
             // next step to the user, like one that went well.
-            AgentState::Done | AgentState::Error => AttentionKind::Done {
-                agent: status.agent,
-            },
-            AgentState::Waiting(reason) => AttentionKind::Waiting {
-                agent: status.agent,
-                reason,
-            },
-            AgentState::Working | AgentState::Unknown => return,
+            AgentState::Done => (
+                AttentionKind::Done {
+                    agent: status.agent,
+                },
+                AttentionState::Done,
+            ),
+            AgentState::Error => (
+                AttentionKind::Done {
+                    agent: status.agent,
+                },
+                AttentionState::Error,
+            ),
+            AgentState::Waiting(reason) => (
+                AttentionKind::Waiting {
+                    agent: status.agent,
+                    reason,
+                },
+                AttentionState::Waiting,
+            ),
+            AgentState::Working | AgentState::Unknown => {
+                self.attention.states.remove(&pane);
+                self.show_badge(cx);
+                return;
+            }
         };
-        self.take_attention(AttentionEvent { pane, kind, at }, window, cx);
+        self.attention.states.insert(pane, state);
+        self.show_badge(cx);
+        let alerts = self.settings.attention().of(state);
+        self.take_attention(AttentionEvent { pane, kind, at }, alerts, window, cx);
+    }
+
+    /// Shows on the Dock icon how many agents are in a state that counts
+    /// in it, when the number changed.
+    pub(crate) fn show_badge(&mut self, cx: &mut Context<Self>) {
+        let states = self.attention.states.values().copied();
+        let count = self.settings.attention().badge_count(states);
+        if count != self.attention.badge {
+            self.attention.badge = count;
+            let notifier = self.attention.notifier.clone();
+            notifier.set_badge(count, cx);
+        }
     }
 
     /// Takes a notification the program of a pane asked for.
@@ -291,24 +411,31 @@ impl BentermWindow {
             body: notification.body,
         };
         let at = SystemTime::now();
-        self.take_attention(AttentionEvent { pane, kind, at }, window, cx);
+        // A program's notification is no state of an agent: it always
+        // marks and notifies.
+        let alerts = Alerts::default();
+        self.take_attention(AttentionEvent { pane, kind, at }, alerts, window, cx);
     }
 
     fn take_attention(
         &mut self,
         event: AttentionEvent,
+        alerts: Alerts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The focus may have moved since the window last looked.
         self.look(window, cx);
-        let notify = self.attention.rules.take(&event);
+        let fired = self.attention.rules.take_with(&event, alerts);
         self.show_marks(cx);
-        if notify {
+        let notifier = self.attention.notifier.clone();
+        if fired.notification {
             self.show_toast(&event, cx);
             let notification = self.notification(&event, cx);
-            let notifier = self.attention.notifier.clone();
             notifier.show(notification, cx);
+        }
+        if fired.sound {
+            notifier.play_sound(cx);
         }
     }
 
@@ -319,6 +446,7 @@ impl BentermWindow {
         let pane = self.peeked().or_else(|| {
             (self.main_view() == MainView::Terminals).then(|| self.grid(cx).read(cx).focused())
         });
+        self.visit_focused_pane(cx);
         let viewing = pane.filter(|_| window.is_window_active());
         if self.attention.rules.set_viewing(viewing) {
             self.show_marks(cx);
@@ -435,6 +563,19 @@ impl BentermWindow {
         let Some((workspace, tab)) = self.place_of(pane, cx) else {
             return false;
         };
+        self.show_pane_at(pane, workspace, tab, window, cx)
+    }
+
+    /// Selects `workspace` and `tab`, where `pane` is, and gives the pane
+    /// the keyboard. Returns whether the workspace is in this window.
+    pub(crate) fn show_pane_at(
+        &mut self,
+        pane: PaneId,
+        workspace: WorkspaceId,
+        tab: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(tabs) = self.workspace_tabs(workspace) else {
             return false;
         };

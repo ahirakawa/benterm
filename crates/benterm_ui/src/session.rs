@@ -107,6 +107,8 @@ struct StartedSession {
     made: u64,
     /// The repositories whose tasks were folded in the sidebar.
     folded: Vec<String>,
+    /// How the session list ordered its rows.
+    order: benterm_session::SessionOrder,
 }
 
 struct StartedWorkspace {
@@ -304,6 +306,7 @@ fn start(
         selected: session.selected_workspace,
         made: session.workspaces_made,
         folded: session.folded_repositories.clone(),
+        order: session.session_order,
     })
 }
 
@@ -405,6 +408,7 @@ impl BentermWindow {
             .expect("a session that was read has a workspace");
         let mut root = Self::with_workspaces(workspaces, spawn, feed, window, cx);
         root.sidebar.folded = started.folded.into_iter().map(PathBuf::from).collect();
+        root.sessions.order = started.order;
         root
     }
 
@@ -471,6 +475,7 @@ impl BentermWindow {
             selected_workspace: self.workspaces.selected_index(),
             workspaces_made: self.workspaces.made(),
             folded_repositories: self.folded_repositories(),
+            session_order: self.session_order(),
             workspaces,
         };
         (session, directories)

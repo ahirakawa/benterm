@@ -96,6 +96,13 @@ impl Scroll {
         }
     }
 
+    /// Scrolls so that `line` is at the top of the pane, or as near to it
+    /// as the bottom allows.
+    pub fn scroll_line_to_top(&mut self, line: usize, line_height: f32, scrollback_len: usize) {
+        let max = scrollback_len as f32 * line_height;
+        self.offset = (max - line as f32 * line_height).clamp(0.0, max);
+    }
+
     /// Scrolls so that `line` is visible in a viewport of `rows` rows,
     /// centering it when it is outside the currently visible range.
     pub fn scroll_to_line(

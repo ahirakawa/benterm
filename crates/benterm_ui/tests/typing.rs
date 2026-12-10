@@ -12,8 +12,9 @@ use benterm_ui::settings::ConfigFeed;
 use benterm_ui::theme::Theme;
 use benterm_ui::{BentermWindow, PaneGrid, TerminalView, bind_keys, open_terminal_window};
 use gpui::{
-    Bounds, ClipboardItem, Entity, EntityInputHandler, Image, ImageFormat, TestAppContext,
-    VisualTestContext, WindowHandle, point, px,
+    Bounds, ClipboardItem, Entity, EntityInputHandler, Image, ImageFormat, Modifiers, ScrollDelta,
+    ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, WindowHandle, point,
+    px,
 };
 
 /// Shown once the terminal is in raw mode and the modes are set.
@@ -92,6 +93,27 @@ impl Harness {
         self.grid()
             .read_with(&self.cx, |grid, _| grid.terminal(pane).cloned())
             .expect("the pane has a terminal")
+    }
+
+    /// Scrolls the focused pane up by `pixels`.
+    fn scroll_up(&mut self, pixels: f32) {
+        let grid = self.grid();
+        let pane = grid.read_with(&self.cx, |grid, _| {
+            let focused = grid.focused();
+            grid.pane_bounds()
+                .into_iter()
+                .find(|(id, _)| *id == focused)
+                .expect("the focused pane has bounds")
+                .1
+        });
+        self.cx.simulate_event(ScrollEvent {
+            position: pane.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(pixels))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        self.cx.run_until_parked();
     }
 
     fn keys(&mut self, keystrokes: &str) {
@@ -562,4 +584,61 @@ fn shift_page_up_and_down_scroll_the_scrollback_without_sending(cx: &mut TestApp
     h.expect(pane, b"\r");
     // Typing brings the view back to the cursor.
     assert!(!scrolled_back(&mut h));
+}
+
+/// Two prompts the shell marked, on lines 0 and 100, each with more
+/// output than the screen holds.
+fn two_prompts() -> String {
+    let prompt = r"\033]133;A\007$ ";
+    let output = r"\r\n".repeat(100);
+    format!("{prompt}one{output}{prompt}two{output}")
+}
+
+#[gpui::test]
+fn cmd_up_and_down_scroll_to_the_prompts_without_sending(cx: &mut TestAppContext) {
+    let mut h = Harness::open(&two_prompts(), cx);
+    let pane = h.focused();
+    let terminal = h.terminal(pane);
+    let top = |h: &mut Harness| terminal.read_with(&h.cx, |view, _| view.visible_lines().start);
+    h.keys("cmd-up");
+    assert_eq!(top(&mut h), 100);
+    h.keys("cmd-up");
+    assert_eq!(top(&mut h), 0);
+    // There is no prompt above the first one.
+    h.keys("cmd-up");
+    assert_eq!(top(&mut h), 0);
+    h.keys("cmd-down");
+    assert_eq!(top(&mut h), 100);
+    // There is no prompt below the last one.
+    h.keys("cmd-down");
+    assert_eq!(top(&mut h), 100);
+    h.keys("enter");
+    h.expect(pane, b"\r");
+}
+
+#[gpui::test]
+fn cmd_up_does_nothing_without_the_marks_of_a_shell(cx: &mut TestAppContext) {
+    let mut h = Harness::open(&r"\r\n".repeat(200), cx);
+    let pane = h.focused();
+    let terminal = h.terminal(pane);
+    h.keys("cmd-up");
+    assert!(!terminal.read_with(&h.cx, |view, _| view.is_scrolled_back()));
+    h.keys("enter");
+    h.expect(pane, b"\r");
+}
+
+#[gpui::test]
+fn cmd_down_from_a_line_cut_off_at_the_top_goes_to_the_prompt_below_it(cx: &mut TestAppContext) {
+    let mut h = Harness::open(&two_prompts(), cx);
+    let pane = h.focused();
+    let terminal = h.terminal(pane);
+    let top = |h: &mut Harness| terminal.read_with(&h.cx, |view, _| view.visible_lines().start);
+    let line_height = terminal.read_with(&h.cx, |view, _| view.cell_size().height);
+    h.keys("cmd-up");
+    assert_eq!(top(&mut h), 100);
+    // Half of line 99 shows above the prompt.
+    h.scroll_up(f32::from(line_height) / 2.0);
+    assert_eq!(top(&mut h), 99);
+    h.keys("cmd-down");
+    assert_eq!(top(&mut h), 100);
 }

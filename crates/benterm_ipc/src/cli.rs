@@ -5,6 +5,7 @@
 //! arguments.
 
 use benterm_agent::PlanUpdate;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{Read, Write};
@@ -12,16 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::client::{Client, ClientError};
 use crate::protocol::{
-    AgentActivity, AgentTarget, CloseTask, CreateTask, CreateWorkspace, ErrorCode, KillAgent,
-    ListAgents, ListPanes, ListTasks, Method, OpenBrowser, PaneId, ReadAgent, ReadAgentHistory,
-    ReadOutput, ReportHook, ReportStatus, ReportToParent, SendKeys, SendText, SendToAgent,
-    ShowAgent, SpawnAgent, SplitDirection, SplitPane, WaitForAgents, WaitingFor,
+    AgentActivity, AgentStateChanged, AgentTarget, CloseTask, CreateTask, CreateWorkspace,
+    ErrorCode, KillAgent, ListAgents, ListPanes, ListTasks, Method, OpenBrowser, PaneClosed,
+    PaneId, ReadAgent, ReadAgentHistory, ReadOutput, ReportHook, ReportStatus, ReportToParent,
+    SendKeys, SendText, SendToAgent, ShowAgent, SpawnAgent, SplitDirection, SplitPane,
+    SubscribeAgentState, WaitForAgents, WaitingFor,
 };
 use crate::setup::{self, SetupEnv};
 use crate::socket::{CONTROL_TOKEN_ENV, MAILBOX_DIR_ENV, PANE_ID_ENV, PANE_TOKEN_ENV, SOCKET_ENV};
@@ -65,6 +67,19 @@ commands:
       across restarts of the app, the pane's id, the agent, the state
       (working, waiting, done, error or unknown) and what a waiting agent
       waits for. With --since, only the records after that time.
+  events [--pane ID] [--name NAME]
+      Print each change of an agent's state, in any pane, as it happens,
+      and each pane that closes, one JSON object on a line with the
+      fields of history but the key: the time benterm received it in
+      milliseconds since 1970 (at_ms), the pane's id, the agent, the
+      state and what a waiting agent waits for. The line of a pane that
+      closed has no agent, the state unknown, and closed set to true.
+      With --pane, only that pane; with --name, only the agent started
+      under NAME; with both, either. The events do not carry names, so
+      --name looks the pane up in list when it first hears of it: an
+      agent that starts after the command and closes before that look-up,
+      or whose first event is its close, prints nothing. It runs until it
+      is stopped, or fails with exit status 1 when the app goes away.
   hook [EVENT] --agent claude|codex
       Report a hook event of the agent in this pane; made to be the command
       of a Claude Code or Codex hook. The hook's JSON is read from standard
@@ -212,7 +227,7 @@ the pane first. The same goes for agent send and agent report. agent wait
 gives the app --timeout seconds to start waiting, and --wait on top.
 ";
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "list",
     "split",
     "browse",
@@ -220,6 +235,7 @@ const COMMANDS: [&str; 13] = [
     "send",
     "read",
     "history",
+    "events",
     "hook",
     "report-check",
     "agent",
@@ -435,7 +451,7 @@ pub fn run_with_roles(
         if arguments.command.is_none() {
             return Err(usage(USAGE.trim_end()));
         }
-        execute(arguments, env, roles, &mut stdin, stderr)
+        execute(arguments, env, roles, &mut stdin, stdout, stderr)
     });
     match outcome {
         Ok(output) => match stdout.write_all(output.as_bytes()) {
@@ -910,6 +926,7 @@ fn execute(
     env: &CliEnv,
     roles: Option<&Path>,
     stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<String, Failure> {
     // Everything about the arguments is checked before anything is sent.
@@ -1038,6 +1055,7 @@ fn execute(
             let history = call(socket()?.call(&ReadAgentHistory { since_ms }))?;
             json_lines(&history.records)
         }
+        "events" => events(&arguments, env, timeout, stdout),
         // `setup` is told before the arguments are read, when it comes
         // first; options of the socket mean nothing to it.
         "setup" => Err(usage(
@@ -1047,6 +1065,113 @@ fn execute(
             "unknown command {unknown:?}; see benterm --help"
         ))),
     }
+}
+
+/// A line of `events`: the fields of a record of `history` but the key,
+/// and `closed` on the line of a pane that closed.
+#[derive(serde::Serialize)]
+struct EventLine {
+    at_ms: u64,
+    pane: PaneId,
+    agent: Option<String>,
+    state: AgentActivity,
+    reason: Option<WaitingFor>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    closed: bool,
+}
+
+/// `events`: subscribes, and prints each event that passes the filters
+/// as it comes, until the app closes the connection.
+fn events(
+    arguments: &Arguments,
+    env: &CliEnv,
+    timeout: Duration,
+    stdout: &mut dyn Write,
+) -> Result<String, Failure> {
+    arguments.allow("events", &["--pane", "--name"], false)?;
+    let pane = arguments.pane()?;
+    let name = arguments.name.as_deref();
+    let mut client = connect(arguments.socket.as_deref(), env)?;
+    // Subscribed before the panes are listed, so that no agent started
+    // between the two is missed.
+    call(client.call_within(&SubscribeAgentState {}, timeout))?;
+    // The name each pane was started under, or none. A pane keeps its name
+    // and its id, which no other pane gets.
+    let mut names: HashMap<PaneId, Option<String>> = HashMap::new();
+    if name.is_some() {
+        learn_names(&mut client, timeout, &mut names)?;
+    }
+    loop {
+        let message = call(client.next_event())?;
+        let line = if let Some(AgentStateChanged(state)) = message.as_event() {
+            EventLine {
+                at_ms: now_ms(),
+                pane: state.pane,
+                agent: state.agent,
+                state: state.state,
+                reason: state.reason,
+                closed: false,
+            }
+        } else if let Some(PaneClosed { pane }) = message.as_event() {
+            EventLine {
+                at_ms: now_ms(),
+                pane,
+                agent: None,
+                state: AgentActivity::Unknown,
+                reason: None,
+                closed: true,
+            }
+        } else {
+            continue;
+        };
+        let wanted = match (pane, name) {
+            (None, None) => true,
+            _ => {
+                // A pane not seen before is an agent started since the
+                // last list, unless it has closed already.
+                if name.is_some() && !line.closed && !names.contains_key(&line.pane) {
+                    learn_names(&mut client, timeout, &mut names)?;
+                    names.entry(line.pane).or_insert(None);
+                }
+                pane == Some(line.pane)
+                    || name.is_some_and(|name| {
+                        names.get(&line.pane).and_then(Option::as_deref) == Some(name)
+                    })
+            }
+        };
+        if line.closed {
+            names.remove(&line.pane);
+        }
+        if !wanted {
+            continue;
+        }
+        let text =
+            serde_json::to_string(&line).map_err(|error| Failure::Failed(error.to_string()))?;
+        writeln!(stdout, "{text}")
+            .and_then(|()| stdout.flush())
+            .map_err(|error| Failure::Failed(format!("cannot write standard output: {error}")))?;
+    }
+}
+
+/// Adds the name of every pane there is now to `names`.
+fn learn_names(
+    client: &mut Client,
+    timeout: Duration,
+    names: &mut HashMap<PaneId, Option<String>>,
+) -> Result<(), Failure> {
+    let list = call(client.call_within(&ListPanes {}, timeout))?;
+    for pane in list.panes {
+        names.insert(pane.pane, pane.name);
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// The request of `agent run` and `role run`: `command` started where the

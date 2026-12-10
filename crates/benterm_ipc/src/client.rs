@@ -95,6 +95,8 @@ impl Client {
         if let Some(event) = self.events.pop_front() {
             return Ok(event);
         }
+        // The deadline of the last call does not hold for the wait.
+        self.wait_until(None)?;
         let mut line = String::new();
         loop {
             line.clear();

@@ -19,9 +19,11 @@ use benterm_ipc::{
 };
 use benterm_layout::PaneId;
 use benterm_terminal::PtyConfig;
-use benterm_ui::session_rows::{SessionRow, SessionState};
+use benterm_ui::session_rows::{SessionOrder, SessionRow, SessionState};
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::{BentermWindow, FocusReply, MainView, StartedTerminal, bind_keys, ipc};
+use benterm_ui::{
+    BentermWindow, FocusReply, MainView, StartedTerminal, ToggleSidebarCollapse, bind_keys, ipc,
+};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 use serde_json::{Value, json};
 
@@ -399,6 +401,13 @@ impl Benterm {
         screen[start..end].to_owned()
     }
 
+    /// Waits until the row of `pane`, among the others, is in `state`.
+    fn wait_for_state_of(&mut self, pane: PaneId, state: SessionState) {
+        self.wait_until("the state of the row", |benterm| {
+            benterm.states().contains(&(pane, state))
+        });
+    }
+
     fn wait_for_state(&mut self, pane: PaneId, state: SessionState) {
         self.wait_until("the state of the row", |benterm| {
             benterm.states() == vec![(pane, state)]
@@ -620,6 +629,202 @@ fn the_list_has_a_row_for_every_agent_and_none_for_other_panes(cx: &mut TestAppC
     assert!(benterm.drawn("session-go-1"));
     assert!(!benterm.drawn("session-reply-0"));
     assert!(!benterm.drawn("session-reply-1"));
+}
+
+#[gpui::test]
+fn the_heading_of_the_list_orders_the_rows_with_the_waiting_agents_first(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let working = benterm.focused();
+    let first = benterm.split();
+    let second = benterm.split();
+
+    benterm.hook(working, "claude", "UserPromptSubmit");
+    benterm.hook(second, "codex", "PermissionRequest");
+    benterm.wait_until("the second waits", |benterm| benterm.rows().len() == 2);
+    benterm.hook(first, "codex", "PermissionRequest");
+    benterm.wait_until("the three rows", |benterm| benterm.rows().len() == 3);
+    let panes = |benterm: &mut Benterm| -> Vec<PaneId> {
+        benterm.rows().into_iter().map(|row| row.pane).collect()
+    };
+    assert_eq!(panes(&mut benterm), vec![working, first, second]);
+
+    benterm.click("session-order");
+    assert_eq!(
+        benterm.root(|root, _| root.session_order()),
+        SessionOrder::Attention
+    );
+    // The agent that has waited longest is at the top.
+    assert_eq!(panes(&mut benterm), vec![second, first, working]);
+
+    benterm.click("session-order");
+    assert_eq!(
+        benterm.root(|root, _| root.session_order()),
+        SessionOrder::Panes
+    );
+    assert_eq!(panes(&mut benterm), vec![working, first, second]);
+}
+
+/// Opens a window with agents behind it whose turns ended, one after
+/// another in the order of `names`, with the list in the order of
+/// attention.
+fn open_done_in_order_of_attention(
+    cx: &mut TestAppContext,
+    names: &[&str],
+) -> (Benterm, Vec<PaneId>) {
+    let mut benterm = open(cx);
+    let front = benterm.focused();
+    let mut agents = Vec::new();
+    for name in names {
+        let number = benterm.spawn(name, Some(front));
+        benterm.wait_until("the row", |benterm| {
+            benterm.rows().iter().any(|row| row.pane.get() == number)
+        });
+        let pane = benterm
+            .rows()
+            .into_iter()
+            .find(|row| row.pane.get() == number)
+            .unwrap()
+            .pane;
+        benterm.hook(pane, "codex", "Stop");
+        benterm.wait_for_state_of(pane, SessionState::Done);
+        agents.push(pane);
+    }
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, _, cx| {
+            root.set_session_order(SessionOrder::Attention, cx)
+        })
+        .unwrap();
+    (benterm, agents)
+}
+
+fn panes_of(benterm: &mut Benterm) -> Vec<PaneId> {
+    benterm.rows().into_iter().map(|row| row.pane).collect()
+}
+
+#[gpui::test]
+fn the_cursor_of_the_sidebar_goes_on_from_a_row_whose_state_changed(cx: &mut TestAppContext) {
+    let (mut benterm, agents) = open_done_in_order_of_attention(cx, &["a", "b", "c"]);
+    let [a, b, c] = agents.try_into().unwrap();
+    assert_eq!(panes_of(&mut benterm), vec![a, b, c]);
+
+    // From the row of the workspace down to the second agent.
+    benterm.cx.simulate_keystrokes("cmd-shift-s down down");
+    let at_cursor =
+        |benterm: &mut Benterm| benterm.root(|root, _| root.session_at_sidebar_cursor());
+    assert_eq!(at_cursor(&mut benterm), Some(b));
+
+    // The agent at the cursor waits now, which would put it at the top.
+    benterm.hook(b, "codex", "PermissionRequest");
+    benterm.wait_for_state_of(b, SessionState::Waiting(WaitReason::Permission));
+    assert_eq!(panes_of(&mut benterm), vec![a, b, c]);
+
+    benterm.cx.simulate_keystrokes("down");
+    assert_eq!(at_cursor(&mut benterm), Some(c));
+
+    // Out of the sidebar, the rows are ordered anew.
+    benterm.cx.simulate_keystrokes("escape");
+    assert_eq!(at_cursor(&mut benterm), None);
+    assert_eq!(panes_of(&mut benterm)[0], b);
+}
+
+#[gpui::test]
+fn the_rows_keep_their_order_while_the_pointer_is_over_them(cx: &mut TestAppContext) {
+    let (mut benterm, agents) = open_done_in_order_of_attention(cx, &["a", "b"]);
+    let [a, b] = agents.try_into().unwrap();
+    assert_eq!(panes_of(&mut benterm), vec![a, b]);
+
+    benterm.draw();
+    let list = benterm
+        .cx
+        .debug_bounds("session-list")
+        .expect("the list is drawn");
+    benterm
+        .cx
+        .simulate_mouse_move(list.center(), None, Modifiers::none());
+    benterm.hook(b, "codex", "PermissionRequest");
+    benterm.wait_for_state_of(b, SessionState::Waiting(WaitReason::Permission));
+    assert_eq!(panes_of(&mut benterm), vec![a, b]);
+
+    // The pointer leaves the list, and the waiting agent comes up.
+    let outside = gpui::point(list.right() + gpui::px(200.), list.center().y);
+    benterm
+        .cx
+        .simulate_mouse_move(outside, None, Modifiers::none());
+    benterm.draw();
+    assert_eq!(panes_of(&mut benterm), vec![b, a]);
+}
+
+#[gpui::test]
+fn collapsing_the_sidebar_lets_the_rows_under_the_pointer_be_ordered_anew(cx: &mut TestAppContext) {
+    let (mut benterm, agents) = open_done_in_order_of_attention(cx, &["a", "b"]);
+    let [a, b] = agents.try_into().unwrap();
+
+    benterm.draw();
+    let list = benterm
+        .cx
+        .debug_bounds("session-list")
+        .expect("the list is drawn");
+    benterm
+        .cx
+        .simulate_mouse_move(list.center(), None, Modifiers::none());
+    benterm.hook(b, "codex", "PermissionRequest");
+    benterm.wait_for_state_of(b, SessionState::Waiting(WaitReason::Permission));
+    assert_eq!(panes_of(&mut benterm), vec![a, b]);
+
+    // Collapsed, the list is not under the pointer any more.
+    benterm.cx.dispatch_action(ToggleSidebarCollapse);
+    assert_eq!(panes_of(&mut benterm), vec![b, a]);
+
+    // The pointer that was over the list is forgotten: the rows go on
+    // being ordered anew while the sidebar is collapsed.
+    benterm.hook(b, "codex", "UserPromptSubmit");
+    benterm.wait_for_state_of(b, SessionState::Working);
+    benterm.hook(a, "codex", "PermissionRequest");
+    benterm.wait_for_state_of(a, SessionState::Waiting(WaitReason::Permission));
+    assert_eq!(panes_of(&mut benterm), vec![a, b]);
+}
+
+#[gpui::test]
+fn collapsing_the_sidebar_lets_the_rows_at_the_cursor_be_ordered_anew(cx: &mut TestAppContext) {
+    let (mut benterm, agents) = open_done_in_order_of_attention(cx, &["a", "b"]);
+    let [a, b] = agents.try_into().unwrap();
+
+    benterm.cx.simulate_keystrokes("cmd-shift-s down");
+    assert_eq!(
+        benterm.root(|root, _| root.session_at_sidebar_cursor()),
+        Some(a)
+    );
+    benterm.hook(b, "codex", "PermissionRequest");
+    benterm.wait_for_state_of(b, SessionState::Waiting(WaitReason::Permission));
+    assert_eq!(panes_of(&mut benterm), vec![a, b]);
+
+    benterm.cx.dispatch_action(ToggleSidebarCollapse);
+    assert_eq!(panes_of(&mut benterm), vec![b, a]);
+}
+
+#[gpui::test]
+fn focus_reply_goes_first_to_the_agent_that_has_waited_longest(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let first = benterm.focused();
+    let second = benterm.split();
+    // The second pane asks first.
+    benterm.ask(second);
+    benterm.wait_for_state_of(second, SessionState::Waiting(WaitReason::Question));
+    benterm.ask(first);
+    benterm.wait_for_state_of(first, SessionState::Waiting(WaitReason::Question));
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, _, cx| {
+            root.set_session_order(SessionOrder::Attention, cx)
+        })
+        .unwrap();
+    assert_eq!(panes_of(&mut benterm), vec![second, first]);
+
+    benterm.cx.dispatch_action(FocusReply);
+    assert!(benterm.reply_has_keyboard(second));
+    benterm.cx.dispatch_action(FocusReply);
+    assert!(benterm.reply_has_keyboard(first));
 }
 
 /// An agent that reported with a status has the status in its row,

@@ -347,6 +347,7 @@ fn a_file_that_is_not_scrollback_is_not_shown(cx: &mut TestAppContext) {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![Workspace {
             task: None,
             name: "Workspace 1".into(),

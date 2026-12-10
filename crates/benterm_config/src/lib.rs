@@ -1,6 +1,7 @@
 //! TOML theme and settings shared by the app and renderer, independent of GPUI
 //! and the terminal core.
 
+mod attention;
 mod color;
 mod file;
 mod ipc;
@@ -13,8 +14,10 @@ mod schema;
 mod session;
 mod stall;
 mod watch;
+mod window;
 mod worktrees;
 
+pub use attention::{Alerts, AttentionSettings, AttentionState};
 pub use color::{ColorError, Rgba};
 pub use file::{config_path, config_path_from, load_file};
 pub use ipc::IpcSettings;
@@ -35,4 +38,5 @@ pub use schema::{
 pub use session::{SCROLLBACK_LINES_RANGE, SessionSettings};
 pub use stall::{STALL_SECONDS_RANGE, StallSettings};
 pub use watch::ConfigWatcher;
+pub use window::WindowSettings;
 pub use worktrees::WorktreeSettings;

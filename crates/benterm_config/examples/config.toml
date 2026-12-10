@@ -32,6 +32,16 @@ font_family = [".SystemUIFont"]
 # Points, from 6 to 72.
 font_size = 13
 
+# The window.
+[window]
+# Whether what is behind the window shows through it, blurred. The colors
+# colors.sidebar.background, colors.tab.bar_background and
+# colors.terminal.background then keep their alpha, as in "#1a1b1ecc", and
+# tint the blur. The sidebar's color is also the window's, under the tab bar
+# and the terminals, so their tints add to it. With false the alpha of these
+# colors is ignored and the window is opaque.
+blur = false
+
 # Base colors. Each component color below defaults to one of these, as its
 # comment shows, so changing a palette color also changes those components.
 [palette]
@@ -270,3 +280,30 @@ reply_max_chars = 400
 # started with --control. A program outside Benterm, or a benterm older
 # than the app, is refused. false lets every request through as before.
 restricted = true
+
+# What happens when an agent waits for the user, ends its turn with an
+# error, or finishes it. Each state has its own section with the same
+# four keys. A saved change applies to the next time an agent gets there.
+# The Dock badge and the sound need Benterm started as Benterm.app, as
+# the macOS notifications do.
+[attention.waiting]
+# Mark the pane, its tab and its workspace until you look at the pane.
+mark = true
+# Post a macOS notification, and show one in the window's corner.
+notification = true
+# Count the agents in this state in the number on the Dock icon.
+dock_badge = false
+# Play a macOS sound.
+sound = false
+
+[attention.error]
+mark = true
+notification = true
+dock_badge = false
+sound = false
+
+[attention.done]
+mark = true
+notification = true
+dock_badge = false
+sound = false

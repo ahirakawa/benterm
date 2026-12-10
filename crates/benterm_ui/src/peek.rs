@@ -397,6 +397,8 @@ impl BentermWindow {
             .rounded(px(crate::theme::RADIUS_CONTROL))
             .text_color(hsla(theme.text))
             .cursor_pointer()
+            // The press is the button's, not the window's to move.
+            .block_mouse_except_scroll()
             .hover(|button| {
                 button
                     .bg(hsla(theme.button_hover_background))
@@ -417,8 +419,15 @@ impl BentermWindow {
     }
 
     /// The peek over the pane area, while it is open: a bar where the
-    /// tab bar is, and the terminal under it.
-    pub(crate) fn peek_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// tab bar is, and the terminal under it. The bar leaves
+    /// `leading_inset` at its left to the traffic lights, and its empty
+    /// parts move the window as the rest of the top row does.
+    pub(crate) fn peek_overlay(
+        &self,
+        leading_inset: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let peek = self.peek.as_ref()?;
         let view = peek.view.upgrade()?;
         let pane = peek.pane;
@@ -431,6 +440,7 @@ impl BentermWindow {
             "Open as tab"
         };
         let bar = div()
+            .id("peek-bar")
             .debug_selector(|| "peek-bar".into())
             .relative()
             .overflow_hidden()
@@ -440,20 +450,27 @@ impl BentermWindow {
             .gap(px(8.))
             .h(px(BAR_HEIGHT))
             .px(px(BAR_PADDING))
+            .pl(px(BAR_PADDING + leading_inset))
             .bg(hsla(tabs.active_background))
             .border_b(px(INDICATOR))
             .border_color(hsla(tabs.active_indicator))
             .font_family(tabs.font_family.clone())
             .text_size(px(tabs.font_size))
             .child(crate::design::top_highlight_bar(tabs.active_background))
-            .child(crate::design::pill(
-                "PEEK",
-                tabs.active_indicator,
-                tabs.font_size,
-                true,
-            ))
             .child(
                 div()
+                    .debug_selector(|| "peek-label".into())
+                    .flex_none()
+                    .child(crate::design::pill(
+                        "PEEK",
+                        tabs.active_indicator,
+                        tabs.font_size,
+                        true,
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "peek-title".into())
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -462,6 +479,12 @@ impl BentermWindow {
             )
             .child(self.peek_button("peek-keep", keep, "⌘O", Self::open_peek_as_tab, cx))
             .child(self.peek_button("peek-close", "Close", "⌘.", Self::close_peek, cx));
+        // What is under the bar is covered, the top row with the rest.
+        let bar = if window.is_fullscreen() {
+            bar
+        } else {
+            crate::titlebar::window_drag_area(bar, |this: &mut Self| &mut this.window_drag, cx)
+        };
         // The terminal has the whole of the room under the bar, and is
         // fitted to it as a pane is to its place.
         let terminal = div().size_full().child(view);

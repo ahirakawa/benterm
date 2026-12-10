@@ -76,6 +76,32 @@ benterm agent read "$PEER" --lines 200
 
 Without `--lines` it prints the screen as it is now. With `--lines N` it prints the last N lines of the scrollback and the screen together. Reading gives what the pane shows, not what changed since the last read, so read after the wait has returned. If the answer is longer than the screen, read with more lines.
 
+## Follow the agents' states as they change
+
+To wait for several agents at once, or to react to whichever finishes first, follow the changes instead of calling `benterm list` again and again:
+
+```shell
+benterm events --name reviewer
+```
+
+It prints a line of JSON for each change of an agent's state, and for each pane that closes, as it happens, and runs until you stop it:
+
+```text
+{"at_ms":1765350000000,"pane":9,"agent":"codex","state":"working","reason":null}
+{"at_ms":1765350042000,"pane":9,"agent":"codex","state":"waiting","reason":"permission"}
+{"at_ms":1765350090000,"pane":9,"agent":null,"state":"unknown","reason":null,"closed":true}
+```
+
+The fields are those of `benterm history` without `key`; `at_ms` is when `benterm events` received the change. The line of a pane that closed has `"closed":true`. Without options it prints every pane; `--pane ID` keeps one pane, and `--name NAME` the agent started under that name, also when it starts after the command did. The events carry no names, so `--name` looks a new pane up when it first hears of it: an agent that starts after `benterm events` and closes before that, or whose first event is its close, prints nothing. It needs the same permission as the other commands that read other panes. It ends with exit status 1 when the app quits.
+
+To take the first line that matters and go on, let `grep -m 1` read it through `< <(...)`:
+
+```shell
+LINE=$(grep -m 1 -E '"state":"(done|waiting|error)"|"closed":true' < <(benterm events --name reviewer 2>/dev/null))
+```
+
+`grep -m 1` stops at the first match and prints it at once. `grep PATTERN | head -n 1` does not work: grep holds back what it writes to a pipe, so the line shows only much later. A pipe `benterm events ... | grep -m 1 ...` does print the line at once, but the command ends only when `benterm events` writes its next line, which may never come. With `< <(...)`, which bash and zsh have and plain sh has not, the command ends with grep, and `benterm events` stops by itself at its next line.
+
 ## Type into a pane that runs a shell
 
 For a shell or another program that is not an agent, open a pane for it, type into it, and read it. `split` opens the new pane below yours and prints its id; your pane keeps the keyboard:

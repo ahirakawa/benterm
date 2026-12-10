@@ -13,10 +13,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use benterm_agent::{AgentState, Plan, PlanItem, PlanStatus, WaitReason, builtin};
 use benterm_ipc::ReportStatus;
 use benterm_layout::{PaneId, TabId, WorkspaceId};
+pub use benterm_session::SessionOrder;
 
 use crate::checked_reports::{CheckedReport, shown_line};
 
@@ -61,6 +63,9 @@ pub struct SessionEntry {
     pub stalled: bool,
     /// What the program told of itself with OSC 7501 (`msg`), if any.
     pub msg: Option<String>,
+    /// When the window last heard that the state of the terminal's
+    /// agent changed, if it heard it.
+    pub changed: Option<SystemTime>,
 }
 
 /// What an agent is doing, as the list says it.
@@ -445,6 +450,34 @@ fn shown_state(entry: &SessionEntry) -> Option<SessionState> {
 /// gets exactly one: of agents that name each other as parent in a ring,
 /// the first is listed as if it had no parent.
 pub fn session_rows(entries: Vec<SessionEntry>) -> Vec<SessionRow> {
+    ordered_session_rows(entries, SessionOrder::Panes)
+}
+
+/// The rows of the entries that get one, in `order`.
+///
+/// In the order of the panes the rows are those of [`session_rows`].
+/// The order of attention puts the agents that wait for the user first,
+/// then those whose turn failed, those at work, those whose turn ended
+/// unseen, and the rest; in each of them the agent whose state changed
+/// longest ago comes first, and an agent whose change the window did not
+/// hear before the others. Agents that are alike keep the order of the
+/// entries.
+///
+/// In the order of attention every row is at the top, also that of a
+/// child: the order is there to bring up an agent that waits, and under
+/// its parent it would stay down with it.
+pub fn ordered_session_rows(entries: Vec<SessionEntry>, order: SessionOrder) -> Vec<SessionRow> {
+    if order == SessionOrder::Attention {
+        let mut shown: Vec<(SessionEntry, SessionState)> = entries
+            .into_iter()
+            .filter_map(|entry| shown_state(&entry).map(|state| (entry, state)))
+            .collect();
+        shown.sort_by_key(|(entry, state)| (attention_rank(*state), entry.changed));
+        return shown
+            .into_iter()
+            .map(|(entry, state)| row_of(entry, state, 0))
+            .collect();
+    }
     let shown: Vec<(SessionEntry, SessionState)> = entries
         .into_iter()
         .filter_map(|entry| shown_state(&entry).map(|state| (entry, state)))
@@ -528,28 +561,87 @@ pub fn session_rows(entries: Vec<SessionEntry>) -> Vec<SessionRow> {
         .into_iter()
         .map(|(at, depth)| {
             let (entry, state) = shown[at].take().expect("an entry is placed once");
-            let msg = matches!(state, SessionState::Waiting(_) | SessionState::Error)
-                .then_some(entry.msg.as_deref())
-                .flatten()
-                .map(shown_line)
-                .filter(|msg| !msg.is_empty());
-            SessionRow {
-                pane: entry.pane,
-                parent: entry.parent,
-                agent: entry.agent,
-                state,
-                name: entry.name,
-                directory: entry.directory,
-                place: entry.place,
-                depth,
-                marked: entry.marked,
-                plan: entry.plan,
-                report_status: entry.report_status,
-                checked: entry.checked,
-                unseen: entry.unseen,
-                stalled: entry.stalled && state == SessionState::Working,
-                msg,
-            }
+            row_of(entry, state, depth)
         })
         .collect()
+}
+
+/// The rows in the order `shown` has them: a row that `shown` does not
+/// have comes after those it has, in the order it has in `rows`. A
+/// list keeps its order with this while the user is at it, so that a
+/// row does not move away under the pointer or the cursor.
+pub fn keep_order(mut rows: Vec<SessionRow>, shown: &[PaneId]) -> Vec<SessionRow> {
+    let place: HashMap<PaneId, usize> = shown
+        .iter()
+        .enumerate()
+        .map(|(at, pane)| (*pane, at))
+        .collect();
+    rows.sort_by_key(|row| place.get(&row.pane).copied().unwrap_or(usize::MAX));
+    rows
+}
+
+/// When each agent came to the state it is in, as the window heard it,
+/// which the order of attention reads.
+#[derive(Debug, Default)]
+pub struct StateTimes {
+    times: HashMap<PaneId, (AgentState, SystemTime)>,
+}
+
+impl StateTimes {
+    /// Notes that the agent of `pane` was heard in `state` at `at`.
+    /// Hearing the state it is already in keeps the time it came to it.
+    pub fn note(&mut self, pane: PaneId, state: AgentState, at: SystemTime) {
+        let known = self.times.get(&pane);
+        if known.is_none_or(|(known, _)| *known != state) {
+            self.times.insert(pane, (state, at));
+        }
+    }
+
+    /// Forgets the agent of `pane`, whose terminal is gone.
+    pub fn forget(&mut self, pane: PaneId) {
+        self.times.remove(&pane);
+    }
+
+    /// When the agent of `pane` came to its state, if it was heard.
+    pub fn changed(&self, pane: PaneId) -> Option<SystemTime> {
+        self.times.get(&pane).map(|(_, at)| *at)
+    }
+}
+
+/// Where the agents in `state` come in the order of attention, from 0
+/// at the top.
+fn attention_rank(state: SessionState) -> u8 {
+    match state {
+        SessionState::Waiting(_) => 0,
+        SessionState::Error => 1,
+        SessionState::Working => 2,
+        SessionState::Done => 3,
+        SessionState::Starting | SessionState::Idle => 4,
+    }
+}
+
+/// The row of `entry`, which the list shows in `state`, `depth` steps in.
+fn row_of(entry: SessionEntry, state: SessionState, depth: usize) -> SessionRow {
+    let msg = matches!(state, SessionState::Waiting(_) | SessionState::Error)
+        .then_some(entry.msg.as_deref())
+        .flatten()
+        .map(shown_line)
+        .filter(|msg| !msg.is_empty());
+    SessionRow {
+        pane: entry.pane,
+        parent: entry.parent,
+        agent: entry.agent,
+        state,
+        name: entry.name,
+        directory: entry.directory,
+        place: entry.place,
+        depth,
+        marked: entry.marked,
+        plan: entry.plan,
+        report_status: entry.report_status,
+        checked: entry.checked,
+        unseen: entry.unseen,
+        stalled: entry.stalled && state == SessionState::Working,
+        msg,
+    }
 }

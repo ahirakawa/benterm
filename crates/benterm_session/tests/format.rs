@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use benterm_session::{
-    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, Session, Split, Tab,
-    Terminal, Unusable, Workspace, new_scrollback_key,
+    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, Session, SessionOrder,
+    Split, Tab, Terminal, Unusable, Workspace, new_scrollback_key,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -32,6 +32,7 @@ fn one_tab(root: Node) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![Workspace {
             task: None,
             name: "Workspace 1".into(),
@@ -52,6 +53,7 @@ fn example() -> Session {
         selected_workspace: 1,
         workspaces_made: 3,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![
             Workspace {
                 task: None,
@@ -298,6 +300,7 @@ fn a_file_without_the_optional_fields_is_read() {
             selected_workspace: 0,
             workspaces_made: 0,
             folded_repositories: Vec::new(),
+            session_order: benterm_session::SessionOrder::Panes,
             workspaces: vec![Workspace {
                 task: None,
                 name: "a".into(),
@@ -691,6 +694,7 @@ fn session() -> impl Strategy<Value = Session> {
             selected_workspace: selected.index(workspaces.len()),
             workspaces_made: made,
             folded_repositories: Vec::new(),
+            session_order: benterm_session::SessionOrder::Panes,
             workspaces,
         })
 }
@@ -734,6 +738,52 @@ fn the_folded_repositories_are_written_and_read_back() {
 
     assert!(text.contains("\"folded_repositories\""));
     assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
+fn the_order_of_the_session_list_is_written_and_read_back() {
+    let mut session = example();
+    session.session_order = SessionOrder::Attention;
+
+    let text = session.to_json().unwrap();
+
+    assert!(text.contains("\"session_order\": \"attention\""));
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
+fn the_order_of_the_panes_is_not_written() {
+    let text = example().to_json().unwrap();
+    assert!(!text.contains("session_order"));
+}
+
+#[test]
+fn a_file_without_an_order_of_the_session_list_has_that_of_the_panes() {
+    let session = Session::from_json(FIRST_VERSION.as_bytes()).unwrap();
+    assert_eq!(session.session_order, SessionOrder::Panes);
+}
+
+#[test]
+fn an_order_this_build_does_not_know_is_read_as_that_of_the_panes() {
+    let mut value: serde_json::Value = serde_json::from_str(&example().to_json().unwrap()).unwrap();
+    value["session_order"] = "by_colour".into();
+
+    let session = Session::from_json(value.to_string().as_bytes()).unwrap();
+
+    assert_eq!(session.session_order, SessionOrder::Panes);
+}
+
+#[test]
+fn an_order_that_is_a_number_or_null_is_read_as_that_of_the_panes() {
+    for odd in [serde_json::json!(1), serde_json::Value::Null] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&example().to_json().unwrap()).unwrap();
+        value["session_order"] = odd;
+
+        let session = Session::from_json(value.to_string().as_bytes()).unwrap();
+
+        assert_eq!(session.session_order, SessionOrder::Panes);
+    }
 }
 
 #[test]

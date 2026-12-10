@@ -15,6 +15,7 @@ use benterm_ipc::{
 };
 use benterm_layout::PaneId;
 use benterm_terminal::PtyConfig;
+use benterm_ui::session_rows::{SessionOrder, SessionState};
 use benterm_ui::settings::ConfigFeed;
 use benterm_ui::{BentermWindow, FocusReply, MainView, StartedTerminal, bind_keys, ipc};
 use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
@@ -395,6 +396,67 @@ fn the_keyboard_alone_opens_the_peek_and_goes_from_one_agent_to_the_next(cx: &mu
     benterm.cx.simulate_keystrokes("cmd-.");
     assert_eq!(benterm.peeked(), None);
     assert!(benterm.pane_has_keyboard());
+}
+
+#[gpui::test]
+fn in_the_order_of_attention_the_peek_goes_on_in_the_order_it_was_opened_in(
+    cx: &mut TestAppContext,
+) {
+    let mut benterm = open(cx);
+    let front = benterm.focused();
+    let state_of = |benterm: &mut Benterm, pane: PaneId| {
+        let rows = benterm.root(|root, cx| root.session_rows(cx));
+        rows.iter()
+            .find(|row| row.pane == pane)
+            .map(|row| row.state)
+    };
+    // An agent whose turn ended long ago and that was looked at.
+    let idle = benterm.spawn_behind("idle", front);
+    benterm.hook(idle, "Stop");
+    benterm.wait_until("done", |benterm| {
+        state_of(benterm, idle) == Some(SessionState::Done)
+    });
+    benterm.cx.simulate_keystrokes("cmd-p");
+    assert_eq!(benterm.peeked(), Some(idle));
+    benterm.cx.simulate_keystrokes("cmd-.");
+    // Two agents whose turns ended after it, unseen, and one at work.
+    let mut done = Vec::new();
+    for name in ["d1", "d2"] {
+        let agent = benterm.spawn_behind(name, front);
+        benterm.hook(agent, "Stop");
+        benterm.wait_until("done", |benterm| {
+            state_of(benterm, agent) == Some(SessionState::Done)
+        });
+        done.push(agent);
+    }
+    let [d1, d2] = done.try_into().unwrap();
+    let working = benterm.spawn_behind("working", front);
+    benterm.hook(working, "UserPromptSubmit");
+    benterm.wait_until("at work", |benterm| {
+        state_of(benterm, working) == Some(SessionState::Working)
+    });
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, _, cx| {
+            root.set_session_order(SessionOrder::Attention, cx)
+        })
+        .unwrap();
+    let panes = |benterm: &mut Benterm| -> Vec<PaneId> {
+        let rows = benterm.root(|root, cx| root.session_rows(cx));
+        rows.into_iter().map(|row| row.pane).collect()
+    };
+    assert_eq!(panes(&mut benterm), vec![working, d1, d2, idle]);
+
+    // Looking at d1 makes it idle, which would put it after `idle`; the
+    // peek goes on to d2 all the same, and round.
+    for expected in [working, d1, d2, idle, working] {
+        benterm.cx.simulate_keystrokes("cmd-p");
+        assert_eq!(benterm.peeked(), Some(expected));
+    }
+
+    // Once the peek is closed, the rows are ordered anew.
+    benterm.cx.simulate_keystrokes("cmd-.");
+    assert_eq!(panes(&mut benterm), vec![working, idle, d1, d2]);
 }
 
 #[gpui::test]
@@ -1017,4 +1079,25 @@ fn the_peek_closes_when_its_program_exits_while_a_field_has_the_keyboard(cx: &mu
 
     benterm.wait_until("the peek to close", |benterm| benterm.peeked().is_none());
     assert!(!benterm.drawn("peek"));
+}
+
+#[gpui::test]
+fn a_terminal_seen_in_the_peek_is_not_a_stop_of_back(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let (agent, front) = benterm.agent_in_a_tab_behind();
+    benterm.click_peek_of(agent);
+    assert_eq!(benterm.peeked(), Some(agent));
+    benterm.cx.simulate_keystrokes("cmd-.");
+    assert_eq!(benterm.peeked(), None);
+    benterm.cx.simulate_keystrokes("cmd-d");
+    benterm.cx.run_until_parked();
+    assert_ne!(benterm.focused(), front);
+
+    // The panes the user was in are the agent's, the front one and the
+    // new one. Had the peek counted, the third Back would end in front.
+    benterm
+        .cx
+        .simulate_keystrokes("cmd-alt-[ cmd-alt-[ cmd-alt-[");
+    benterm.cx.run_until_parked();
+    assert_eq!(benterm.focused(), agent);
 }

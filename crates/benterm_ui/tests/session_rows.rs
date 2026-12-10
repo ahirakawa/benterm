@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use benterm_agent::{AgentState, Plan, PlanItem, PlanStatus, WaitReason};
 use benterm_ipc::ReportStatus;
@@ -12,8 +13,9 @@ use benterm_layout::{PaneId, PaneTree, Size};
 use benterm_report::{Choice, Decision, Report};
 use benterm_ui::checked_reports::{CheckedReport, shown_line, shown_text};
 use benterm_ui::session_rows::{
-    AnswerKey, PLAN_LINES, ReportLine, ReportMark, SessionButton, SessionEntry, SessionPlace,
-    SessionRow, SessionState, session_rows,
+    AnswerKey, PLAN_LINES, ReportLine, ReportMark, SessionButton, SessionEntry, SessionOrder,
+    SessionPlace, SessionRow, SessionState, StateTimes, keep_order, ordered_session_rows,
+    session_rows,
 };
 use proptest::prelude::*;
 
@@ -41,6 +43,7 @@ fn entry(pane: PaneId, agent: Option<&'static str>, state: AgentState) -> Sessio
         checked: None,
         stalled: false,
         msg: None,
+        changed: None,
     }
 }
 
@@ -957,4 +960,221 @@ fn a_row_shows_sanitized_msg_only_when_waiting_or_error() {
         "\u{07}\u{1b}\n\t  ",
     )]);
     assert_eq!(rows[0].msg, None);
+}
+
+/// `seconds` after a time of our own.
+fn at(seconds: u64) -> Option<SystemTime> {
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds))
+}
+
+/// An agent in `state` that came to it at `changed`.
+fn changed(pane: PaneId, state: AgentState, changed: Option<SystemTime>) -> SessionEntry {
+    SessionEntry {
+        changed,
+        ..entry(pane, Some("claude"), state)
+    }
+}
+
+fn panes_in(order: SessionOrder, entries: Vec<SessionEntry>) -> Vec<PaneId> {
+    ordered_session_rows(entries, order)
+        .into_iter()
+        .map(|row| row.pane)
+        .collect()
+}
+
+#[test]
+fn the_order_of_attention_puts_waiting_then_errors_then_work_then_done_then_the_rest() {
+    let [idle, done, working, error, waiting, starting] = panes(6).try_into().unwrap();
+    let unseen = SessionEntry {
+        unseen: true,
+        ..changed(done, AgentState::Done, at(1))
+    };
+    let started = SessionEntry {
+        name: Some("w1".into()),
+        ..changed(starting, AgentState::Unknown, at(0))
+    };
+    let entries = vec![
+        changed(idle, AgentState::Done, at(0)),
+        unseen,
+        changed(working, AgentState::Working, at(2)),
+        changed(error, AgentState::Error, at(3)),
+        changed(waiting, AgentState::Waiting(WaitReason::Question), at(4)),
+        started,
+    ];
+    assert_eq!(
+        panes_in(SessionOrder::Attention, entries.clone()),
+        vec![waiting, error, working, done, idle, starting]
+    );
+    // The order of the panes keeps the order of the entries.
+    assert_eq!(
+        panes_in(SessionOrder::Panes, entries),
+        vec![idle, done, working, error, waiting, starting]
+    );
+}
+
+#[test]
+fn in_the_order_of_attention_every_kind_of_wait_comes_first() {
+    let [working, permission, choice] = panes(3).try_into().unwrap();
+    let rows = panes_in(
+        SessionOrder::Attention,
+        vec![
+            changed(working, AgentState::Working, at(0)),
+            changed(
+                permission,
+                AgentState::Waiting(WaitReason::Permission),
+                at(2),
+            ),
+            changed(choice, AgentState::Waiting(WaitReason::Choice), at(1)),
+        ],
+    );
+    assert_eq!(rows, vec![choice, permission, working]);
+}
+
+#[test]
+fn of_agents_in_the_same_state_the_one_that_changed_longest_ago_comes_first() {
+    let [late, early, unheard, also_early] = panes(4).try_into().unwrap();
+    let waiting = AgentState::Waiting(WaitReason::Question);
+    let rows = panes_in(
+        SessionOrder::Attention,
+        vec![
+            changed(late, waiting, at(30)),
+            changed(early, waiting, at(10)),
+            changed(unheard, waiting, None),
+            changed(also_early, waiting, at(10)),
+        ],
+    );
+    // A change the window did not hear counts as the oldest, and agents
+    // that changed at the same time keep the order of the entries.
+    assert_eq!(rows, vec![unheard, early, also_early, late]);
+}
+
+#[test]
+fn in_the_order_of_attention_a_child_is_not_kept_under_its_parent() {
+    let [parent, other, child] = panes(3).try_into().unwrap();
+    let entries = vec![
+        SessionEntry {
+            name: Some("parent".into()),
+            ..changed(parent, AgentState::Working, at(0))
+        },
+        changed(other, AgentState::Working, at(1)),
+        SessionEntry {
+            name: Some("child".into()),
+            parent: Some(parent),
+            ..changed(child, AgentState::Waiting(WaitReason::Question), at(2))
+        },
+    ];
+    let rows: Vec<(PaneId, usize)> = ordered_session_rows(entries.clone(), SessionOrder::Attention)
+        .into_iter()
+        .map(|row| (row.pane, row.depth))
+        .collect();
+    assert_eq!(rows, vec![(child, 0), (parent, 0), (other, 0)]);
+    // In the order of the panes the child stays under its parent.
+    let rows: Vec<(PaneId, usize)> = ordered_session_rows(entries, SessionOrder::Panes)
+        .into_iter()
+        .map(|row| (row.pane, row.depth))
+        .collect();
+    assert_eq!(rows, vec![(parent, 0), (child, 1), (other, 0)]);
+}
+
+#[test]
+fn the_order_of_attention_leaves_out_what_has_no_row() {
+    let [shell, waiting] = panes(2).try_into().unwrap();
+    let rows = panes_in(
+        SessionOrder::Attention,
+        vec![
+            SessionEntry {
+                changed: at(0),
+                ..entry(shell, None, AgentState::Unknown)
+            },
+            changed(waiting, AgentState::Waiting(WaitReason::Question), at(1)),
+        ],
+    );
+    assert_eq!(rows, vec![waiting]);
+}
+
+#[test]
+fn news_of_the_state_an_agent_is_in_keeps_the_time_it_came_to_it() {
+    let [pane] = panes(1).try_into().unwrap();
+    let waiting = AgentState::Waiting(WaitReason::Question);
+    let mut times = StateTimes::default();
+    times.note(pane, waiting, at(1).unwrap());
+    times.note(pane, waiting, at(5).unwrap());
+    assert_eq!(times.changed(pane), at(1));
+}
+
+#[test]
+fn an_agent_that_waits_again_after_work_goes_to_the_end_of_the_waiting_ones() {
+    let [first, second] = panes(2).try_into().unwrap();
+    let waiting = AgentState::Waiting(WaitReason::Question);
+    let mut times = StateTimes::default();
+    times.note(first, waiting, at(1).unwrap());
+    times.note(second, waiting, at(2).unwrap());
+    times.note(first, AgentState::Working, at(3).unwrap());
+    times.note(first, waiting, at(4).unwrap());
+    assert_eq!(times.changed(first), at(4));
+
+    let rows = panes_in(
+        SessionOrder::Attention,
+        vec![
+            changed(first, waiting, times.changed(first)),
+            changed(second, waiting, times.changed(second)),
+        ],
+    );
+    assert_eq!(rows, vec![second, first]);
+}
+
+#[test]
+fn an_agent_whose_terminal_closed_has_no_time() {
+    let [pane] = panes(1).try_into().unwrap();
+    let mut times = StateTimes::default();
+    times.note(pane, AgentState::Working, at(1).unwrap());
+    times.forget(pane);
+    assert_eq!(times.changed(pane), None);
+    // Heard again, it has the time it is heard at.
+    times.note(pane, AgentState::Working, at(7).unwrap());
+    assert_eq!(times.changed(pane), at(7));
+}
+
+#[test]
+fn a_done_row_that_is_looked_at_goes_to_the_rest() {
+    let [idle, done] = panes(2).try_into().unwrap();
+    let entries = |unseen| {
+        vec![
+            changed(idle, AgentState::Done, at(1)),
+            SessionEntry {
+                unseen,
+                ..changed(done, AgentState::Done, at(2))
+            },
+        ]
+    };
+    assert_eq!(
+        panes_in(SessionOrder::Attention, entries(true)),
+        vec![done, idle]
+    );
+    // Looked at, it is idle, and the other idle agent has been so longer.
+    assert_eq!(
+        panes_in(SessionOrder::Attention, entries(false)),
+        vec![idle, done]
+    );
+}
+
+#[test]
+fn kept_rows_stay_where_they_were_and_new_ones_come_last() {
+    let [a, b, c, new] = panes(4).try_into().unwrap();
+    let rows = ordered_session_rows(
+        vec![
+            changed(new, AgentState::Waiting(WaitReason::Question), at(0)),
+            changed(c, AgentState::Waiting(WaitReason::Question), at(1)),
+            changed(a, AgentState::Working, at(2)),
+            changed(b, AgentState::Working, at(3)),
+        ],
+        SessionOrder::Attention,
+    );
+    // `gone` had a row before and has none now.
+    let [gone] = panes(1).try_into().unwrap();
+    let kept: Vec<PaneId> = keep_order(rows, &[a, gone, b, c])
+        .into_iter()
+        .map(|row| row.pane)
+        .collect();
+    assert_eq!(kept, vec![a, b, c, new]);
 }

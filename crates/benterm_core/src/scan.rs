@@ -59,6 +59,10 @@ pub(crate) enum Stop {
     ClearScreen,
     /// `CSI 3 J` (clear scrollback) ended at the last byte read.
     ClearScrollback,
+    /// `CSI J` or `CSI 1 J`, which erase the screen below or above the
+    /// cursor and leave the scrollback as it is, ended at the last byte
+    /// read.
+    ErasePart { above: bool },
     /// `CSI n S` (scroll up) or `CSI n M` (delete lines) ended at the last
     /// byte read.
     ScrollLines { delete: bool, count: usize },
@@ -337,6 +341,7 @@ impl Perform for Watch {
             ('J', []) if self.track_scrollback => match first {
                 2 => self.stop = Some(Stop::ClearScreen),
                 3 => self.stop = Some(Stop::ClearScrollback),
+                0 | 1 => self.stop = Some(Stop::ErasePart { above: first == 1 }),
                 _ => {}
             },
             ('S' | 'M', []) if self.track_scrollback => {

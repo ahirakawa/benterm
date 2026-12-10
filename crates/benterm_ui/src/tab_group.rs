@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use benterm_layout::titlebar::nearest_tab;
 use benterm_layout::{PaneId, TabError, TabId, TabList};
 use benterm_terminal::Notification;
 use gpui::prelude::FluentBuilder;
@@ -84,10 +85,12 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 const BAR_HEIGHT: f32 = 32.;
+/// The height of a tab, which is round at both ends.
+const TAB_HEIGHT: f32 = 24.;
+/// The space between two tabs, and before the first.
+const TAB_GAP: f32 = 4.;
 /// The space on each side of a tab's text.
 const TAB_PADDING: f32 = 14.;
-/// The thickness of the line under the selected tab.
-const INDICATOR: f32 = 2.;
 const NEW_TAB_BUTTON: f32 = 24.;
 
 /// The side of the dot before the label of a tab with a pane that needs
@@ -145,6 +148,8 @@ pub struct TabGroup {
     theme: Theme,
     /// The scroll of the tabs in the bar when there are more than fit.
     scroll: ScrollHandle,
+    /// The space at the left of the bar for the traffic lights over it.
+    leading_inset: f32,
 }
 
 impl TabGroup {
@@ -164,6 +169,7 @@ impl TabGroup {
             spawn,
             theme,
             scroll: ScrollHandle::new(),
+            leading_inset: 0.,
         }
     }
 
@@ -214,6 +220,7 @@ impl TabGroup {
             spawn,
             theme,
             scroll: ScrollHandle::new(),
+            leading_inset: 0.,
         }
     }
 
@@ -542,6 +549,26 @@ impl TabGroup {
             .unwrap_or_else(|| APP_NAME.into())
     }
 
+    /// Where the tabs were drawn last, from left to right, in the window.
+    fn tab_spans(&self) -> Vec<(f32, f32)> {
+        let scrolled = f32::from(self.scroll.offset().x);
+        (0..self.scroll.children_count())
+            .filter_map(|place| self.scroll.bounds_for_item(place))
+            .map(|tab| {
+                let left = f32::from(tab.left()) + scrolled;
+                (left, left + f32::from(tab.size.width))
+            })
+            .collect()
+    }
+
+    /// Leaves `inset` at the left of the bar, under the traffic lights.
+    pub(crate) fn set_leading_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
+        if self.leading_inset != inset {
+            self.leading_inset = inset;
+            cx.notify();
+        }
+    }
+
     /// Draws every tab with `theme`, and starts new ones with it.
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         for (_, tab) in self.tabs.iter() {
@@ -591,8 +618,11 @@ impl TabGroup {
         }
     }
 
-    /// The bar of tabs, as in the mock: the selected tab takes the pane
-    /// background and a line under it.
+    /// The bar of tabs, in the window's top row: each tab is round at both
+    /// ends, and the selected one takes the pane background and a line
+    /// around it. The parts of the bar without a tab or a button are left
+    /// to the window's top row, which moves the window: the tabs and the
+    /// buttons keep their presses from it.
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme.tabs;
         let selected = self.tabs.selected();
@@ -620,11 +650,14 @@ impl TabGroup {
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .h_full()
+                .h(px(TAB_HEIGHT))
                 .px(px(TAB_PADDING))
-                .rounded_t(px(crate::theme::RADIUS_CARD))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .text_color(hsla(theme.text))
                 .cursor_pointer()
+                .block_mouse_except_scroll()
                 // A tab that is not selected answers the mouse.
                 .when(!active, |tab| {
                     tab.opacity(0.72).hover(|tab| {
@@ -635,18 +668,9 @@ impl TabGroup {
                 })
                 .when(active, |tab| {
                     tab.bg(hsla(theme.active_background))
+                        .border_color(hsla(theme.active_indicator))
                         .text_color(hsla(theme.active_text))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(crate::design::top_highlight_bar(theme.active_background))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(INDICATOR))
-                                .bg(hsla(theme.active_indicator)),
-                        )
                 })
                 .when(attention, |tab| {
                     tab.child(
@@ -705,6 +729,9 @@ impl TabGroup {
             .id("tab-list")
             .flex()
             .flex_initial()
+            .items_center()
+            .gap(px(TAB_GAP))
+            .pl(px(TAB_GAP))
             .min_w_0()
             .h_full()
             .overflow_x_scroll()
@@ -723,6 +750,7 @@ impl TabGroup {
             .text_size(px(theme.font_size + 2.))
             .text_color(hsla(theme.text))
             .cursor_pointer()
+            .block_mouse_except_scroll()
             .hover(|button| {
                 button
                     .bg(hsla(theme.button_hover_background))
@@ -740,18 +768,14 @@ impl TabGroup {
             .items_center()
             .h_full()
             .px(px(6.))
-            .child(new)
-            .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
-                this.move_tab(dragged.id, usize::MAX, cx)
-            }));
-        // The empty end of the bar takes a tab to the right end.
+            .child(new);
         let rest = div()
-            .id("tab-bar-end")
+            .debug_selector(|| "tab-bar-end".into())
             .flex_1()
-            .h_full()
-            .on_drop(cx.listener(|this, dragged: &DraggedTab, _, cx| {
-                this.move_tab(dragged.id, usize::MAX, cx)
-            }));
+            .h_full();
+        // The space under the traffic lights.
+        let start =
+            (self.leading_inset > 0.).then(|| div().flex_none().w(px(self.leading_inset)).h_full());
         // The end of the bar is left to the switch of the views, which
         // is drawn under it: nothing of the bar is painted there.
         let painted = div()
@@ -761,12 +785,23 @@ impl TabGroup {
             .h_full()
             // In a narrow window the tabs are cut at the switch.
             .overflow_hidden()
-            .bg(hsla(theme.bar_background))
+            .bg(hsla(theme.bar_background).opacity(theme.bar_background_alpha))
             .border_b_1()
             .border_color(hsla(theme.separator))
+            .children(start)
             .child(list)
             .child(new)
             .child(rest);
+        // A tab dropped anywhere in the bar but on a tab goes to the place
+        // of the nearest one. A tab takes one dropped on it itself.
+        let painted = painted.id("tab-bar-tabs").on_drop(cx.listener(
+            |this, dragged: &DraggedTab, window, cx| {
+                let x = f32::from(window.mouse_position().x);
+                if let Some(place) = nearest_tab(&this.tab_spans(), x) {
+                    this.move_tab(dragged.id, place, cx)
+                }
+            },
+        ));
         div()
             .id("tab-bar")
             .debug_selector(|| "tab-bar".into())
@@ -835,8 +870,9 @@ impl Render for DraggedTab {
         div()
             .flex()
             .items_center()
-            .h(px(BAR_HEIGHT))
+            .h(px(TAB_HEIGHT))
             .px(px(TAB_PADDING))
+            .rounded_full()
             .bg(hsla(theme.active_background))
             .border_1()
             .border_color(hsla(theme.separator))

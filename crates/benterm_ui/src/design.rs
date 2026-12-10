@@ -49,6 +49,18 @@ pub fn subtle_border(border: Rgb, background: Rgb) -> Hsla {
     ))
 }
 
+/// [`subtle_border`] for a background drawn with `background_alpha`. On a
+/// background that is seen through, the line is `border` at the weight
+/// the opaque mix gives it, and what is under the line shows through it,
+/// as the background's own color does in the mix.
+pub fn subtle_border_over(border: Rgb, background: Rgb, background_alpha: f32) -> Hsla {
+    if background_alpha < 1. {
+        with_alpha(border, 0.55)
+    } else {
+        subtle_border(border, background)
+    }
+}
+
 /// A translucent backdrop color placed behind floating modals to separate them
 /// from bright or busy terminal output.
 pub fn scrim(background: Rgb) -> Hsla {
@@ -223,6 +235,29 @@ mod tests {
         let high = with_alpha(Rgb(100, 120, 140), 2.0);
         assert_eq!(low.a, 0.0);
         assert_eq!(high.a, 1.0);
+    }
+
+    #[test]
+    fn a_subtle_border_over_an_opaque_background_is_the_mixed_color() {
+        let border = Rgb(0x39, 0x3b, 0x41);
+        let background = Rgb(0x25, 0x26, 0x2a);
+        assert_eq!(
+            subtle_border_over(border, background, 1.0),
+            subtle_border(border, background)
+        );
+    }
+
+    #[test]
+    fn a_subtle_border_over_a_see_through_background_does_not_take_its_rgb() {
+        let border = Rgb(0x39, 0x3b, 0x41);
+        for alpha in [0.0, 0.5] {
+            let over_black = subtle_border_over(border, Rgb(0, 0, 0), alpha);
+            let over_white = subtle_border_over(border, Rgb(255, 255, 255), alpha);
+            assert_eq!(over_black, over_white, "{alpha}");
+            // What is under the line shows through it as the background
+            // does through the opaque mix.
+            assert_eq!(over_black, with_alpha(border, 0.55), "{alpha}");
+        }
     }
 
     #[test]

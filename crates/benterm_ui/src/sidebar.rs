@@ -471,6 +471,11 @@ impl BentermWindow {
     /// Toggles the sidebar between full width and the collapsed icon rail.
     pub(crate) fn toggle_sidebar_collapse(&mut self, cx: &mut Context<Self>) {
         self.sidebar.collapsed = !self.sidebar.collapsed;
+        if self.sidebar.collapsed {
+            // The list is gone from under the pointer, which it is not
+            // told of.
+            self.forget_session_hover();
+        }
         cx.notify();
     }
 
@@ -597,9 +602,14 @@ impl BentermWindow {
             .items_center()
             .gap(px(6.))
             .w(px(COLLAPSED_WIDTH))
-            .h_full()
+            .flex_1()
+            .min_h_0()
             .py(px(8.))
-            .bg(hsla(theme.background))
+            // A blurred window draws this color under the sidebar already;
+            // drawn again, its alpha would tint the sidebar twice.
+            .when(!self.settings.theme().window.blurred, |sidebar| {
+                sidebar.bg(hsla(theme.background))
+            })
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
             .child(expand)
@@ -615,7 +625,11 @@ impl BentermWindow {
                 div()
                     .w(px(24.))
                     .h(px(1.))
-                    .bg(crate::design::subtle_border(theme.border, theme.background)),
+                    .bg(crate::design::subtle_border_over(
+                        theme.border,
+                        theme.background,
+                        theme.background_alpha,
+                    )),
             )
             .child(
                 div()
@@ -625,6 +639,25 @@ impl BentermWindow {
                     .gap(px(4.))
                     .children(session_dots),
             )
+    }
+
+    /// The sidebar below the window's top row, where the traffic lights
+    /// are. A full-screen window, which has no traffic lights, starts it
+    /// at the top.
+    pub(crate) fn sidebar_under_titlebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let top = benterm_layout::titlebar::top_space(window.is_fullscreen());
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .pt(px(top))
+            .child(self.sidebar(window, cx))
+            .into_any_element()
     }
 
     /// The sidebar, as the mock's. Its upper part is the list of
@@ -757,8 +790,13 @@ impl BentermWindow {
             .flex_col()
             .flex_none()
             .w(px(WIDTH))
-            .h_full()
-            .bg(hsla(theme.background))
+            .flex_1()
+            .min_h_0()
+            // A blurred window draws this color under the sidebar already;
+            // drawn again, its alpha would tint the sidebar twice.
+            .when(!self.settings.theme().window.blurred, |sidebar| {
+                sidebar.bg(hsla(theme.background))
+            })
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
             // What takes the keyboard is an element that nothing is drawn
@@ -1040,7 +1078,11 @@ impl BentermWindow {
                         .bottom_0()
                         .left(px((CHEVRON_INSET + CHEVRON / 2. - INDICATOR - 6.).max(2.)))
                         .w(px(1.))
-                        .bg(crate::design::subtle_border(theme.border, theme.background)),
+                        .bg(crate::design::subtle_border_over(
+                            theme.border,
+                            theme.background,
+                            theme.background_alpha,
+                        )),
                 )
             })
             .border_l(px(INDICATOR))

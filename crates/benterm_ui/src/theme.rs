@@ -66,6 +66,7 @@ pub fn installed_mono_font(theme: &TerminalTheme, cx: &gpui::App) -> gpui::Share
 /// The theme of the whole application.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
+    pub window: WindowTheme,
     pub terminal: TerminalTheme,
     pub notice: NoticeTheme,
     pub sidebar: SidebarTheme,
@@ -93,9 +94,12 @@ impl Theme {
         let c = &config.colors.terminal;
         let settings = &config.terminal;
         let palette = &config.palette;
+        let blurred = config.window.blur;
         Self {
+            window: WindowTheme { blurred },
             terminal: TerminalTheme {
                 background: rgb(c.background),
+                background_alpha: background_alpha(c.background, blurred),
                 foreground: rgb(c.foreground),
                 cursor: rgb(c.cursor),
                 cursor_text: rgb(c.cursor_text),
@@ -153,10 +157,31 @@ fn rgb(color: Rgba) -> Rgb {
     Rgb(color.r, color.g, color.b)
 }
 
+/// The alpha a background of the window is drawn with: its own on a
+/// blurred window, else none, so that an opaque window stays opaque.
+fn background_alpha(color: Rgba, blurred: bool) -> f32 {
+    if blurred {
+        f32::from(color.a) / 255.
+    } else {
+        1.
+    }
+}
+
+/// How the window's background is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowTheme {
+    /// Whether what is behind the window shows through it, blurred, and
+    /// tinted by the backgrounds drawn with their alpha.
+    pub blurred: bool,
+}
+
 /// How a terminal pane looks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerminalTheme {
     pub background: Rgb,
+    /// What the pane's background is drawn with: 1 unless the window is
+    /// blurred. What else takes the background color stays opaque.
+    pub background_alpha: f32,
     pub foreground: Rgb,
     pub cursor: Rgb,
     /// The character under a filled block cursor.
@@ -189,7 +214,11 @@ pub struct NoticeTheme {
 /// The sidebar on the left, which lists the workspaces.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarTheme {
+    /// Also the background of the window around the panes.
     pub background: Rgb,
+    /// What the sidebar, the window and the frame around the panes are
+    /// drawn with: 1 unless the window is blurred.
+    pub background_alpha: f32,
     /// The line between the sidebar and the tabs.
     pub border: Rgb,
     pub section_header_text: Rgb,
@@ -227,6 +256,7 @@ impl SidebarTheme {
         let status = &config.colors.status;
         Self {
             background: rgb(c.background),
+            background_alpha: background_alpha(c.background, config.window.blur),
             border: rgb(c.border),
             section_header_text: rgb(c.section_header_text),
             item_text: rgb(c.item_text),
@@ -258,6 +288,8 @@ impl SidebarTheme {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabTheme {
     pub bar_background: Rgb,
+    /// What the bar is drawn with: 1 unless the window is blurred.
+    pub bar_background_alpha: f32,
     pub text: Rgb,
     /// The small text after a tab's title, such as its number of panes.
     pub secondary_text: Rgb,
@@ -281,6 +313,7 @@ impl TabTheme {
         let c = &config.colors.tab;
         Self {
             bar_background: rgb(c.bar_background),
+            bar_background_alpha: background_alpha(c.bar_background, config.window.blur),
             text: rgb(c.text),
             secondary_text: rgb(c.secondary_text),
             active_background: rgb(c.active_background),
@@ -664,6 +697,7 @@ impl TerminalTheme {
             background: self.background,
             cursor: self.cursor,
             palette,
+            background_is_translucent: self.background_alpha < 1.,
         }
     }
 

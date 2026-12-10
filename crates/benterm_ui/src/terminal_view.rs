@@ -61,6 +61,12 @@ actions!(
         Copy,
         /// Types the text on the clipboard into the terminal.
         Paste,
+        /// Scrolls the line of the prompt above the top of the pane to the
+        /// top, when the shell marks its prompts.
+        ScrollToPreviousPrompt,
+        /// Scrolls the line of the next prompt below the top of the pane
+        /// to the top, when the shell marks its prompts.
+        ScrollToNextPrompt,
     ]
 );
 
@@ -73,6 +79,9 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-c", Copy, context),
         KeyBinding::new("cmd-v", Paste, context),
+        // As in Ghostty.
+        KeyBinding::new("cmd-up", ScrollToPreviousPrompt, context),
+        KeyBinding::new("cmd-down", ScrollToNextPrompt, context),
         // A terminal has nothing to undo, cut or select all of, as in
         // Ghostty. The keys are bound so that the terminal takes them
         // and sends nothing, and so that the Edit menu shows them.
@@ -1702,6 +1711,55 @@ impl TerminalView {
         }
     }
 
+    fn on_scroll_to_previous_prompt(
+        &mut self,
+        _: &ScrollToPreviousPrompt,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_prompt(PageScroll::Up, cx);
+    }
+
+    fn on_scroll_to_next_prompt(
+        &mut self,
+        _: &ScrollToNextPrompt,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_prompt(PageScroll::Down, cx);
+    }
+
+    /// Scrolls the line of the prompt above or below the top line of the
+    /// pane to the top. Without the shell's marks there is no prompt, and
+    /// nothing moves.
+    fn scroll_to_prompt(&mut self, direction: PageScroll, cx: &mut Context<Self>) {
+        let line_height = f32::from(self.metrics.line_height);
+        let history = self.screen.scrollback_len;
+        let visible = self
+            .scroll
+            .visible(line_height, self.screen.size.rows, history);
+        // A line cut off at the top is above the top line: going up
+        // shows it whole, and going down starts from it, so the prompt on
+        // the line below it is next.
+        let evicted = self.screen.scrollback_evicted;
+        let first = evicted + visible.first_line as u64;
+        let prompt = match direction {
+            PageScroll::Up => self
+                .terminal
+                .prompt_before(first + u64::from(visible.shift > 0.0)),
+            PageScroll::Down => self.terminal.prompt_after(first),
+        };
+        let Some(line) = prompt.and_then(|line| usize::try_from(line.checked_sub(evicted)?).ok())
+        else {
+            return;
+        };
+        let before = self.scroll;
+        self.scroll.scroll_line_to_top(line, line_height, history);
+        if self.scroll != before {
+            cx.notify();
+        }
+    }
+
     /// The text of the terminal as the socket API gives it: the screen,
     /// or with a number the last lines of the scrollback and the screen
     /// together. It does not depend on where the view is scrolled to.
@@ -2462,6 +2520,7 @@ impl TerminalView {
             italic: false,
             underline: Underline::None,
             strikeout: false,
+            faint: false,
         };
         let segments = self
             .composition
@@ -2521,6 +2580,7 @@ impl TerminalView {
                 italic: cell.attrs.italic,
                 underline: Underline::None,
                 strikeout: false,
+                faint: false,
             };
             let run = StyleRun {
                 len: text.len(),
@@ -2605,7 +2665,11 @@ fn shape_text(
             TextRun {
                 len: run.len,
                 font,
-                color: hsla(style.fg),
+                color: if style.faint {
+                    hsla(style.fg).opacity(0.5)
+                } else {
+                    hsla(style.fg)
+                },
                 background_color: None,
                 // GPUI draws straight and wavy underlines only; double,
                 // dotted and dashed ones are drawn straight.
@@ -2885,7 +2949,7 @@ impl Render for TerminalView {
         div()
             .relative()
             .size_full()
-            .bg(hsla(self.theme.terminal.background))
+            .bg(hsla(self.theme.terminal.background).opacity(self.theme.terminal.background_alpha))
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2894,6 +2958,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_open_search))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_scroll_to_previous_prompt))
+            .on_action(cx.listener(Self::on_scroll_to_next_prompt))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_action(|_: &Undo, _, _| {})
             .on_action(|_: &Redo, _, _| {})

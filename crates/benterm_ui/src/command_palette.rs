@@ -480,7 +480,7 @@ impl BentermWindow {
     /// Closes the palette, gives the keyboard back to the focused pane of
     /// the selected tab, or to the peek the palette was opened over, and
     /// runs `action` there if there is one.
-    fn close_command_palette(
+    pub(crate) fn close_command_palette(
         &mut self,
         action: Option<Box<dyn Action>>,
         window: &mut Window,

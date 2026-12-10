@@ -472,3 +472,63 @@ fn the_progress_board_takes_its_colors_and_the_state_colors_from_the_config() {
     assert_eq!(board.waiting, Rgb(1, 2, 3));
     assert_eq!(board.range_active_background, Rgb(4, 5, 6));
 }
+
+const TRANSLUCENT_BACKGROUNDS: &str = "[colors.terminal]\nbackground = \"#04050680\"\n\
+     [colors.sidebar]\nbackground = \"#01020340\"\n\
+     [colors.tab]\nbar_background = \"#070809c0\"\n";
+
+#[test]
+fn the_window_is_opaque_and_the_backgrounds_drop_their_alpha_by_default() {
+    let theme = Theme::default();
+    assert!(!theme.window.blurred);
+    assert_eq!(theme.terminal.background_alpha, 1.0);
+    assert_eq!(theme.sidebar.background_alpha, 1.0);
+    assert_eq!(theme.tabs.bar_background_alpha, 1.0);
+
+    let theme = from_toml(TRANSLUCENT_BACKGROUNDS);
+    assert!(!theme.window.blurred);
+    assert_eq!(theme.terminal.background, Rgb(4, 5, 6));
+    assert_eq!(theme.terminal.background_alpha, 1.0);
+    assert_eq!(theme.sidebar.background, Rgb(1, 2, 3));
+    assert_eq!(theme.sidebar.background_alpha, 1.0);
+    assert_eq!(theme.tabs.bar_background, Rgb(7, 8, 9));
+    assert_eq!(theme.tabs.bar_background_alpha, 1.0);
+}
+
+#[test]
+fn a_blurred_window_keeps_the_alpha_of_the_backgrounds() {
+    let theme = from_toml(&format!("{TRANSLUCENT_BACKGROUNDS}[window]\nblur = true\n"));
+    assert!(theme.window.blurred);
+    assert_eq!(theme.terminal.background, Rgb(4, 5, 6));
+    assert_eq!(theme.terminal.background_alpha, 128. / 255.);
+    assert_eq!(theme.sidebar.background, Rgb(1, 2, 3));
+    assert_eq!(theme.sidebar.background_alpha, 64. / 255.);
+    assert_eq!(theme.tabs.bar_background, Rgb(7, 8, 9));
+    assert_eq!(theme.tabs.bar_background_alpha, 192. / 255.);
+}
+
+#[test]
+fn a_blurred_window_with_opaque_colors_keeps_them_opaque() {
+    let theme = from_toml("[window]\nblur = true\n");
+    assert!(theme.window.blurred);
+    assert_eq!(theme.terminal.background_alpha, 1.0);
+    assert_eq!(theme.sidebar.background_alpha, 1.0);
+    assert_eq!(theme.tabs.bar_background_alpha, 1.0);
+}
+
+#[test]
+fn the_reported_colors_say_whether_the_pane_background_is_see_through() {
+    let opaque = from_toml(TRANSLUCENT_BACKGROUNDS)
+        .terminal
+        .reported_colors();
+    assert!(!opaque.background_is_translucent);
+    let blurred = from_toml(&format!("{TRANSLUCENT_BACKGROUNDS}[window]\nblur = true\n"));
+    assert!(blurred.terminal.reported_colors().background_is_translucent);
+    let blurred_opaque = from_toml("[window]\nblur = true\n");
+    assert!(
+        !blurred_opaque
+            .terminal
+            .reported_colors()
+            .background_is_translucent
+    );
+}
