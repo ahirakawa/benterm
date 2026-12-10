@@ -2,6 +2,7 @@
 //! Enter or a click runs one.
 
 use benterm_terminal::PtyConfig;
+use benterm_ui::session_rows::SessionOrder;
 use benterm_ui::settings::ConfigFeed;
 use benterm_ui::{BentermWindow, NewTab, bind_keys, open_terminal_window};
 use gpui::{
@@ -133,6 +134,8 @@ fn the_tab_pane_and_workspace_commands_are_listed_with_their_keys(cx: &mut TestA
         ("Workspace: Select Next Workspace", "⌃⌘]"),
         ("Workspace: Select Previous Workspace", "⌃⌘["),
         ("Workspace: Rename Workspace", "⇧⌘R"),
+        ("Terminal: Scroll To Previous Prompt", "⌘↑"),
+        ("Terminal: Scroll To Next Prompt", "⌘↓"),
     ] {
         assert!(
             shown.contains(&(name.to_owned(), keys.to_owned())),
@@ -242,6 +245,27 @@ fn enter_runs_a_workspace_command(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_palette_orders_the_session_list_the_other_way(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    let order = |cx: &mut VisualTestContext| {
+        window
+            .read_with(cx, |root, _| root.session_order())
+            .unwrap()
+    };
+    assert_eq!(order(&mut cx), SessionOrder::Panes);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("toggle session order");
+    assert_eq!(
+        names(window, &mut cx).first().map(String::as_str),
+        Some("Session List: Toggle Session Order")
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(order(&mut cx), SessionOrder::Attention);
+    assert!(terminal_has_focus(window, &mut cx));
+}
+
+#[gpui::test]
 fn escape_closes_the_palette_without_running_anything(cx: &mut TestAppContext) {
     let (window, mut cx) = open("sleep 100", cx);
     cx.simulate_keystrokes("cmd-k");
@@ -329,4 +353,38 @@ fn palette_runs_pane_resize_and_toggle_zoom(cx: &mut TestAppContext) {
         .read_with(&cx, |root, cx| root.grid(cx).read(cx).zoomed())
         .unwrap();
     assert!(zoomed.is_some());
+}
+
+#[gpui::test]
+fn the_palette_scrolls_to_the_previous_and_the_next_prompt(cx: &mut TestAppContext) {
+    // Prompts the shell marked on lines 0 and 100, each with more output
+    // than the screen holds.
+    let output = r"\r\n".repeat(100);
+    let script =
+        format!(r"printf '\033]133;A\007$ one{output}\033]133;A\007$ two{output}end'; sleep 100");
+    let (window, mut cx) = open(&script, cx);
+    let terminal = window
+        .update(&mut cx, |root, _, cx| root.terminal(cx))
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !terminal.read_with(&cx, |view, _| {
+        view.screen()
+            .rows
+            .iter()
+            .any(|row| row.text().contains("end"))
+    }) {
+        assert!(std::time::Instant::now() < deadline, "no output");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cx.run_until_parked();
+    }
+    let mut run = |name: &str| {
+        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        terminal.read_with(&cx, |view, _| view.visible_lines().start)
+    };
+    assert_eq!(run("scroll to previous prompt"), 100);
+    assert_eq!(run("scroll to previous prompt"), 0);
+    assert_eq!(run("scroll to next prompt"), 100);
 }

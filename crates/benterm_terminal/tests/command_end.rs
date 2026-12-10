@@ -90,3 +90,13 @@ fn every_end_is_taken_once_in_order_and_the_last_one_stays() {
     assert!(h.terminal.take_command_ends().is_empty());
     assert_eq!(h.terminal.last_command_end(), Some(end(Some(0))));
 }
+
+#[test]
+fn the_lines_of_the_prompts_can_be_read() {
+    let mut h = sh(r"printf '\033]133;A\007$ a\r\n1\r\n\033]133;A\007$ b\r\ndone'; sleep 5");
+    h.wait_for("done");
+    assert_eq!(h.terminal.prompt_before(3), Some(2));
+    assert_eq!(h.terminal.prompt_before(2), Some(0));
+    assert_eq!(h.terminal.prompt_after(0), Some(2));
+    assert_eq!(h.terminal.prompt_after(2), None);
+}

@@ -811,7 +811,11 @@ impl BentermWindow {
 
     /// The switch of the views, at the right end of the one bar above
     /// the pane area: a group of small buttons, the shown view's lit.
-    fn view_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `tabs_shown` says whether the tabs are in the bar, which leave the
+    /// switch's end of it unpainted.
+    fn view_switch(&self, tabs_shown: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let paints_background =
+            view_switch_paints_background(tabs_shown, self.settings.theme().window.blurred);
         let theme = &self.settings.theme().tabs;
         let switches = MainView::ALL.into_iter().map(|view| {
             let active = view == self.main_view;
@@ -833,11 +837,14 @@ impl BentermWindow {
                     }
                 })
                 .child(view.label())
+                // The press is the switch's, not the window's to move.
+                .block_mouse_except_scroll()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| this.show_view(view, window, cx)),
                 )
         });
+        // Left of the switches it is an empty part of the window's top row.
         div()
             .id("view-switch")
             .debug_selector(|| "view-switch".into())
@@ -846,7 +853,9 @@ impl BentermWindow {
             .right_0()
             .w(px(VIEW_SWITCH_WIDTH))
             .h(px(BAR_HEIGHT))
-            .bg(hsla(theme.bar_background))
+            .when(paints_background, |switch| {
+                switch.bg(hsla(theme.bar_background).opacity(theme.bar_background_alpha))
+            })
             .border_b_1()
             .border_color(hsla(theme.separator))
             .flex()
@@ -870,7 +879,8 @@ impl BentermWindow {
 
     /// The bar above a view that has no tabs of its own, with the name
     /// of the view where the tabs of the terminals are.
-    fn view_bar(&self) -> impl IntoElement {
+    /// The bar is an empty part of the window's top row.
+    fn view_bar(&self, leading_inset: f32) -> impl IntoElement {
         let theme = &self.settings.theme().tabs;
         div()
             .id("view-bar")
@@ -880,17 +890,34 @@ impl BentermWindow {
             .items_center()
             .h(px(BAR_HEIGHT))
             .px(px(TAB_PADDING))
-            .bg(hsla(theme.bar_background))
+            .pl(px(TAB_PADDING + leading_inset))
+            .bg(hsla(theme.bar_background).opacity(theme.bar_background_alpha))
             .border_b_1()
             .border_color(hsla(theme.separator))
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
             .text_color(hsla(theme.active_text))
-            .child(self.main_view.label())
+            .child(
+                div()
+                    .debug_selector(|| "view-bar-label".into())
+                    .child(self.main_view.label()),
+            )
     }
 
-    /// The bar of views over what the pane area shows.
-    pub(crate) fn main_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The bar of views over what the pane area shows, and under it the
+    /// `notice` about the settings, if there is one.
+    pub(crate) fn main_area(
+        &mut self,
+        notice: Option<AnyElement>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The bar at the top is in the row of the traffic lights, right of
+        // the sidebar and the line around the area.
+        let leading_inset = benterm_layout::titlebar::leading_inset(
+            window.is_fullscreen(),
+            self.sidebar_width() + 1.,
+        );
         let mut shown_is_tabs = false;
         let shown = match (self.main_view, &self.board) {
             (MainView::ProgressBoard, Some(open)) => {
@@ -939,14 +966,24 @@ impl BentermWindow {
                 self.tabs().clone().into_any_element()
             }
         };
+        if shown_is_tabs {
+            self.tabs()
+                .clone()
+                .update(cx, |tabs, cx| tabs.set_leading_inset(leading_inset, cx));
+        }
         // The terminals have their tabs in the bar; another view has its
         // name there.
         let tabs_shown = shown_is_tabs;
         let theme = self.settings.theme();
-        let inset_border =
-            crate::design::subtle_border(theme.tabs.separator, theme.sidebar.background);
+        let inset_border = crate::design::subtle_border_over(
+            theme.tabs.separator,
+            theme.sidebar.background,
+            theme.sidebar.background_alpha,
+        );
         div()
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -956,24 +993,56 @@ impl BentermWindow {
             .child(
                 div()
                     .relative()
-                    .size_full()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .rounded(px(crate::theme::RADIUS_PANEL))
                     .border_1()
                     .border_color(inset_border)
                     .overflow_hidden()
-                    .when(!tabs_shown, |area| area.child(self.view_bar()))
+                    .when(!tabs_shown, |area| area.child(self.view_bar(leading_inset)))
                     // Before what is shown, as the bar of the views was: GPUI
                     // looks the keys of the commands up in the contexts of what
                     // was drawn last, which has to be the focused pane. Nothing
                     // is drawn over the end of the bar the switch is at.
-                    .child(self.view_switch(cx))
+                    .child(self.view_switch(tabs_shown, cx))
                     .child(div().relative().flex_1().min_h_0().child(shown))
                     // The peek covers the bar too: its own bar takes its place.
-                    .children(self.peek_overlay(cx)),
+                    .children(self.peek_overlay(leading_inset, window, cx)),
             )
+            // Below the pane area, where it leaves the top row to the
+            // traffic lights and the tabs.
+            .children(notice.map(|notice| div().flex_none().pt(px(4.)).child(notice)))
             .into_any_element()
+    }
+}
+
+/// Whether the switch of the views paints the bar's background under it.
+/// The tabs leave its end of the bar unpainted. The bar of another view
+/// is painted there already, and on a blurred window painting it again
+/// would add the bar's tint twice.
+fn view_switch_paints_background(tabs_shown: bool, blurred: bool) -> bool {
+    tabs_shown || !blurred
+}
+
+#[cfg(test)]
+mod view_switch_tests {
+    use super::view_switch_paints_background;
+
+    #[test]
+    fn the_switch_paints_its_background_beside_the_tabs() {
+        assert!(view_switch_paints_background(true, false));
+        assert!(view_switch_paints_background(true, true));
+    }
+
+    #[test]
+    fn over_the_bar_of_another_view_only_an_opaque_window_paints_it_again() {
+        // The bar of the view is painted under the switch already; on a
+        // blurred window a second coat would make the end of the bar darker.
+        assert!(view_switch_paints_background(false, false));
+        assert!(!view_switch_paints_background(false, true));
     }
 }
 

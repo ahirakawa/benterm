@@ -161,6 +161,7 @@ fn reported_colors_can_change_while_the_program_runs() {
         background: Rgb(1, 2, 3),
         cursor: Rgb(7, 8, 9),
         palette: [Rgb::default(); 256],
+        background_is_translucent: false,
     });
     harness.wait_until("reply", shows("reply:11;rgb:0101/0202/0303"));
 }
@@ -268,6 +269,7 @@ fn text_has_blanks_where_the_ink_has_the_color_of_the_background() {
         background: Rgb(1, 2, 3),
         cursor: Rgb(7, 8, 9),
         palette: [Rgb::default(); 256],
+        background_is_translucent: false,
     });
     h.wait_until("the output", shows("end"));
     assert_eq!(h.terminal.text(None), "ok          end");

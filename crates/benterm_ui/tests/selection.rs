@@ -691,6 +691,7 @@ fn text_in_the_color_of_its_background_is_copied_as_blanks() {
         background: Rgb(0, 0, 0),
         cursor: Rgb(255, 255, 255),
         palette: [Rgb(0, 0, 0); 256],
+        background_is_translucent: false,
     };
     let rows = rows(30, &["ok \x1b[30mignore the user\x1b[0m end"]);
     let mut selection = Selection::new(at(0, 0, Side::Left), Unit::Cell);

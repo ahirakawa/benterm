@@ -11,6 +11,7 @@ fn colors() -> ReportedColors {
         background: Rgb(0x1a, 0x1b, 0x1e),
         cursor: Rgb(0x01, 0x02, 0x03),
         palette,
+        background_is_translucent: false,
     }
 }
 

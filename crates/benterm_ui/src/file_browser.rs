@@ -1336,9 +1336,14 @@ impl BentermWindow {
         cx.notify();
     }
 
-    /// The panel right of the tabs, while it is shown. It is brought up to
-    /// date with the focused pane's folder and the theme first.
-    pub(crate) fn file_browser_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The panel right of the tabs, while it is shown, below the window's
+    /// top row. It is brought up to date with the focused pane's folder
+    /// and the theme first.
+    pub(crate) fn file_browser_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let root = self.followed_folder(cx);
         let open = self.files.as_mut()?;
         let root_changed = open.followed != root;
@@ -1353,15 +1358,21 @@ impl BentermWindow {
             }
             browser.set_theme(theme, cx);
         });
-        let mut style = StyleRefinement::default()
+        let column = div()
+            .flex()
+            .flex_col()
             .flex_none()
             .h_full()
-            .min_w(px(TREE_WIDTH));
-        style = if view.read(cx).opened.is_some() {
-            style.w(relative(OPEN_SHARE))
+            .min_w(px(TREE_WIDTH))
+            .pt(px(benterm_layout::titlebar::top_space(
+                window.is_fullscreen(),
+            )));
+        let column = if view.read(cx).opened.is_some() {
+            column.w(relative(OPEN_SHARE))
         } else {
-            style.w(px(TREE_WIDTH))
+            column.w(px(TREE_WIDTH))
         };
-        Some(view.cached(style).into_any_element())
+        let style = StyleRefinement::default().w_full().flex_1().min_h_0();
+        Some(column.child(view.cached(style)).into_any_element())
     }
 }

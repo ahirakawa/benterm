@@ -646,6 +646,7 @@ fn the_panes_behind_of_a_restored_session_are_fitted_with_the_first_frame(cx: &m
         selected_workspace: 0,
         workspaces_made: 2,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![
             Workspace {
                 task: None,

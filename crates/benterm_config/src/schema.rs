@@ -5,6 +5,7 @@
 //! changing a palette color also changes the components that use it unless
 //! the file sets those components too.
 
+use crate::attention::{Alerts, AttentionSettings};
 use crate::color::Rgba;
 use crate::ipc::IpcSettings;
 use crate::pty_log::PtyLogSettings;
@@ -13,6 +14,7 @@ use crate::report::ReportSettings;
 use crate::role::Agent;
 use crate::session::SessionSettings;
 use crate::stall::StallSettings;
+use crate::window::WindowSettings;
 use crate::worktrees::WorktreeSettings;
 use toml::Table;
 
@@ -523,6 +525,7 @@ pub struct Config {
     pub colors: Colors,
     pub terminal: TerminalSettings,
     pub ui: UiSettings,
+    pub window: WindowSettings,
     pub pty_log: PtyLogSettings,
     pub session: SessionSettings,
     pub worktrees: WorktreeSettings,
@@ -530,6 +533,7 @@ pub struct Config {
     pub stall: StallSettings,
     pub report: ReportSettings,
     pub ipc: IpcSettings,
+    pub attention: AttentionSettings,
 }
 
 impl Config {
@@ -538,6 +542,7 @@ impl Config {
         "colors",
         "terminal",
         "ui",
+        "window",
         "pty_log",
         "session",
         "worktrees",
@@ -545,6 +550,7 @@ impl Config {
         "stall",
         "report",
         "ipc",
+        "attention",
     ];
 
     pub(crate) fn read(r: &mut Reader, root: &Table) -> Self {
@@ -558,6 +564,8 @@ impl Config {
         let terminal = TerminalSettings::read(r, terminal_table);
         let ui_table = r.table(root, "", "ui");
         let ui = UiSettings::read(r, ui_table);
+        let window_table = r.table(root, "", "window");
+        let window = WindowSettings::read(r, window_table);
         let pty_log_table = r.table(root, "", "pty_log");
         let pty_log = PtyLogSettings::read(r, pty_log_table);
         let session_table = r.table(root, "", "session");
@@ -572,11 +580,14 @@ impl Config {
         let report = ReportSettings::read(r, report_table);
         let ipc_table = r.table(root, "", "ipc");
         let ipc = IpcSettings::read(r, ipc_table);
+        let attention_table = r.table(root, "", "attention");
+        let attention = AttentionSettings::read(r, attention_table);
         Self {
             palette,
             colors,
             terminal,
             ui,
+            window,
             pty_log,
             session,
             worktrees,
@@ -584,6 +595,7 @@ impl Config {
             stall,
             report,
             ipc,
+            attention,
         }
     }
 }
@@ -596,6 +608,7 @@ impl Default for Config {
             palette,
             terminal: TerminalSettings::default(),
             ui: UiSettings::default(),
+            window: WindowSettings::default(),
             pty_log: PtyLogSettings::default(),
             session: SessionSettings::default(),
             worktrees: WorktreeSettings::default(),
@@ -603,6 +616,7 @@ impl Default for Config {
             stall: StallSettings::default(),
             report: ReportSettings::default(),
             ipc: IpcSettings::default(),
+            attention: AttentionSettings::default(),
         }
     }
 }
@@ -619,6 +633,7 @@ pub fn setting_keys() -> Vec<String> {
     }
     add("terminal", TerminalSettings::KEYS);
     add("ui", UiSettings::KEYS);
+    add("window", WindowSettings::KEYS);
     add("pty_log", PtyLogSettings::KEYS);
     add("session", SessionSettings::KEYS);
     add("worktrees", WorktreeSettings::KEYS);
@@ -626,5 +641,8 @@ pub fn setting_keys() -> Vec<String> {
     add("stall", StallSettings::KEYS);
     add("report", ReportSettings::KEYS);
     add("ipc", IpcSettings::KEYS);
+    for state in AttentionSettings::STATES {
+        add(&format!("attention.{state}"), Alerts::KEYS);
+    }
     keys
 }

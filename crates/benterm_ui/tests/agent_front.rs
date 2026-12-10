@@ -305,6 +305,7 @@ fn save_a_pane_that_showed_the_agent(place: &Place) {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![Workspace {
             task: None,
             name: "Workspace 1".into(),

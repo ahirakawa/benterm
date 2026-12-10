@@ -36,6 +36,7 @@ pub mod menu;
 pub mod name_editor;
 mod pane_area;
 mod pane_grid;
+mod pane_history;
 mod peek;
 mod progress_board;
 pub mod recording;
@@ -58,6 +59,7 @@ pub mod terminal_search;
 mod terminal_view;
 pub mod theme;
 pub mod timeline;
+pub mod titlebar;
 pub mod toast;
 pub mod tooltip;
 pub mod viewport;
@@ -74,7 +76,7 @@ use futures::StreamExt;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, EntityId, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Render, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, div, px, size,
 };
 
 use crate::browser::BrowserError;
@@ -140,6 +142,7 @@ pub fn bind_keys(cx: &mut App) {
     name_editor::bind_keys(cx);
     local_issue_form::bind_keys(cx);
     pane_grid::bind_keys(cx);
+    pane_history::bind_keys(cx);
     peek::bind_keys(cx);
     report_panel::bind_keys(cx);
     progress_board::bind_keys(cx);
@@ -197,11 +200,17 @@ pub struct BentermWindow {
     epic_prompt: Option<issue_graph_view::OpenEpicPrompt>,
     /// The GitHub reader used by the Issues tab.
     epic_reader: std::sync::Arc<dyn issue_graph_view::EpicReader>,
+    /// A press on the empty part of the window's top row, which moves the
+    /// window when the mouse moves.
+    window_drag: benterm_layout::titlebar::WindowDrag,
     /// The peek at an agent, while it is open.
     peek: Option<peek::OpenPeek>,
     /// The panel of a checked report, while it is open.
     report_panel: Option<report_panel::OpenPanel>,
     settings: Settings,
+    /// What the window's background was last set to. The window opens
+    /// opaque, and a draw sets it again when the settings change it.
+    background_appearance: WindowBackgroundAppearance,
     /// The user closed the bar; it opens again on the next change.
     dismissed: bool,
     /// Saves the session, if this window's session is saved.
@@ -218,6 +227,8 @@ pub struct BentermWindow {
     /// The panes that need the user, and how the user is told.
     attention: attention::WindowAttention,
     agent_history: agent_history::AgentRecorder,
+    /// The panes the user was in, for Back and Forward.
+    pane_history: benterm_layout::PaneHistory,
     sessions: session_list::Sessions,
     /// What starts the terminals of the agents, if the window has its
     /// panes started by [`ipc::open_window`].
@@ -317,9 +328,11 @@ impl BentermWindow {
             issues: None,
             epic_prompt: None,
             epic_reader: Self::default_epic_reader(),
+            window_drag: Default::default(),
             peek: None,
             report_panel: None,
             settings,
+            background_appearance: WindowBackgroundAppearance::Opaque,
             dismissed: false,
             session: None,
             session_notice: None,
@@ -329,6 +342,7 @@ impl BentermWindow {
             graph: agent_graph::AgentGraph::default(),
             attention: attention::WindowAttention::default(),
             agent_history: agent_history::AgentRecorder::default(),
+            pane_history: benterm_layout::PaneHistory::default(),
             sessions: session_list::Sessions::default(),
             shells: None,
             role_notice: None,
@@ -782,8 +796,30 @@ impl BentermWindow {
             }
             self.set_session_theme(&theme.sidebar, cx);
         }
+        // The badge may count other states now.
+        self.show_badge(cx);
         self.dismissed = false;
         cx.notify();
+    }
+
+    /// What the window's background was last set to.
+    pub fn background_appearance(&self) -> WindowBackgroundAppearance {
+        self.background_appearance
+    }
+
+    /// Sets the window's background to what the settings ask for, when
+    /// it is not that already.
+    fn sync_background_appearance(&mut self, window: &Window) {
+        let wanted = if self.settings.theme().window.blurred {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        if wanted != self.background_appearance {
+            window.set_background_appearance(wanted);
+            BACKGROUND_APPEARANCES_SET.with_borrow_mut(|set| set.push(wanted));
+            self.background_appearance = wanted;
+        }
     }
 
     /// The messages about the config file the window shows now.
@@ -846,6 +882,7 @@ impl BentermWindow {
         });
         div()
             .flex()
+            .debug_selector(|| "notice-bar".into())
             .flex_none()
             .px_3()
             .py_2()
@@ -891,10 +928,12 @@ impl Render for BentermWindow {
         .filter(|(_, messages): &(_, Vec<String>)| !messages.is_empty())
         .collect();
         let bar = (!groups.is_empty()).then(|| self.notice_bar(groups, cx).into_any_element());
+        self.sync_background_appearance(window);
         self.check_peek(window, cx);
         browser::begin_frame(window, cx);
-        let main = self.main_area(cx);
-        let sidebar = self.sidebar(window, cx).into_any_element();
+        let main = self.main_area(bar, window, cx);
+        let top_row = self.top_row(window, cx);
+        let sidebar = self.sidebar_under_titlebar(window, cx);
         let root = div()
             .size_full()
             .relative()
@@ -936,11 +975,14 @@ impl Render for BentermWindow {
             }));
         let root = self.session_list_actions(root, cx);
         let root = self.peek_actions(root, cx);
+        let root = self.pane_history_actions(root, cx);
         let root = self.report_panel_actions(root, cx);
-        let sidebar_bg = hsla(self.settings.theme().sidebar.background);
+        let sidebar_theme = &self.settings.theme().sidebar;
+        let sidebar_bg = hsla(sidebar_theme.background).opacity(sidebar_theme.background_alpha);
         self.main_view_actions(root, cx)
             .bg(sidebar_bg)
-            .children(bar)
+            // First, so that all else is over it.
+            .children(top_row)
             .child(
                 div()
                     .flex_1()
@@ -948,7 +990,7 @@ impl Render for BentermWindow {
                     .flex()
                     .child(sidebar)
                     .child(main)
-                    .children(self.file_browser_panel(cx)),
+                    .children(self.file_browser_panel(window, cx)),
             )
             .children(self.report_panel_overlay(window, cx))
             .children(self.command_palette_overlay())
@@ -959,14 +1001,36 @@ impl Render for BentermWindow {
     }
 }
 
+thread_local! {
+    /// What windows on this thread set their backgrounds to, in order.
+    static BACKGROUND_APPEARANCES_SET: std::cell::RefCell<Vec<WindowBackgroundAppearance>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What windows on this thread have set their backgrounds to, in order.
+/// The test platform keeps no background, so the tests read this to
+/// check that the window is told.
+pub fn background_appearances_set() -> Vec<WindowBackgroundAppearance> {
+    BACKGROUND_APPEARANCES_SET.with_borrow(Vec::clone)
+}
+
 pub fn window_options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // The tabs are in the title bar, level with the traffic lights.
         titlebar: Some(TitlebarOptions {
             title: Some(APP_NAME.into()),
-            ..Default::default()
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(
+                px(benterm_layout::titlebar::TRAFFIC_LIGHT_X),
+                px(benterm_layout::titlebar::TRAFFIC_LIGHT_Y),
+            )),
         }),
+        // The window moves itself from the empty parts of its top row.
+        // AppKit then holds back no click there to tell a drag from a
+        // double click, which it was seen to do on macOS 27.
+        app_owns_titlebar_drag: true,
         ..Default::default()
     }
 }
@@ -1060,7 +1124,7 @@ mod tests {
 
     use benterm_config::{ConfigEvent, parse};
     use benterm_terminal::PtyConfig;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, WindowBackgroundAppearance};
 
     use super::*;
     use crate::settings::ConfigFeed;
@@ -1139,6 +1203,22 @@ mod tests {
         let options = cx.update(|cx| window_options(cx));
         let title = options.titlebar.and_then(|titlebar| titlebar.title);
         assert_eq!(title.as_deref(), Some(APP_NAME));
+    }
+
+    #[gpui::test]
+    fn the_window_draws_its_own_title_bar_and_moves_itself(cx: &mut TestAppContext) {
+        use benterm_layout::titlebar::{TRAFFIC_LIGHT_X, TRAFFIC_LIGHT_Y};
+        let options = cx.update(|cx| window_options(cx));
+        let titlebar = options.titlebar.expect("the window has a title bar");
+        assert!(titlebar.appears_transparent);
+        assert_eq!(
+            titlebar.traffic_light_position,
+            Some(gpui::point(px(TRAFFIC_LIGHT_X), px(TRAFFIC_LIGHT_Y)))
+        );
+        // AppKit neither drags the window from the title bar nor holds
+        // back clicks there.
+        assert!(options.app_owns_titlebar_drag);
+        assert!(options.is_movable);
     }
 
     #[gpui::test]
@@ -1248,6 +1328,72 @@ mod tests {
             .read_with(cx, |root, _| root.shown_messages())
             .unwrap();
         assert_eq!(shown, vec!["terminal.foo: unknown setting"]);
+    }
+
+    /// Pane, sidebar and tab bar backgrounds at half alpha.
+    const SEE_THROUGH: &str = "[colors.terminal]\nbackground = \"#1a1b1e80\"\n\
+         [colors.sidebar]\nbackground = \"#25262a80\"\n\
+         [colors.tab]\nbar_background = \"#25262a80\"\n";
+
+    #[gpui::test]
+    fn saving_the_file_blurs_the_window_and_makes_it_opaque_again(cx: &mut TestAppContext) {
+        cx.update(crate::bind_keys);
+        let window = open("sleep 100", cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_keystrokes("cmd-d");
+        // The alpha each open pane draws its background with.
+        let alphas = |root: &BentermWindow, cx: &App| {
+            let grid = root.grid(cx);
+            let grid = grid.read(cx);
+            grid.panes()
+                .iter()
+                .map(|id| {
+                    let view = grid.terminal(*id).unwrap().read(cx);
+                    view.theme().terminal.background_alpha
+                })
+                .collect::<Vec<_>>()
+        };
+        wait_for_window(window, &mut cx, |root, cx| alphas(root, cx) == [1.0, 1.0]);
+        // An opaque window is never told to change its background.
+        assert_eq!(background_appearances_set(), []);
+
+        apply(
+            window,
+            &mut cx,
+            &format!("{SEE_THROUGH}[window]\nblur = true\n"),
+        );
+        let half = 128. / 255.;
+        wait_for_window(window, &mut cx, |root, cx| {
+            root.background_appearance() == WindowBackgroundAppearance::Blurred
+                && alphas(root, cx) == [half, half]
+        });
+        assert_eq!(
+            background_appearances_set(),
+            [WindowBackgroundAppearance::Blurred]
+        );
+
+        // The same colors on an opaque window lose their alpha again.
+        apply(window, &mut cx, SEE_THROUGH);
+        wait_for_window(window, &mut cx, |root, cx| {
+            root.background_appearance() == WindowBackgroundAppearance::Opaque
+                && alphas(root, cx) == [1.0, 1.0]
+        });
+        assert_eq!(
+            background_appearances_set(),
+            [
+                WindowBackgroundAppearance::Blurred,
+                WindowBackgroundAppearance::Opaque
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_window_opened_with_blur_is_blurred(cx: &mut TestAppContext) {
+        let feed = ConfigFeed::new(benterm_config::load("[window]\nblur = true"));
+        let window = open_with("sleep 100", feed, cx);
+        wait_for_window(window, cx, |root, _| {
+            root.background_appearance() == WindowBackgroundAppearance::Blurred
+        });
     }
 
     #[gpui::test]

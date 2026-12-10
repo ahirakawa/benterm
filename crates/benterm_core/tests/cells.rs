@@ -243,6 +243,7 @@ fn colors() -> benterm_core::ReportedColors {
         background: Rgb(0, 0, 0),
         cursor: Rgb(255, 255, 255),
         palette,
+        background_is_translucent: false,
     }
 }
 
@@ -269,6 +270,34 @@ fn the_text_of_a_row_has_blanks_where_the_ink_has_the_color_of_the_background() 
     // unseen.
     assert_eq!(row.text_with(None), row.text());
     assert!(row.text().contains("two"));
+}
+
+#[test]
+fn ink_of_the_background_color_on_a_see_through_background_is_seen() {
+    // On a translucent pane background what is behind the window shows
+    // through, so ink of the background's color stands out from it. Ink
+    // on a background of its own, which is drawn opaque, is still unseen.
+    let mut core = AlacrittyCore::new(GridSize::new(4, 40), 100);
+    core.feed(
+        concat!(
+            "a \x1b[30;40mone\x1b[0m",
+            " \x1b[38;2;0;0;0mtwo\x1b[0m",
+            " \x1b[30;7mthree\x1b[0m",
+            " \x1b[31;41mred\x1b[0m",
+            " \x1b[2;38;2;0;0;0mdim\x1b[0m",
+            " \x1b[8mhid\x1b[0m z",
+        )
+        .as_bytes(),
+    );
+    let colors = benterm_core::ReportedColors {
+        background_is_translucent: true,
+        ..colors()
+    };
+    let row = &core.snapshot().rows[0];
+    assert_eq!(
+        row.text_with(Some(&colors)).trim_end(),
+        "a     two           dim     z"
+    );
 }
 
 #[test]

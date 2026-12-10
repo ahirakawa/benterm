@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use benterm_layout::PaneId;
-use benterm_session::{Axis, Node, Session, Split, Tab, Terminal, Workspace};
+use benterm_session::{Axis, Node, Session, SessionOrder, Split, Tab, Terminal, Workspace};
 use benterm_terminal::PtyConfig;
 use benterm_ui::session::{SAVE_INTERVAL, open_session_window};
 use benterm_ui::settings::ConfigFeed;
@@ -185,6 +185,7 @@ fn one_pane(cwd: String) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![Workspace {
             task: None,
             name: "Workspace 1".into(),
@@ -206,6 +207,7 @@ fn example(place: &Place) -> Session {
         selected_workspace: 1,
         workspaces_made: 5,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![
             Workspace {
                 task: None,
@@ -295,6 +297,33 @@ fn the_saved_session_is_made_again(cx: &mut TestAppContext) {
             assert!(focus.is_focused(window));
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn the_order_of_the_session_list_is_saved_and_made_again(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let saved = Session {
+        session_order: SessionOrder::Attention,
+        ..one_pane(place.path(""))
+    };
+    place.save(&saved);
+
+    let (window, mut cx) = open(&place, cx);
+    wait_until(&mut cx, "the window has the saved session", |cx| {
+        session(window, cx) == saved
+    });
+    let order = window
+        .read_with(&cx, |root, _| root.session_order())
+        .unwrap();
+    assert_eq!(order, SessionOrder::Attention);
+
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.set_session_order(SessionOrder::Panes, cx)
+        })
+        .unwrap();
+    wait_for_save(&place, window, &mut cx);
+    assert_eq!(place.saved(), Some(one_pane(place.path(""))));
 }
 
 #[gpui::test]

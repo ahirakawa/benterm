@@ -280,7 +280,9 @@ fn resizing_the_window_gives_every_pty_the_size_of_its_pane(cx: &mut TestAppCont
         let bar = cx.debug_bounds("tab-bar").expect("the tab bar is drawn");
         let sidebar = cx.debug_bounds("sidebar").expect("the sidebar is drawn");
         assert_eq!(bar.left(), sidebar.right() + px(1.));
-        assert_eq!(bar.top(), sidebar.top() + px(5.));
+        // The bar is in the window's top row, with the traffic lights; the
+        // sidebar starts below them.
+        assert_eq!(bar.top(), px(5.));
         assert_eq!(bar.right(), new_size.width - px(9.));
         let area = Bounds::from_corners(
             point(bar.left(), bar.bottom()),

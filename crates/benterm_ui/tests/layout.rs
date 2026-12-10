@@ -162,3 +162,58 @@ fn a_blank_after_decorated_text_is_not_decorated() {
         assert!(!plain.strikeout);
     }
 }
+
+/// The default theme with a pane background that lets the blurred window
+/// show through.
+fn see_through() -> TerminalTheme {
+    TerminalTheme {
+        background_alpha: 0.5,
+        ..theme()
+    }
+}
+
+#[test]
+fn hidden_text_on_the_opaque_pane_background_takes_its_color() {
+    let layout = layout("\x1b[8mx");
+    assert_eq!(layout.segments[0].runs[0].style.fg, theme().background);
+}
+
+#[test]
+fn hidden_text_on_a_see_through_background_is_not_drawn() {
+    for input in ["\x1b[8msecret", "\x1b[4;8msecret", "\x1b[9;8msecret"] {
+        let layout = layout_row(&row(input), &see_through());
+        assert!(layout.segments.is_empty(), "{input:?}: {layout:?}");
+    }
+    // What is not hidden around it is still drawn.
+    let layout = layout_row(&row("a\x1b[8mbc\x1b[28md"), &see_through());
+    let text: String = layout.segments.iter().map(|s| s.text.trim()).collect();
+    assert_eq!(text, "ad");
+}
+
+#[test]
+fn hidden_text_on_its_own_background_takes_that_color_when_see_through() {
+    let layout = layout_row(&row("\x1b[41;8mx"), &see_through());
+    assert_eq!(layout.segments[0].runs[0].style.fg, theme().ansi[1]);
+}
+
+#[test]
+fn dim_text_on_the_opaque_pane_background_is_mixed_and_not_faint() {
+    let layout = layout("\x1b[2mx");
+    assert!(!layout.segments[0].runs[0].style.faint);
+}
+
+#[test]
+fn dim_text_on_a_see_through_background_is_faint_and_not_mixed() {
+    let layout = layout_row(&row("\x1b[2mx"), &see_through());
+    let style = layout.segments[0].runs[0].style;
+    assert_eq!(style.fg, theme().foreground);
+    assert!(style.faint);
+}
+
+#[test]
+fn dim_text_on_its_own_background_is_mixed_when_see_through() {
+    let opaque = layout("\x1b[2;41mx").segments[0].runs[0].style;
+    let style = layout_row(&row("\x1b[2;41mx"), &see_through()).segments[0].runs[0].style;
+    assert_eq!(style, opaque);
+    assert!(!style.faint);
+}

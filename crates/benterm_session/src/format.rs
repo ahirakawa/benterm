@@ -62,6 +62,34 @@ pub struct Session {
     /// tasks file has their paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_repositories: Vec<String>,
+    /// How the session list orders its rows.
+    ///
+    /// A build from before the choice passes it over, so it does not
+    /// raise the version.
+    #[serde(
+        default,
+        skip_serializing_if = "SessionOrder::is_panes",
+        deserialize_with = "order_or_panes"
+    )]
+    pub session_order: SessionOrder,
+}
+
+/// How the session list orders its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOrder {
+    /// In the order of the workspaces, their tabs and their panes, with
+    /// the agents behind the window after them.
+    #[default]
+    Panes,
+    /// The agents that need the user first.
+    Attention,
+}
+
+impl SessionOrder {
+    fn is_panes(&self) -> bool {
+        *self == Self::Panes
+    }
 }
 
 /// A workspace and its tabs, from left to right.
@@ -299,6 +327,16 @@ where
     let value = Value::deserialize(reader)?;
     let read = serde_json::from_value::<Conversation>(value).ok();
     Ok(read.and_then(|read| Conversation::new(read.agent, &read.id)))
+}
+
+/// Reads the order of the session list, and an order this build does
+/// not know as that of the panes.
+fn order_or_panes<'de, D>(reader: D) -> Result<SessionOrder, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(reader)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// A new key for the scrollback of a pane: 32 hexadecimal digits of 128

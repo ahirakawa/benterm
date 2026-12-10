@@ -3,11 +3,12 @@
 //! workspace until the user looks at the pane, and a notification is
 //! posted when the user does not look at it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use benterm_agent::{AgentState, HookEvent, WaitReason};
+use benterm_config::{ConfigEvent, parse};
 use benterm_layout::{PaneId, TabId, WorkspaceId};
 use benterm_terminal::PtyConfig;
 use benterm_ui::attention::{self, Notifier};
@@ -27,13 +28,26 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// an echo, so a test can make a pane print what it likes.
 const SCRIPT: &str = r#"stty -echo; printf ready; while IFS= read -r line; do eval "$line"; done"#;
 
-/// Keeps what it was asked to post.
+/// Keeps what it was asked to post, the badges it was asked to show and
+/// how many sounds it was asked to play.
 #[derive(Clone, Default)]
-struct FakeNotifier(Rc<RefCell<Vec<SystemNotification>>>);
+struct FakeNotifier {
+    sent: Rc<RefCell<Vec<SystemNotification>>>,
+    badges: Rc<RefCell<Vec<usize>>>,
+    sounds: Rc<Cell<usize>>,
+}
 
 impl Notifier for FakeNotifier {
     fn show(&self, notification: SystemNotification, _: &mut App) {
-        self.0.borrow_mut().push(notification);
+        self.sent.borrow_mut().push(notification);
+    }
+
+    fn set_badge(&self, count: usize, _: &mut App) {
+        self.badges.borrow_mut().push(count);
+    }
+
+    fn play_sound(&self, _: &mut App) {
+        self.sounds.set(self.sounds.get() + 1);
     }
 }
 
@@ -91,7 +105,28 @@ impl Benterm {
     }
 
     fn sent(&self) -> Vec<SystemNotification> {
-        self.sent.0.borrow().clone()
+        self.sent.sent.borrow().clone()
+    }
+
+    /// The badges shown so far, the last one last.
+    fn badges(&self) -> Vec<usize> {
+        self.sent.badges.borrow().clone()
+    }
+
+    fn sounds(&self) -> usize {
+        self.sent.sounds.get()
+    }
+
+    /// Saves the config file with `text`, as the watcher hands it over.
+    fn save_config(&mut self, text: &str) {
+        let loaded = parse(text).unwrap();
+        assert_eq!(loaded.warnings, vec![], "{text}");
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.apply_config(ConfigEvent::Applied(loaded), cx)
+            })
+            .unwrap();
+        self.pass_time();
     }
 
     fn pass_time(&mut self) {
@@ -448,4 +483,137 @@ fn in_an_app_bundle_the_notification_is_posted_by_gpui(cx: &mut TestAppContext) 
     let shown = benterm.cx.shown_system_notifications();
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert_eq!(attention::pane_of_tag(&shown[0].tag), Some(pane.get()));
+}
+
+#[gpui::test]
+fn by_default_there_is_neither_a_badge_nor_a_sound(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    benterm.cx.deactivate_window();
+    benterm.hook(pane, "PermissionRequest");
+    assert!(benterm.marked(pane));
+    assert_eq!(benterm.sent().len(), 1);
+    assert!(benterm.badges().iter().all(|count| *count == 0));
+    assert_eq!(benterm.sounds(), 0);
+}
+
+#[gpui::test]
+fn a_failed_turn_marks_and_notifies_by_default(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    benterm.cx.deactivate_window();
+    benterm.hook(pane, "UserPromptSubmit");
+    benterm.hook(pane, "StopFailure");
+    assert!(benterm.marked(pane));
+    assert_eq!(benterm.sent().len(), 1);
+}
+
+#[gpui::test]
+fn a_state_without_its_notification_marks_only(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.done]\nnotification = false\n");
+    let pane = benterm.focused();
+    benterm.cx.deactivate_window();
+    benterm.finish_turn(pane);
+    assert!(benterm.marked(pane));
+    assert!(benterm.sent().is_empty());
+    assert!(benterm.cx.debug_bounds("toast-0").is_none());
+}
+
+#[gpui::test]
+fn a_state_without_its_mark_notifies_only(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.error]\nmark = false\n");
+    let pane = benterm.focused();
+    benterm.cx.deactivate_window();
+    benterm.hook(pane, "UserPromptSubmit");
+    benterm.hook(pane, "StopFailure");
+    assert!(!benterm.marked(pane));
+    assert_eq!(benterm.sent().len(), 1);
+    // The other states keep theirs.
+    benterm.finish_turn(pane);
+    assert!(benterm.marked(pane));
+}
+
+#[gpui::test]
+fn the_sound_plays_for_a_state_that_asks_for_it(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.waiting]\nsound = true\n");
+    let pane = benterm.focused();
+    benterm.cx.deactivate_window();
+    benterm.finish_turn(pane);
+    assert_eq!(benterm.sounds(), 0, "done has no sound");
+    benterm.hook(pane, "UserPromptSubmit");
+    // Later than the repeat window of the notification of the finish.
+    std::thread::sleep(attention::REPEAT_WINDOW);
+    benterm.hook(pane, "PermissionRequest");
+    assert_eq!(benterm.sounds(), 1);
+}
+
+#[gpui::test]
+fn the_badge_counts_the_waiting_agents_also_the_one_in_view(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.waiting]\ndock_badge = true\n");
+    let first = benterm.focused();
+    let second = benterm.new_tab();
+    benterm.hook(first, "PermissionRequest");
+    assert_eq!(benterm.badges().last(), Some(&1));
+    benterm.hook(second, "PermissionRequest");
+    assert_eq!(benterm.badges().last(), Some(&2));
+    // An answer sets the agent to work.
+    benterm.hook(first, "PostToolUse");
+    assert_eq!(benterm.badges().last(), Some(&1));
+}
+
+#[gpui::test]
+fn turning_the_badge_off_in_the_file_takes_it_away_at_once(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.waiting]\ndock_badge = true\n");
+    let pane = benterm.focused();
+    benterm.hook(pane, "PermissionRequest");
+    assert_eq!(benterm.badges().last(), Some(&1));
+    benterm.save_config("");
+    assert_eq!(benterm.badges().last(), Some(&0));
+}
+
+#[gpui::test]
+fn closing_the_pane_of_a_waiting_agent_takes_it_out_of_the_badge(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.waiting]\ndock_badge = true\n");
+    let first = benterm.focused();
+    let second = benterm.new_tab();
+    benterm.hook(first, "PermissionRequest");
+    benterm.hook(second, "PermissionRequest");
+    assert_eq!(benterm.badges().last(), Some(&2));
+    // The pane of the selected tab, `second`, closes.
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, window, cx| {
+            root.tabs().update(cx, |tabs, cx| tabs.close(window, cx));
+        })
+        .unwrap();
+    benterm.pass_time();
+    assert_eq!(benterm.badges().last(), Some(&1));
+}
+
+#[gpui::test]
+fn a_waiting_agent_whose_session_ends_leaves_the_badge(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.save_config("[attention.waiting]\ndock_badge = true\n");
+    let pane = benterm.focused();
+    benterm.hook(pane, "PermissionRequest");
+    assert_eq!(benterm.badges().last(), Some(&1));
+    // The pane is left with no agent.
+    benterm.hook(pane, "SessionEnd");
+    assert_eq!(benterm.badges().last(), Some(&0));
+}
+
+#[gpui::test]
+fn turning_the_badge_on_in_the_file_counts_the_agents_waiting_already(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    benterm.hook(pane, "PermissionRequest");
+    assert!(benterm.badges().iter().all(|count| *count == 0));
+    benterm.save_config("[attention.waiting]\ndock_badge = true\n");
+    assert_eq!(benterm.badges().last(), Some(&1));
 }

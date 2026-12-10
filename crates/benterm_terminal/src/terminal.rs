@@ -577,6 +577,20 @@ impl Terminal {
         self.state().last_command_end
     }
 
+    /// The line of the last prompt above `line`, as the shell marked it
+    /// with OSC 133 ; A, or `None` without a shell integration. Lines are
+    /// counted from the first line the terminal had: the oldest row of
+    /// the scrollback is line `scrollback_evicted` of the screen.
+    pub fn prompt_before(&self, line: u64) -> Option<u64> {
+        self.state().core.prompt_before(line)
+    }
+
+    /// The line of the first prompt below `line`, counted as in
+    /// [`prompt_before`](Self::prompt_before).
+    pub fn prompt_after(&self, line: u64) -> Option<u64> {
+        self.state().core.prompt_after(line)
+    }
+
     /// What the program in the terminal told of itself last with OSC
     /// 7501, `None` when it told nothing or took it back. Parts of a
     /// program that report under an id of their own are left out.

@@ -292,6 +292,9 @@ pub struct ReportedColors {
     pub cursor: Rgb,
     /// The 256-color palette, indexed like [`Color::Indexed`].
     pub palette: [Rgb; 256],
+    /// Whether the default background is drawn translucent, so that what
+    /// is behind the window shows through it.
+    pub background_is_translucent: bool,
 }
 
 impl ReportedColors {
@@ -304,7 +307,12 @@ impl ReportedColors {
             Color::Rgb(r, g, b) => Some(Rgb(r, g, b)),
         };
         let mut ink = resolve(cell.fg).unwrap_or(self.foreground);
-        let mut paper = resolve(cell.bg).unwrap_or(self.background);
+        let bg = resolve(cell.bg);
+        if self.background_is_translucent && bg.is_none() && !cell.attrs.inverse {
+            // What shows through the background is not its color.
+            return false;
+        }
+        let mut paper = bg.unwrap_or(self.background);
         if cell.attrs.inverse {
             (ink, paper) = (paper, ink);
         }

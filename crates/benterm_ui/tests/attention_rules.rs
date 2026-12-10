@@ -4,8 +4,9 @@
 use std::time::{Duration, SystemTime};
 
 use benterm_agent::WaitReason;
+use benterm_config::Alerts;
 use benterm_layout::{PaneId, PaneTree, Size};
-use benterm_ui::attention::{Attention, AttentionEvent, AttentionKind, REPEAT_WINDOW};
+use benterm_ui::attention::{Attention, AttentionEvent, AttentionKind, Fired, REPEAT_WINDOW};
 use proptest::prelude::*;
 
 /// `count` ids no other pane has.
@@ -115,6 +116,70 @@ fn a_closed_pane_is_forgotten() {
     attention.take(&done(pane, SystemTime::now()));
     assert!(attention.forget(pane));
     assert!(!attention.is_marked(pane));
+}
+
+const ALL: Alerts = Alerts {
+    mark: true,
+    notification: true,
+    dock_badge: false,
+    sound: true,
+};
+
+#[test]
+fn the_alerts_of_a_state_choose_what_an_event_does() {
+    let [pane] = panes(1).try_into().unwrap();
+    let mut attention = Attention::default();
+    let now = SystemTime::now();
+    let quiet = Alerts {
+        mark: false,
+        notification: false,
+        sound: false,
+        ..ALL
+    };
+    assert_eq!(
+        attention.take_with(&done(pane, now), quiet),
+        Fired {
+            notification: false,
+            sound: false
+        }
+    );
+    assert!(!attention.is_marked(pane));
+    let later = now + REPEAT_WINDOW * 2;
+    assert_eq!(
+        attention.take_with(&done(pane, later), ALL),
+        Fired {
+            notification: true,
+            sound: true
+        }
+    );
+    assert!(attention.is_marked(pane));
+}
+
+#[test]
+fn a_quiet_event_still_keeps_the_echo_after_it_quiet() {
+    // An agent whose finish notifies nothing must not be notified by the
+    // OSC 9 it sends right after.
+    let [pane] = panes(1).try_into().unwrap();
+    let mut attention = Attention::default();
+    let now = SystemTime::now();
+    let marks_only = Alerts {
+        notification: false,
+        sound: false,
+        ..ALL
+    };
+    attention.take_with(&done(pane, now), marks_only);
+    assert!(!attention.take(&osc(pane, now + Duration::from_millis(300))));
+}
+
+#[test]
+fn the_pane_in_view_plays_no_sound() {
+    let [pane] = panes(1).try_into().unwrap();
+    let mut attention = Attention::default();
+    attention.set_viewing(Some(pane));
+    assert_eq!(
+        attention.take_with(&done(pane, SystemTime::now()), ALL),
+        Fired::default()
+    );
 }
 
 #[derive(Debug, Clone)]

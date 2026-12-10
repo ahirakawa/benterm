@@ -56,6 +56,7 @@ fn setting_keys_cover_every_section() {
         "pty_log.enabled",
         "pty_log.dir",
         "session.scrollback_lines",
+        "window.blur",
     ] {
         assert!(keys.iter().any(|x| x == k), "{k}");
     }

@@ -4,10 +4,13 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod history;
 mod shape;
 mod tabs;
+pub mod titlebar;
 mod workspaces;
 
+pub use crate::history::PaneHistory;
 pub use crate::shape::TreeShape;
 pub use crate::tabs::{TabError, TabId, TabList};
 pub use crate::workspaces::is_numbered_name;

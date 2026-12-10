@@ -30,7 +30,9 @@
 //!   one. A mark goes into the top line, and another line under the row
 //!   goes after the plan.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
 
 use benterm_agent::{AgentState, PlanStatus, WaitReason};
 use benterm_ipc::ReportStatus;
@@ -42,10 +44,11 @@ use gpui::{
     Subscription, Window, actions, div, px,
 };
 
+use crate::agent_watch::AgentNews;
 use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::session_rows::{
-    AnswerKey, PlanView, SessionButton, SessionEntry, SessionPlace, SessionRow, SessionState,
-    session_rows,
+    AnswerKey, PlanView, SessionButton, SessionEntry, SessionOrder, SessionPlace, SessionRow,
+    SessionState, StateTimes, keep_order, ordered_session_rows, session_rows,
 };
 use crate::sidebar::ATTENTION_MARK;
 use crate::terminal_view::hsla;
@@ -72,6 +75,9 @@ actions!(
         /// Opens the field of the row under the sidebar's cursor and
         /// gives it the keyboard.
         ReplyAtCursor,
+        /// Orders the rows the other way: in the order of the panes, or
+        /// with the agents that need the user first.
+        ToggleSessionOrder,
     ]
 );
 
@@ -131,6 +137,17 @@ pub(crate) struct Sessions {
     /// The row whose field was opened to answer it, which shows its
     /// field until it is sent, left, or its agent is heard of again.
     opened: Option<PaneId>,
+    /// How the rows are ordered.
+    pub(crate) order: SessionOrder,
+    /// When each agent came to its state.
+    times: StateTimes,
+    /// Whether the pointer is over the rows.
+    hovered: bool,
+    /// The agents in the order of attention as the rows were last read
+    /// while the order was free to change, which the rows keep while the
+    /// user is at the list. Read in a frame, which cannot change the
+    /// window, hence the cell.
+    shown: RefCell<Vec<PaneId>>,
 }
 
 struct Reply {
@@ -150,12 +167,83 @@ fn state_color(theme: &SidebarTheme, state: SessionState) -> benterm_core::Rgb {
 }
 
 impl BentermWindow {
-    /// The rows of the session list, from top to bottom: the agents in
-    /// the panes, in the order of the workspaces, their tabs and the
+    /// The rows of the session list, from top to bottom, in the order
+    /// the list has now. In the order of the panes they are the agents
+    /// in the panes, in the order of the workspaces, their tabs and the
     /// panes of each tab, and then the agents behind the window, oldest
-    /// first; the children of an agent right under it.
+    /// first; the children of an agent right under it. The order of
+    /// attention is that of [`ordered_session_rows`].
+    ///
+    /// The order of attention stays as it was while the pointer is over
+    /// the rows, the sidebar's cursor is at a row, or the peek is open
+    /// (collapsing the sidebar takes the pointer and the cursor away),
+    /// so that a row the user goes for does not move away, and the agent
+    /// after the one in the peek is the one after it in the list the
+    /// peek was opened from. Agents that get a row meanwhile come last.
+    /// The rows are ordered anew once the user has left the list.
     pub fn session_rows(&self, cx: &App) -> Vec<SessionRow> {
-        session_rows(self.session_entries(true, cx))
+        let order = self.sessions.order;
+        let rows = ordered_session_rows(self.session_entries(true, cx), order);
+        if order != SessionOrder::Attention {
+            return rows;
+        }
+        if self.session_order_held() {
+            return keep_order(rows, &self.sessions.shown.borrow());
+        }
+        *self.sessions.shown.borrow_mut() = rows.iter().map(|row| row.pane).collect();
+        rows
+    }
+
+    /// Whether the user is at the session list, which keeps its order.
+    fn session_order_held(&self) -> bool {
+        self.sessions.hovered
+            || self.sidebar.session_at_cursor().is_some()
+            || self.peeked().is_some()
+    }
+
+    /// Forgets that the pointer was over the rows, as when the list
+    /// is no longer drawn, so that they are ordered anew.
+    pub(crate) fn forget_session_hover(&mut self) {
+        self.sessions.hovered = false;
+    }
+
+    /// The agent whose row the sidebar's cursor is at, if it is at one.
+    pub fn session_at_sidebar_cursor(&self) -> Option<PaneId> {
+        self.sidebar.session_at_cursor()
+    }
+
+    /// How the session list orders its rows.
+    pub fn session_order(&self) -> SessionOrder {
+        self.sessions.order
+    }
+
+    /// Orders the rows of the session list in `order`. The session file
+    /// keeps it for the next start.
+    pub fn set_session_order(&mut self, order: SessionOrder, cx: &mut Context<Self>) {
+        self.sessions.order = order;
+        // The new order is shown at once, also while the user is at the
+        // list.
+        let rows = ordered_session_rows(self.session_entries(false, cx), order);
+        *self.sessions.shown.borrow_mut() = rows.iter().map(|row| row.pane).collect();
+        cx.notify();
+    }
+
+    fn toggle_session_order(&mut self, cx: &mut Context<Self>) {
+        let order = match self.sessions.order {
+            SessionOrder::Panes => SessionOrder::Attention,
+            SessionOrder::Attention => SessionOrder::Panes,
+        };
+        self.set_session_order(order, cx);
+    }
+
+    /// Notes when the agent of `pane` came to the state `news` tells,
+    /// which the order of attention reads. News that tells the same
+    /// state again keeps the time it was first heard.
+    pub(crate) fn note_session_state(&mut self, pane: PaneId, news: AgentNews, at: SystemTime) {
+        match news {
+            AgentNews::Changed(status) => self.sessions.times.note(pane, status.state, at),
+            AgentNews::Closed => self.sessions.times.forget(pane),
+        }
     }
 
     /// Every terminal of the window that runs, as the list is told it.
@@ -195,6 +283,7 @@ impl BentermWindow {
                 checked: self.checked_report(pane).cloned(),
                 stalled: self.is_stalled(pane),
                 msg: view.agent_msg(),
+                changed: self.sessions.times.changed(pane),
             })
         };
         let mut entries = Vec::new();
@@ -514,6 +603,9 @@ impl BentermWindow {
             .on_action(
                 cx.listener(|this, _: &ReplyAtCursor, window, cx| this.reply_at_cursor(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleSessionOrder, _, cx| this.toggle_session_order(cx)),
+            )
             .on_action(cx.listener(|this, _: &CloseSession, window, cx| {
                 let target = this.peeked().or_else(|| this.sidebar.session_at_cursor());
                 if let Some(pane) = target {
@@ -650,7 +742,25 @@ impl BentermWindow {
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.section_header_text))
             .child("SESSIONS")
-            .child(rows.len().to_string());
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(GAP))
+                    .child(
+                        div()
+                            .id("session-order")
+                            .debug_selector(|| "session-order".into())
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(hsla(theme.item_text)))
+                            .child(match self.sessions.order {
+                                SessionOrder::Panes => "By pane",
+                                SessionOrder::Attention => "By attention",
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_session_order(cx))),
+                    )
+                    .child(rows.len().to_string()),
+            );
         let rows = rows
             .iter()
             .enumerate()
@@ -665,12 +775,20 @@ impl BentermWindow {
             .map(|list| if any { list.flex_1() } else { list.flex_none() })
             .mt(px(8.))
             .border_t_1()
-            .border_color(crate::design::subtle_border(theme.border, theme.background))
+            .border_color(crate::design::subtle_border_over(
+                theme.border,
+                theme.background,
+                theme.background_alpha,
+            ))
             .child(header)
             .child(
                 div()
                     .id("session-list")
                     .debug_selector(|| "session-list".into())
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        this.sessions.hovered = *hovered;
+                        cx.notify();
+                    }))
                     .flex_1()
                     .min_h_0()
                     .px(px(6.))
@@ -887,7 +1005,11 @@ impl BentermWindow {
         } else if is_error {
             crate::design::with_alpha(theme.session_error, 0.35)
         } else {
-            crate::design::subtle_border(theme.border, theme.background)
+            crate::design::subtle_border_over(
+                theme.border,
+                theme.background,
+                theme.background_alpha,
+            )
         };
         div()
             .id(("session", pane.get()))

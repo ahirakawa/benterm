@@ -14,6 +14,7 @@ use alacritty_terminal::vte::ansi::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::command_mark::PromptLines;
 use crate::core::TerminalCore;
 use crate::event::TerminalEvent;
 use crate::scan::{OscLimit, Scanner, Stop, TITLE_CHARS, cut_to_chars};
@@ -59,6 +60,9 @@ pub struct AlacrittyCore {
     scroll_region: Range<usize>,
     /// Something was fed or resized since the last `take_damage`.
     touched: bool,
+    /// The lines on which the shell started its prompts on the primary
+    /// screen.
+    prompts: PromptLines,
 }
 
 impl AlacrittyCore {
@@ -67,6 +71,65 @@ impl AlacrittyCore {
     /// are the colors the screen is drawn in.
     pub fn reported_colors(&self) -> Option<ReportedColors> {
         self.outbox.lock().colors.clone()
+    }
+
+    /// The line of the last prompt above `line`, if the shell marked one
+    /// that is still kept. Lines are counted from the first line the
+    /// terminal had: the oldest row of the scrollback is line
+    /// [`scrollback_evicted`](TerminalCore::scrollback_evicted).
+    pub fn prompt_before(&self, line: u64) -> Option<u64> {
+        self.prompts
+            .before(line)
+            .filter(|&prompt| prompt >= self.scrollback_evicted)
+    }
+
+    /// The line of the first prompt below `line`, counted as in
+    /// [`prompt_before`](Self::prompt_before).
+    pub fn prompt_after(&self, line: u64) -> Option<u64> {
+        // Starts at the oldest row kept, as prompts before it may be kept
+        // until the next prompt is recorded.
+        let kept_from = self.scrollback_evicted.saturating_sub(1);
+        self.prompts.after(line.max(kept_from))
+    }
+
+    /// Keeps the cursor's line as the start of a prompt, and forgets the
+    /// prompts whose rows have been dropped. A prompt on the alternate
+    /// screen is no line of the scrollback and is not kept.
+    ///
+    /// Without a scrollback the view cannot scroll, and the rows that
+    /// leave the screen are not counted, so no prompt is kept.
+    fn record_prompt(&mut self) {
+        if self.scrollback_limit == 0 || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let cursor = &self.term.grid().cursor;
+        // At the right edge after a full row, the next character goes on
+        // the next row.
+        let wraps = u64::from(cursor.input_needs_wrap);
+        let line = self.cursor_line() + wraps;
+        self.prompts.forget_before(self.scrollback_evicted);
+        self.prompts.record(line);
+    }
+
+    /// The cursor's line, counted as the prompts' lines are.
+    fn cursor_line(&self) -> u64 {
+        let row = self.term.grid().cursor.point.line.0.max(0) as u64;
+        self.scrollback_evicted + self.term.grid().history_size() as u64 + row
+    }
+
+    /// The lines whose start `CSI 1 J` (`above`) or `CSI J` erases: the
+    /// screen rows above the cursor and its own, or the rows below the
+    /// cursor and its own unless the cursor is past its start.
+    fn erased_lines(&self, above: bool) -> Range<u64> {
+        let cursor = self.cursor_line();
+        if above {
+            let top = self.scrollback_evicted + self.term.grid().history_size() as u64;
+            top..cursor + 1
+        } else {
+            let from_start = self.term.grid().cursor.point.column.0 == 0;
+            let start = if from_start { cursor } else { cursor + 1 };
+            start..u64::MAX
+        }
     }
 
     /// `scrollback_limit` counts rows above the screen.
@@ -92,6 +155,7 @@ impl AlacrittyCore {
             primary_scrollback_len: 0,
             scroll_region: 0..usize::from(size.rows),
             touched: true,
+            prompts: PromptLines::default(),
         }
     }
 
@@ -181,6 +245,12 @@ impl AlacrittyCore {
             self.parser.advance(&mut self.term, bytes);
             return;
         }
+        if self.scroll_region.start != 0 {
+            // Rows that scroll in a region below the top go nowhere near
+            // the scrollback.
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
         if self.scrollback_limit >= 2 {
             // A slice of at most `scrollback_limit - 1` bytes with no multi-line
             // CSI scroll can scroll at most `scrollback_limit - 1` lines, so
@@ -236,7 +306,11 @@ impl AlacrittyCore {
                 {
                     let is_linefeed = matches!(chunk, [0x0a..=0x0c])
                         || (prev_esc && matches!(chunk, [b'D' | b'E']));
+                    // A control character such as a return moves the
+                    // cursor back without wrapping.
+                    let printable = !chunk[0].is_ascii_control();
                     let wrapped = line_wrap
+                        && printable
                         && (before_wrap
                             || before_cursor.column.0 + 1 == usize::from(self.size.cols))
                         && after_cursor.column.0 < before_cursor.column.0;
@@ -270,6 +344,9 @@ impl AlacrittyCore {
                 }
                 Some(Stop::Event(event)) => {
                     self.advance_chunk(&rest[..read]);
+                    if event == TerminalEvent::PromptStarted {
+                        self.record_prompt();
+                    }
                     self.outbox.lock().events.push(event);
                 }
                 Some(Stop::Reply(reply)) => {
@@ -291,6 +368,7 @@ impl AlacrittyCore {
                     self.scrollback_evicted += before_hist.saturating_sub(after_hist) as u64;
                     self.primary_scrollback_len = 0;
                     self.scroll_region = 0..usize::from(self.size.rows);
+                    self.prompts.clear();
                     self.outbox
                         .lock()
                         .events
@@ -304,6 +382,15 @@ impl AlacrittyCore {
                     if !before_alt {
                         let after_hist = self.term.grid().history_size();
                         self.scrollback_evicted += before_hist.saturating_sub(after_hist) as u64;
+                    }
+                }
+                Some(Stop::ErasePart { above }) => {
+                    self.advance_chunk(&rest[..read - 1]);
+                    let erased = (!self.term.mode().contains(TermMode::ALT_SCREEN))
+                        .then(|| self.erased_lines(above));
+                    self.parser.advance(&mut self.term, &rest[read - 1..read]);
+                    if let Some(lines) = erased {
+                        self.prompts.forget(lines);
                     }
                 }
                 Some(Stop::ClearScreen) => {
@@ -495,9 +582,19 @@ impl TerminalCore for AlacrittyCore {
 
     fn resize(&mut self, size: GridSize) {
         self.touched = true;
-        self.size = size.at_least_min();
+        let size = size.at_least_min();
+        // When only the height changes, the cursor's row keeps its text:
+        // rows the cursor's line moves up by, beyond what the scrollback
+        // took, were dropped from it.
+        let same_width = size.cols == self.size.cols;
+        let primary = !self.term.mode().contains(TermMode::ALT_SCREEN);
+        let before = self.cursor_line();
+        self.size = size;
         self.term.resize(Dims(self.size));
         self.scroll_region = 0..usize::from(self.size.rows);
+        if same_width && primary && self.scrollback_limit > 0 {
+            self.scrollback_evicted += before.saturating_sub(self.cursor_line());
+        }
     }
 
     fn size(&self) -> GridSize {

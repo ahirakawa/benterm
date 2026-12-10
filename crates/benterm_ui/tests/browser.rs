@@ -1276,3 +1276,27 @@ fn initial_page_bounds_matches_the_placed_pane_page_area(cx: &mut TestAppContext
     assert!(initial.size.height > px(0.));
     assert_eq!(initial, placed);
 }
+
+#[gpui::test]
+fn pane_history_goes_back_from_a_browser_pane_and_forward_to_it(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let first = app.focused();
+    let browser = app.browse(Some(URL), true).unwrap();
+    let page = app.pages.page(0);
+    page.borrow_mut().state.can_go_back = true;
+    page.borrow().tell(PageEvent::Changed);
+    app.cx.run_until_parked();
+    app.cx.simulate_keystrokes("escape");
+    assert!(app.page_is_focused(browser));
+
+    app.cx.simulate_keystrokes("cmd-alt-[");
+    assert_eq!(app.focused(), first);
+    assert!(app.terminal_is_focused(first));
+    assert!(!page.borrow().has_keyboard());
+
+    app.cx.simulate_keystrokes("cmd-alt-]");
+    assert_eq!(app.focused(), browser);
+    assert!(app.page_is_focused(browser));
+    // The page's own Back is another command.
+    assert_eq!((page.borrow().backs, page.borrow().forwards), (0, 0));
+}

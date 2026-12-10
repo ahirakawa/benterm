@@ -5,8 +5,9 @@ use std::io;
 use std::path::Path;
 
 use benterm_config::{
-    ConfigEvent, ConfigWatcher, Loaded, PtyLogSettings, Role, Roles, RolesWatcher, StallSettings,
-    TaskAgent, Warning, WorktreeSettings, config_path, load_file, load_roles,
+    AttentionSettings, ConfigEvent, ConfigWatcher, Loaded, PtyLogSettings, Role, Roles,
+    RolesWatcher, StallSettings, TaskAgent, Warning, WorktreeSettings, config_path, load_file,
+    load_roles,
 };
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
@@ -31,6 +32,9 @@ pub struct Settings {
     /// Whether the socket API asks every request for a credential.
     /// Read when the app starts and at every save of the file.
     ipc_restricted: bool,
+    /// What each state of an agent does. Read at every change of an
+    /// agent's state.
+    attention: AttentionSettings,
     /// Problems with the config in use.
     warnings: Vec<Warning>,
     /// Why the last saved file was not used, until a file is used again.
@@ -54,6 +58,7 @@ impl Settings {
             stall: loaded.config.stall,
             report_check: loaded.config.report.enabled,
             ipc_restricted: loaded.config.ipc.restricted,
+            attention: loaded.config.attention,
             warnings: loaded.warnings,
             rejected: None,
             not_watched: None,
@@ -116,6 +121,11 @@ impl Settings {
         self.ipc_restricted
     }
 
+    /// What each state of an agent does (`[attention.*]`).
+    pub fn attention(&self) -> &AttentionSettings {
+        &self.attention
+    }
+
     /// Takes an event of the config file. Returns whether the theme
     /// changed.
     pub fn apply(&mut self, event: ConfigEvent) -> bool {
@@ -131,6 +141,7 @@ impl Settings {
                 self.stall = loaded.config.stall;
                 self.report_check = loaded.config.report.enabled;
                 self.ipc_restricted = loaded.config.ipc.restricted;
+                self.attention = loaded.config.attention;
                 let changed = theme != self.theme;
                 self.theme = theme;
                 changed

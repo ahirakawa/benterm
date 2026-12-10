@@ -53,6 +53,9 @@ pub struct GlyphStyle {
     pub italic: bool,
     pub underline: Underline,
     pub strikeout: bool,
+    /// Drawn at half alpha: dim text on a pane background that is seen
+    /// through, which has no one color to mix it with.
+    pub faint: bool,
 }
 
 impl GlyphStyle {
@@ -62,21 +65,42 @@ impl GlyphStyle {
     }
 }
 
-/// The foreground of a cell and its background if that is not the pane's.
-fn cell_colors(cell: &Cell, theme: &TerminalTheme) -> (Rgb, Option<Rgb>) {
+/// How the ink of a cell is drawn.
+struct CellColors {
+    fg: Rgb,
+    /// The cell's background if that is not the pane's.
+    bg: Option<Rgb>,
+    faint: bool,
+    /// Hidden text on a pane background that is seen through, where no
+    /// color of ink would match what is behind it: nothing is drawn.
+    unseen: bool,
+}
+
+fn cell_colors(cell: &Cell, theme: &TerminalTheme) -> CellColors {
     let mut fg = theme.resolve(cell.fg).unwrap_or(theme.foreground);
     let mut bg = theme.resolve(cell.bg);
     if cell.attrs.inverse {
         (fg, bg) = (bg.unwrap_or(theme.background), Some(fg));
     }
+    let see_through = bg.is_none() && theme.background_alpha < 1.;
     let behind = bg.unwrap_or(theme.background);
+    let mut faint = false;
     if cell.attrs.dim {
-        fg = mix(fg, behind);
+        if see_through {
+            faint = true;
+        } else {
+            fg = mix(fg, behind);
+        }
     }
     if cell.attrs.hidden {
         fg = behind;
     }
-    (fg, bg)
+    CellColors {
+        fg,
+        bg,
+        faint,
+        unseen: cell.attrs.hidden && see_through,
+    }
 }
 
 /// The color halfway between `a` and `b`.
@@ -126,7 +150,8 @@ pub fn layout_row(row: &Row, theme: &TerminalTheme) -> RowLayout {
         if cell.width == CellWidth::WideSpacer {
             continue;
         }
-        let (fg, bg) = cell_colors(cell, theme);
+        let colors = cell_colors(cell, theme);
+        let (fg, bg) = (colors.fg, colors.bg);
         let width = if cell.width == CellWidth::Wide { 2 } else { 1 };
 
         if let Some(color) = bg {
@@ -140,6 +165,12 @@ pub fn layout_row(row: &Row, theme: &TerminalTheme) -> RowLayout {
             }
         }
 
+        if colors.unseen {
+            // Like a blank, whose ink is never seen: the text before it
+            // ends here, and its decorations go with it.
+            close(&mut open, &mut trailing_blanks);
+            continue;
+        }
         let blank = is_blank(cell);
         if blank && open.is_none() {
             continue;
@@ -160,6 +191,7 @@ pub fn layout_row(row: &Row, theme: &TerminalTheme) -> RowLayout {
             italic: cell.attrs.italic,
             underline: cell.attrs.underline,
             strikeout: cell.attrs.strikeout,
+            faint: colors.faint,
         };
         match segment.runs.last_mut() {
             // A blank shows nothing of its style, so it joins the run

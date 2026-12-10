@@ -135,6 +135,7 @@ fn one_pane(terminal: Terminal) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        session_order: benterm_session::SessionOrder::Panes,
         workspaces: vec![Workspace {
             task: None,
             name: "Workspace 1".into(),
