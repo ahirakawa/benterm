@@ -6,7 +6,8 @@ A personal macOS terminal for running Claude Code and Codex side by side.
 
 - Panes, tabs and workspaces, saved and restored across restarts.
 - Each pane shows whether its agent is working, waiting for you, or done, and the sidebar lists every agent.
-- An agent can start other agents and hand them work with the `benterm` command.
+- A program that tells how far its work is (OSC 7501 `progress`) has the percent on its row in the sidebar and on its tab, and the parts it reports under their own ids listed under its row.
+- An agent can start other agents and hand them work with the `benterm` command. After a restart, a child shown in a tab is the child of its parent again, and the parent is told which children the restart stopped.
 - A task gets its own git branch, worktree and workspace.
 
 ## Build
@@ -63,8 +64,20 @@ The setup points into the app, so it needs no new `setup install`.
 | ⌘⌥ + arrow | Move to the pane in that direction |
 | ⌃⌘ + arrow | Resize the pane |
 | ⌘⇧↩ | Zoom the pane |
+| ⌃⌘= | Give the panes of the tab equal sizes |
+| ⌘⇧T | Reopen the pane or tab closed last |
 | ⌘⇧B | Progress board |
 | ⌘⇧N | New task |
+| ⌘C on part of an agent's answer | Copy it as the agent wrote it, without the line breaks of the screen's wrapping |
+| ↑ ↓, ↩, ⌘↩ in a report | Move between the choices, choose one, send the answers |
+
+An icon left of the name of a tab and at the left end of a pane's header tells Claude Code, Codex, a shell and any other program apart. The header at the top of each pane has buttons that split the pane right or down, zoom it and close it. A header too narrow for all four shows those that fit, and the close button is the last to go. Dragging the name in a header onto another pane of the same tab moves the pane to the side of it nearest the pointer, which is highlighted while dragging. `pane_header = false` under `[ui]` in the settings hides the header. With more than one pane on view, the panes without the focus are slightly dimmed, so the pane that takes the keys stands out; `unfocused_pane_dim` under `[ui]` sets how much, from 0 (off) to 1, and is 0.2 by default.
+
+Resting the pointer on a tab for half a second lists its panes under it, also when it has only one: the program, its directory and the state of the agent in it. Clicking a row selects the tab and gives that pane the keyboard. The list does not take the keyboard and goes away when the pointer leaves it and the tab.
+
+`benterm theme import FILE` prints a Ghostty theme or an iTerm2 `.itermcolors` preset as the `[palette]` and `[colors.terminal]` tables of the settings, to put in the settings file in place of its own. What the file has and the settings cannot hold is named on standard error.
+
+The `[keys]` section of the settings binds keys to the commands of the command palette (⌘K), by the names the palette shows, as `"cmd-alt-d" = "Pane: Split Down"`; `""` takes a key away. A key needs `cmd`, `ctrl` or `alt` held: a character, Enter, Tab, Space or Backspace alone types into the terminal, and a line that binds one, or whose key does not read, is skipped and named in the bar. A key that the app binds to another command runs the one in the settings, and the bar at the top of the window says so. A saved change applies at once, and `benterm keys` prints the keys in effect.
 
 ## Files
 

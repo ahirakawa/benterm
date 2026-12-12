@@ -12,6 +12,26 @@ use gpui::{
 use crate::terminal_view::hsla;
 use crate::theme::{RADIUS_CONTROL, lifted, small_text};
 
+/// The space between two panes, in points. The border between them is
+/// grabbed anywhere in it.
+pub const PANE_GAP: f32 = 6.;
+
+/// The opacity of the focus outline color painted over the half of a
+/// pane that a pane dragged by its header goes to.
+pub const PANE_DROP_ALPHA: f32 = 0.25;
+
+/// The height of the header row of a pane whose header text is the small
+/// text of `font_size`, in whole points: room for buttons that are easy
+/// to hit.
+pub fn pane_header_height(font_size: f32) -> f32 {
+    (small_text(font_size) + 14.).round()
+}
+
+/// The side of a button in the header of a pane, in points.
+pub fn pane_header_button(font_size: f32) -> f32 {
+    pane_header_height(font_size) - 6.
+}
+
 /// Returns whether `color` is light enough to be treated as a light surface.
 pub fn is_light(color: Rgb) -> bool {
     let luma = 0.299 * f32::from(color.0) + 0.587 * f32::from(color.1) + 0.114 * f32::from(color.2);

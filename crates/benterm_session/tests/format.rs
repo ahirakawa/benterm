@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use benterm_session::{
-    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, Session, SessionOrder,
-    Split, Tab, Terminal, Unusable, Workspace, new_scrollback_key,
+    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, PaneAgent, Session,
+    SessionOrder, Split, Tab, Terminal, Unusable, Workspace, new_scrollback_key,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -912,4 +912,179 @@ fn a_browser_pane_without_a_url_is_one_that_shows_no_page() {
         Node::Browser(Browser::default())
     );
     assert_eq!(session.scrollback_keys(), Vec::<&str>::new());
+}
+
+/// A tab with the panes `leaves` side by side, from left to right.
+fn side_by_side(leaves: Vec<Node>) -> Session {
+    let root = leaves
+        .into_iter()
+        .rev()
+        .reduce(|second, first| split(Axis::Horizontal, 0.5, first, second))
+        .unwrap();
+    one_tab(root)
+}
+
+fn agent(name: &str, parent: usize, outlive_parent: bool) -> PaneAgent {
+    PaneAgent {
+        name: name.into(),
+        parent,
+        outlive_parent,
+    }
+}
+
+fn agent_terminal(agent: Option<PaneAgent>, children_behind: &[&str]) -> Node {
+    Node::Terminal(Terminal {
+        agent,
+        children_behind: children_behind.iter().map(|name| (*name).into()).collect(),
+        ..Terminal::default()
+    })
+}
+
+/// The agent and the children behind the window of each terminal of a
+/// session read back from its file, in the order of the panes.
+fn agents_read(session: &Session) -> Vec<(Option<PaneAgent>, Vec<String>)> {
+    let text = session.to_json().unwrap();
+    let read = Session::from_json(text.as_bytes()).unwrap();
+    fn of(node: &Node, out: &mut Vec<(Option<PaneAgent>, Vec<String>)>) {
+        match node {
+            Node::Terminal(terminal) => {
+                out.push((terminal.agent.clone(), terminal.children_behind.clone()));
+            }
+            Node::Browser(_) => out.push((None, Vec::new())),
+            Node::Split(split) => {
+                of(&split.first, out);
+                of(&split.second, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for workspace in &read.workspaces {
+        for tab in &workspace.tabs {
+            of(&tab.root, &mut out);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_agent_of_a_pane_and_the_children_behind_the_window_are_written_and_read_back() {
+    let session = side_by_side(vec![
+        agent_terminal(None, &["w2"]),
+        agent_terminal(Some(agent("w1", 0, true)), &[]),
+    ]);
+    let text = session.to_json().unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let root = &file["workspaces"][0]["tabs"][0]["root"];
+    assert_eq!(root["first"]["children_behind"][0], "w2");
+    assert_eq!(root["second"]["agent"]["name"], "w1");
+    assert_eq!(root["second"]["agent"]["parent"], 0);
+    assert_eq!(root["second"]["agent"]["outlive_parent"], true);
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
+fn a_session_with_agents_is_still_one_an_older_build_reads() {
+    // An older build passes the agents over and restores plain panes, as
+    // it did before.
+    let session = side_by_side(vec![
+        agent_terminal(None, &["w2"]),
+        agent_terminal(Some(agent("w1", 0, false)), &[]),
+    ]);
+    let file: serde_json::Value = serde_json::from_str(&session.to_json().unwrap()).unwrap();
+    assert_eq!(file["version"], 3);
+}
+
+#[test]
+fn an_agent_whose_parent_is_not_another_terminal_of_the_session_is_dropped() {
+    let session = side_by_side(vec![
+        agent_terminal(None, &[]),
+        Node::Browser(Browser::at("https://example.com/")),
+        // Its own pane, a browser, and a place past the last pane.
+        agent_terminal(Some(agent("self", 2, false)), &[]),
+        agent_terminal(Some(agent("browser", 1, false)), &[]),
+        agent_terminal(Some(agent("far", 9, false)), &[]),
+        agent_terminal(Some(agent("kept", 0, false)), &[]),
+    ]);
+    let read = agents_read(&session);
+    let names: Vec<_> = read
+        .iter()
+        .map(|(agent, _)| agent.as_ref().map(|agent| agent.name.as_str()))
+        .collect();
+    assert_eq!(names, [None, None, None, None, None, Some("kept")]);
+}
+
+#[test]
+fn an_agent_name_that_is_not_a_name_or_that_an_earlier_agent_has_is_dropped() {
+    let session = side_by_side(vec![
+        agent_terminal(None, &["w1", "bad name", "w3", "w3", "123"]),
+        agent_terminal(Some(agent("w1", 0, false)), &[]),
+        agent_terminal(Some(agent("w2", 0, false)), &[]),
+        agent_terminal(Some(agent("w2", 0, false)), &[]),
+        agent_terminal(Some(agent("a;rm", 0, false)), &[]),
+    ]);
+    let read = agents_read(&session);
+    assert_eq!(read[0].1, ["w1", "w3"]);
+    // The first name in the order of the panes was taken by the children
+    // behind the window of the first pane.
+    let names: Vec<_> = read[1..]
+        .iter()
+        .map(|(agent, _)| agent.as_ref().map(|agent| agent.name.as_str()))
+        .collect();
+    assert_eq!(names, [None, Some("w2"), None, None]);
+}
+
+#[test]
+fn dropping_a_workspace_counts_the_places_of_the_parents_anew() {
+    let workspace = |name: &str, root: Node| Workspace {
+        task: None,
+        name: name.into(),
+        color: Some(0),
+        selected_tab: 0,
+        tabs: vec![Tab {
+            name: None,
+            focused_pane: 0,
+            root,
+        }],
+    };
+    let mut session = one_tab(agent_terminal(None, &[]));
+    // Places: 0 in the first workspace, 1 and 2 in the second, 3 and 4
+    // in the third.
+    session.workspaces = vec![
+        workspace("gone", agent_terminal(None, &[])),
+        workspace(
+            "second",
+            split(
+                Axis::Horizontal,
+                0.5,
+                agent_terminal(None, &["w4"]),
+                agent_terminal(Some(agent("w2", 0, false)), &[]),
+            ),
+        ),
+        workspace(
+            "third",
+            split(
+                Axis::Horizontal,
+                0.5,
+                agent_terminal(Some(agent("w1", 1, true)), &[]),
+                agent_terminal(Some(agent("w3", 2, false)), &[]),
+            ),
+        ),
+    ];
+
+    session.retain_workspaces(|workspace| workspace.name != "gone");
+
+    let read = agents_read(&session);
+    let agents: Vec<_> = read.iter().map(|(agent, _)| agent.clone()).collect();
+    // The parent of w2 was in the workspace that went. The parents of w1
+    // and w3 moved one place up.
+    assert_eq!(
+        agents,
+        [
+            None,
+            None,
+            Some(agent("w1", 0, true)),
+            Some(agent("w3", 1, false))
+        ]
+    );
+    assert_eq!(read[0].1, ["w4"]);
 }

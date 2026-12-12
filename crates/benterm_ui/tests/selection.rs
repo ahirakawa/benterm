@@ -230,6 +230,53 @@ fn a_triple_click_selects_the_line_and_a_drag_adds_lines() {
 }
 
 #[test]
+fn a_block_selects_the_same_columns_of_every_line() {
+    let rows = rows(20, &["abcdef", "gh", "mnopqr"]);
+    let text = selected(
+        &rows,
+        Unit::Block,
+        at(2, 3, Side::Right),
+        at(0, 1, Side::Left),
+    );
+    // A short line gives what it has, and every line ends with a newline
+    // but the last.
+    assert_eq!(text.as_deref(), Some("bcd\nh\nnop"));
+    let mut selection = Selection::new(at(0, 1, Side::Left), Unit::Block);
+    selection.extend_to(at(2, 3, Side::Right));
+    let span = selection.span(|line| rows.get(line).cloned()).unwrap();
+    assert_eq!(span.columns(0, 20), 1..4);
+    assert_eq!(span.columns(1, 20), 1..4);
+    assert_eq!(span.columns(2, 20), 1..4);
+    assert!(span.columns(3, 20).is_empty());
+}
+
+#[test]
+fn a_block_over_a_wrapped_row_keeps_the_rows_apart() {
+    let mut core = AlacrittyCore::new(GridSize::new(2, 4), 0);
+    core.feed(b"abcdefgh");
+    let rows = core.snapshot().rows;
+    let text = selected(
+        &rows,
+        Unit::Block,
+        at(0, 0, Side::Left),
+        at(1, 1, Side::Right),
+    );
+    assert_eq!(text.as_deref(), Some("ab\nef"));
+}
+
+#[test]
+fn a_block_takes_a_wide_character_it_cuts_whole() {
+    let rows = rows(20, &["a漢b", "abcd"]);
+    let text = selected(
+        &rows,
+        Unit::Block,
+        at(0, 2, Side::Left),
+        at(1, 2, Side::Right),
+    );
+    assert_eq!(text.as_deref(), Some("漢\nc"));
+}
+
+#[test]
 fn the_click_count_gives_the_unit() {
     assert_eq!(Unit::for_clicks(1), Unit::Cell);
     assert_eq!(Unit::for_clicks(2), Unit::Word);

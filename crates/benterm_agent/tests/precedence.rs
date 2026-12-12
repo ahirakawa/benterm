@@ -155,12 +155,13 @@ proptest! {
                             owner = session;
                         }
                         Says::Nothing => {
-                            // It names the agent when none is known and
-                            // does nothing else: it takes the pane from
-                            // nobody.
+                            // It names the agent when none is known, or
+                            // the session of a known agent that has none,
+                            // and does nothing else: it takes the pane
+                            // from nobody.
                             prop_assert_eq!(detector.state(), before);
                             prop_assert!(detector.agent().is_some());
-                            if !known {
+                            if !known || owner.is_none() {
                                 owner = session;
                             }
                         }

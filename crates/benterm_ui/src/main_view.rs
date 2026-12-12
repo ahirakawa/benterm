@@ -1000,7 +1000,14 @@ impl BentermWindow {
                     .flex_col()
                     .rounded(px(crate::theme::RADIUS_PANEL))
                     .border_1()
-                    .border_color(inset_border)
+                    // The panes have frames of their own. The line keeps
+                    // its place, so the panes are where the other views
+                    // are.
+                    .border_color(if tabs_shown {
+                        gpui::transparent_black()
+                    } else {
+                        inset_border
+                    })
                     .overflow_hidden()
                     .when(!tabs_shown, |area| area.child(self.view_bar(leading_inset)))
                     // Before what is shown, as the bar of the views was: GPUI

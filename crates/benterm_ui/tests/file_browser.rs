@@ -584,7 +584,11 @@ fn wait_browser(
     what: &str,
     done: impl Fn(&FileBrowser) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // A change on disk shows once the folder is watched. Setting up a
+    // watch of the system takes about a second, one after another in
+    // this process: with the tests running at once, the last ones wait
+    // several seconds for theirs, and longer under load.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         cx.run_until_parked();
         if browser.read_with(cx, |b, _| done(b)) {
@@ -630,6 +634,29 @@ fn opening_a_folder_returns_immediately_and_shows_entries_when_the_reader_finish
     src_gate.release();
     wait_browser(&browser, cx, "src rows appear", |b| {
         b.rows().iter().any(|r| r.path == root.join("src/main.rs"))
+    });
+}
+
+#[gpui::test]
+fn following_a_folder_does_not_wait_for_its_watch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_dir_a, root_a) = sample();
+    let (_dir_b, root_b) = sample();
+    let browser =
+        cx.new(|cx| FileBrowser::with_reader(Theme::default(), ControlledReader::new(), cx));
+
+    // Setting up a watch of the system takes from half a second to
+    // several under load: it must not hold the UI thread.
+    let started = Instant::now();
+    browser.update(cx, |b, cx| b.follow(Some(root_a.clone()), cx));
+    browser.update(cx, |b, cx| b.follow(Some(root_b.clone()), cx));
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "following a folder waited {:?}",
+        started.elapsed()
+    );
+    wait_browser(&browser, cx, "root_b rows appear", |b| {
+        b.root() == Some(root_b.as_path())
     });
 }
 

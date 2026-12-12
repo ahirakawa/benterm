@@ -5,6 +5,7 @@ mod agent_graph;
 mod agent_history;
 mod agent_watch;
 mod agents;
+pub mod answer_copy;
 pub mod attention;
 pub mod browser;
 pub mod checked_reports;
@@ -24,6 +25,7 @@ pub mod ipc;
 pub mod issue_graph;
 pub mod issue_graph_view;
 pub mod kanban;
+pub mod keymap;
 pub mod layout;
 pub mod links;
 pub mod local_issue_form;
@@ -38,9 +40,11 @@ mod pane_area;
 mod pane_grid;
 mod pane_history;
 mod peek;
+pub mod program_icon;
 mod progress_board;
 pub mod recording;
 pub mod redraw_stats;
+mod reopen;
 mod report_panel;
 pub mod review;
 mod roles;
@@ -53,6 +57,7 @@ mod sidebar;
 pub mod sidebar_rows;
 mod stall;
 mod tab_group;
+mod tab_panes;
 mod task_form;
 mod tasks;
 pub mod terminal_search;
@@ -99,15 +104,16 @@ pub use crate::main_view::{
     MainView, ShowTerminals, ToggleDiff, ToggleIssues, ToggleProgressBoard,
 };
 pub use crate::pane_grid::{
-    FirstPane, FocusDown, FocusLeft, FocusRight, FocusUp, PaneGrid, PaneGridEvent, ResizeDown,
-    ResizeLeft, ResizeRight, ResizeUp, RestoredPanes, SavedPane, SpawnTerminal, SplitDown,
-    SplitRight, ToggleZoom,
+    EqualizePanes, FirstPane, FocusDown, FocusLeft, FocusRight, FocusUp, PaneGrid, PaneGridEvent,
+    PaneHeader, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, RestoredPanes, SavedPane,
+    SpawnTerminal, SplitDown, SplitRight, ToggleZoom,
 };
 pub use crate::peek::{ClosePeek, OpenPeekAsTab, PeekNextAgent};
 pub use crate::progress_board::{BoardMode, ProgressBoard};
+pub use crate::reopen::ReopenClosed;
 pub use crate::report_panel::{CloseReport, OpenReport};
 pub use crate::roles::LaunchRole;
-pub use crate::session_list::{CloseSession, FocusReply};
+pub use crate::session_list::{CloseSession, FocusReply, Unsent};
 use crate::settings::{ConfigFeed, Settings};
 pub use crate::sidebar::directory_label;
 pub use crate::sidebar::{
@@ -119,6 +125,7 @@ pub use crate::tab_group::{
     Close, CloseOtherTabs, GotoTab, NewTab, RenameTab, SelectLastTab, SelectNextTab,
     SelectPreviousTab, TabGroup, TabGroupEvent,
 };
+pub use crate::tab_panes::TabPaneRow;
 pub use crate::task_form::{TaskForm, TaskFormValues};
 pub use crate::tasks::{IssueAgentState, NewTask, TaskRow};
 pub use crate::terminal_search::{FindNext, FindPrevious, OpenSearch};
@@ -146,6 +153,7 @@ pub fn bind_keys(cx: &mut App) {
     peek::bind_keys(cx);
     report_panel::bind_keys(cx);
     progress_board::bind_keys(cx);
+    reopen::bind_keys(cx);
     diff_view::bind_keys(cx);
     issue_graph_view::bind_keys(cx);
     session_list::bind_keys(cx);
@@ -154,6 +162,8 @@ pub fn bind_keys(cx: &mut App) {
     task_form::bind_keys(cx);
     terminal_search::bind_keys(cx);
     terminal_view::bind_keys(cx);
+    // What the settings put over.
+    keymap::remember_defaults(cx);
 }
 
 /// What a workspace holds in a window: its tabs.
@@ -243,6 +253,10 @@ pub struct BentermWindow {
     login_env_notice: Option<String>,
     /// The tasks, and the form for a new one while it is open.
     tasks: tasks::Tasks,
+    /// The panes and tabs the user closed, to open again.
+    closed: reopen::Closed,
+    /// Drops the closed pane or tab kept longest when its time is up.
+    closed_expiry: Option<gpui::Task<()>>,
     /// The agents at work, watched for whether they have stalled.
     stalls: stall::WindowStalls,
     /// Watches the config file for as long as the window is open.
@@ -252,6 +266,11 @@ pub struct BentermWindow {
 }
 
 impl BentermWindow {
+    /// The credentials of the socket API, while the window serves it.
+    pub fn ipc_permissions(&self) -> Option<benterm_ipc::PermissionTable> {
+        self.shells.as_ref()?.permissions().cloned()
+    }
+
     /// A window whose first pane is `first`, drawn with the settings of
     /// `feed` and following its later events. `spawn` starts the
     /// terminals of the panes, tabs and workspaces opened later.
@@ -277,7 +296,7 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let ConfigFeed {
-            settings,
+            mut settings,
             events,
             watcher,
             role_events,
@@ -296,6 +315,9 @@ impl BentermWindow {
             })
             .detach();
         }
+        // The keys of the settings over the app's own, before the menu
+        // bar shows them.
+        settings.set_key_messages(keymap::apply(settings.keys(), cx));
         // The menu bar lists the roles of the window that came last.
         cx.set_menus(menu::menus_with_roles(settings.roles()));
         if let Some(mut events) = events {
@@ -348,6 +370,8 @@ impl BentermWindow {
             role_notice: None,
             login_env_notice: None,
             tasks: tasks::Tasks::default(),
+            closed: reopen::Closed::default(),
+            closed_expiry: None,
             stalls: Self::watch_stalls(cx),
             _watcher: watcher,
             _roles_watcher: roles_watcher,
@@ -535,8 +559,8 @@ impl BentermWindow {
 
     /// Makes a workspace with a new shell at the bottom, and selects it.
     pub fn new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let size = pane_area::terminal_size(window, self.settings.theme(), cx);
         let theme = &self.settings.theme().terminal;
-        let size = pane_area::terminal_size(window, theme, cx);
         let first = match FirstPane::start(&self.spawn, theme, None, size) {
             Ok(first) => first,
             Err(error) => {
@@ -596,6 +620,7 @@ impl BentermWindow {
         let renamed = self.renaming() == Some(id);
         let had_focus = renamed || workspace.content().tabs.read(cx).has_focus(window, cx);
         let task = workspace.content().task.get();
+        self.forget_closed_in(id, cx);
         match self.workspaces.close(id) {
             Ok(_) => {
                 self.workspace_of_task_closed(task);
@@ -765,6 +790,14 @@ impl BentermWindow {
             TabGroupEvent::StartupFailed(pane, failure) => {
                 self.show_startup_failure(pane, &failure, cx);
             }
+            TabGroupEvent::PaneClosed { tab, pane, place } => {
+                self.keep_closed_pane(id, tab, pane, place, cx);
+            }
+            TabGroupEvent::TabClosed {
+                tab,
+                position,
+                name,
+            } => self.keep_closed_tab(id, tab, position, name.as_deref(), cx),
         }
         // The selected tab or its focused pane may have changed.
         self.look(window, cx);
@@ -772,6 +805,11 @@ impl BentermWindow {
 
     pub fn apply_config(&mut self, event: ConfigEvent, cx: &mut Context<Self>) {
         let theme_changed = self.settings.apply(event);
+        // A saved change of the keys applies at once, and the menu bar
+        // shows the keys in effect.
+        let key_messages = keymap::apply(self.settings.keys(), cx);
+        self.settings.set_key_messages(key_messages);
+        cx.set_menus(menu::menus_with_roles(self.settings.roles()));
         if let Some(shells) = &self.shells {
             // For the panes opened from now on.
             shells.report_check.set(self.settings.checks_reports());
@@ -970,6 +1008,9 @@ impl Render for BentermWindow {
             .on_action(cx.listener(|this, _: &ToggleSidebarCollapse, _, cx| {
                 this.toggle_sidebar_collapse(cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &ReopenClosed, window, cx| this.reopen_closed(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &RenameWorkspace, window, cx| {
                 this.start_renaming(this.selected_workspace(), window, cx)
             }));

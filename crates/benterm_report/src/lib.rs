@@ -17,4 +17,6 @@ pub use report::{
     Change, Choice, Decision, Deliverable, Report, ReportStatus, UnknownReportStatus,
 };
 pub use rules::{MAX_ROUNDS_LIMIT, Rules, VerificationRule};
-pub use transcript::{Entry, Kind, ToolCall, load_transcript, parse_transcript, turn_start};
+pub use transcript::{
+    Entry, Kind, ToolCall, load_transcript, load_transcript_tail, parse_transcript, turn_start,
+};

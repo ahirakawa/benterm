@@ -31,6 +31,16 @@ option_as_meta = false
 font_family = [".SystemUIFont"]
 # Points, from 6 to 72.
 font_size = 13
+# Whether each pane has a header row with the name of the program in front,
+# its directory, and buttons that split the pane right and down, zoom it
+# and close it. Dragging the name in a header onto another pane moves the
+# pane there. With false the terminal takes the header's room, and panes
+# are not moved by dragging.
+pane_header = true
+# How much the panes without the focus are dimmed when there are several,
+# from 0 (not at all) to 1: the terminal background is painted over them
+# at this opacity.
+unfocused_pane_dim = 0.2
 
 # The window.
 [window]
@@ -44,6 +54,8 @@ blur = false
 
 # Base colors. Each component color below defaults to one of these, as its
 # comment shows, so changing a palette color also changes those components.
+# `benterm theme import FILE` prints this table and [colors.terminal] from
+# a Ghostty theme or an iTerm2 .itermcolors preset.
 [palette]
 background = "#1e1f22"
 panel = "#25262a"
@@ -307,3 +319,16 @@ mark = true
 notification = true
 dock_badge = false
 sound = false
+
+# Keys that run the commands of the command palette (Cmd-K), by the
+# names the palette shows them under. A key the app binds already runs
+# the command given here in its place, and the bar at the top of the
+# window says so. "" takes a key away from what it runs. A key is
+# written as cmd-shift-d: the modifiers cmd, ctrl, alt and shift, then
+# the key. Only single keys can be bound, not a key after another. A
+# saved change applies at once. `benterm keys` prints the keys in effect.
+# A key needs cmd, ctrl or alt held: a character, Enter, Tab, Space or
+# Backspace alone types into the terminal, and a line binding one is skipped.
+[keys]
+# "cmd-alt-d" = "Pane: Split Down"
+# "cmd-d" = ""

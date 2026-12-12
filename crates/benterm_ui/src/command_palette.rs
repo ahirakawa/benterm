@@ -66,6 +66,7 @@ struct Command {
 /// The commands that the focused element can run, in order of name. The
 /// palette's own command is left out.
 fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
+    let focused = window.focused(cx);
     let mut commands: Vec<Command> = window
         .available_actions(cx)
         .into_iter()
@@ -74,8 +75,15 @@ fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
             !action.as_any().is::<ToggleCommandPalette>() && !action.as_any().is::<LaunchRole>()
         })
         .map(|action| {
-            let keys = window
-                .highest_precedence_binding_for_action(action.as_ref())
+            // The keys that run it where the keyboard is. GPUI's
+            // `highest_precedence_binding_for_action` reads the contexts
+            // left over from building the last frame instead, which a
+            // bar above the panes changes.
+            let keys = focused
+                .as_ref()
+                .and_then(|focused| {
+                    window.highest_precedence_binding_for_action_in(action.as_ref(), focused)
+                })
                 .map(|binding| {
                     binding
                         .keystrokes()

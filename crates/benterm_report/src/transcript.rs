@@ -2,7 +2,7 @@
 //! names in a hook's `transcript_path`, and the rollout file of Codex.
 //! Both are read into the same entries.
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::Value;
@@ -167,11 +167,17 @@ pub fn load_transcript(path: &Path) -> io::Result<Vec<Entry>> {
         ));
     }
     // The limit also holds if the file grows while it is read.
-    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES));
+    Ok(read_entries(BufReader::new(
+        file.take(MAX_TRANSCRIPT_BYTES),
+    )))
+}
+
+/// The entries of the lines `reader` gives. Read as bytes: a line that
+/// is not text is skipped like one that is not JSON, and an error ends
+/// the reading.
+fn read_entries(mut reader: impl BufRead) -> Vec<Entry> {
     let mut parser = Parser::default();
     let mut line = Vec::new();
-    // Read as bytes: a line that is not text is skipped like one that
-    // is not JSON, and an error ends the reading.
     while reader
         .read_until(b'\n', &mut line)
         .is_ok_and(|read| read > 0)
@@ -181,7 +187,24 @@ pub fn load_transcript(path: &Path) -> io::Result<Vec<Entry>> {
         }
         line.clear();
     }
-    Ok(parser.entries)
+    parser.entries
+}
+
+/// The entries of the last `max_bytes` of the transcript at `path`: the
+/// recent ones, read without reading a long session whole. The line cut
+/// at the start of the part read is skipped.
+pub fn load_transcript_tail(path: &Path, max_bytes: u64) -> io::Result<Vec<Entry>> {
+    let mut file = open_regular(path)?;
+    let start = file.metadata()?.len().saturating_sub(max_bytes);
+    // From the byte before the part, so that a line starting right at
+    // the part is whole and kept.
+    let before = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(before))?;
+    let mut reader = BufReader::new(file.take(max_bytes + (start - before)));
+    if start > 0 {
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    Ok(read_entries(reader))
 }
 
 /// The entries of a transcript given as text. Lines that are not JSON

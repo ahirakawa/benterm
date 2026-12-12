@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use benterm_agent::AgentState;
 use benterm_ipc::{
     AgentTarget, Client, ClientError, KillAgent, Method, PaneId as ApiPaneId, ReadOutput,
     ReportChecked, ReportHook,
@@ -18,14 +19,19 @@ use benterm_layout::PaneId;
 use benterm_terminal::PtyConfig;
 use benterm_ui::session_rows::SessionRow;
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::{BentermWindow, StartedTerminal, bind_keys, ipc};
-use gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use benterm_ui::{BentermWindow, StartedTerminal, Unsent, bind_keys, ipc};
+use gpui::{
+    Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
+    VisualTestContext, WindowHandle, point,
+};
 use serde_json::json;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What every pane runs: tells it is ready and reads lines.
-const READY: &str = "stty -echo; echo ready; while read line; do :; done";
+/// What every pane runs: tells it is ready, and prints `> ` before every
+/// line it reads, without echo, so what is on its screen is what it was
+/// given.
+const READY: &str = r#"stty -echo; echo ready; while read line; do echo "> $line"; done"#;
 
 struct Benterm {
     window: WindowHandle<BentermWindow>,
@@ -35,6 +41,15 @@ struct Benterm {
 }
 
 fn open(cx: &mut TestAppContext) -> Benterm {
+    open_running(cx, |_| READY.to_owned())
+}
+
+/// Opens a window whose panes run the script `script` makes of the
+/// directory of the test.
+fn open_running(
+    cx: &mut TestAppContext,
+    script: impl FnOnce(&std::path::Path) -> String,
+) -> Benterm {
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let dir = tempfile::Builder::new()
@@ -43,7 +58,7 @@ fn open(cx: &mut TestAppContext) -> Benterm {
         .unwrap();
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
-    let pty = PtyConfig::command("/bin/sh", ["-c", READY]);
+    let pty = PtyConfig::command("/bin/sh", ["-c".to_owned(), script(dir.path())]);
     let feed = ConfigFeed::defaults();
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
@@ -101,10 +116,19 @@ impl Benterm {
 
     /// Claude Code in `pane` starts a turn, so the pane has a row.
     fn start_turn(&mut self, pane: PaneId) {
+        self.hook(pane, "UserPromptSubmit");
+    }
+
+    /// Claude Code in `pane` ends its turn, and waits at its prompt.
+    fn stop(&mut self, pane: PaneId) {
+        self.hook(pane, "Stop");
+    }
+
+    fn hook(&mut self, pane: PaneId, event: &str) {
         let hook = ReportHook {
             pane: ApiPaneId::new(pane.get()),
             agent: "claude".into(),
-            event: "UserPromptSubmit".into(),
+            event: event.into(),
             tool_name: None,
             notification_type: None,
             session_id: Some("s1".into()),
@@ -118,6 +142,40 @@ impl Benterm {
     fn report(&mut self, pane: PaneId, title: &str, questions: &[&str], problems: &[&str]) {
         self.call(checked(pane, title, questions, problems))
             .unwrap();
+    }
+
+    /// A report whose questions are `decisions`, as the report has them.
+    fn report_deciding(&mut self, pane: PaneId, decisions: Vec<serde_json::Value>) {
+        let mut report = checked(pane, "Work", &[], &[]);
+        let mut value = serde_json::to_value(&report.report).unwrap();
+        value["decisions"] = serde_json::Value::Array(decisions);
+        report.report = serde_json::from_value(value).unwrap();
+        self.call(report).unwrap();
+    }
+
+    /// What the panel says beside its send button, if anything.
+    fn note(&mut self) -> Option<String> {
+        self.root(|root, _| root.report_panel_note())
+    }
+
+    /// The state of the agent of the focused pane, as the window knows it.
+    fn state(&mut self) -> AgentState {
+        self.root(|root, cx| root.terminal(cx).read(cx).agent_status().state)
+    }
+
+    /// The question and the choice the panel's cursor is at.
+    fn cursor(&mut self) -> Option<(usize, usize)> {
+        self.root(|root, _| root.report_panel_cursor())
+    }
+
+    /// The lines on the screen of `pane` that are not empty.
+    fn lines(&mut self, pane: PaneId) -> Vec<String> {
+        let screen = self.screen(pane);
+        screen
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim_end().to_owned())
+            .collect()
     }
 
     fn rows(&mut self) -> Vec<SessionRow> {
@@ -150,14 +208,46 @@ impl Benterm {
         self.cx.debug_bounds(selector).is_some()
     }
 
+    /// Clicks what `selector` names, once the panel's body is scrolled
+    /// for it to be seen, as the user would.
     fn click(&mut self, selector: &'static str) {
         self.draw();
+        self.scroll_into_view(selector);
         let bounds = self
             .cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} is drawn"));
         self.cx.simulate_click(bounds.center(), Modifiers::none());
         self.cx.run_until_parked();
+    }
+
+    /// Scrolls the body of the panel until what `selector` names is
+    /// within the body, if the panel is open.
+    fn scroll_into_view(&mut self, selector: &'static str) {
+        for _ in 0..50 {
+            let (Some(panel), Some(target)) = (
+                self.cx.debug_bounds("report-panel-body"),
+                self.cx.debug_bounds(selector),
+            ) else {
+                return;
+            };
+            let lines = if target.bottom() > panel.bottom() {
+                -3.
+            } else if target.top() < panel.top() {
+                3.
+            } else {
+                return;
+            };
+            self.cx.simulate_event(ScrollEvent {
+                position: panel.center(),
+                delta: ScrollDelta::Lines(point(0., lines)),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+            self.draw();
+        }
+        panic!("{selector} is never scrolled into the panel");
     }
 
     /// The text of the first line of the row of `pane`'s report.
@@ -194,21 +284,25 @@ impl Benterm {
     }
 }
 
+/// A question of a report with the choices Keep and Drop, and
+/// `recommend` recommended, which may be none.
+fn decision(question: &str, recommend: &str) -> serde_json::Value {
+    json!({
+        "question": question,
+        "options": [
+            {"label": "Keep", "effect": "Both stay."},
+            {"label": "Drop", "effect": "Only the new one stays."},
+        ],
+        "recommend": recommend,
+        "reason": "Nothing uses the old one.",
+    })
+}
+
 /// A made-up report of the agent in `pane`.
 fn checked(pane: PaneId, title: &str, questions: &[&str], problems: &[&str]) -> ReportChecked {
     let decisions: Vec<_> = questions
         .iter()
-        .map(|question| {
-            json!({
-                "question": question,
-                "options": [
-                    {"label": "Keep", "effect": "Both stay."},
-                    {"label": "Drop", "effect": "Only the new one stays."},
-                ],
-                "recommend": "Drop",
-                "reason": "Nothing uses the old one.",
-            })
-        })
+        .map(|question| decision(question, "Drop"))
         .collect();
     let report = json!({
         "title": title,
@@ -374,4 +468,563 @@ fn the_panel_goes_away_when_the_keyboard_goes_elsewhere(cx: &mut TestAppContext)
 
     assert_eq!(benterm.panel(), None);
     assert!(!benterm.drawn("report-panel"));
+}
+
+/// A click inside the panel where nothing is to press, as on its title,
+/// leaves it open with the keyboard: the click does not go through to the
+/// pane under it.
+#[gpui::test]
+fn a_click_on_the_title_of_the_panel_leaves_it_open(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.report(pane, "First work", &["Keep the old one?"], &[]);
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.panel(), Some(pane));
+
+    // The title is above the body, which scrolls, so it is in view.
+    benterm.draw();
+    let title = benterm.cx.debug_bounds("report-panel-title").unwrap();
+    benterm.cx.simulate_click(title.center(), Modifiers::none());
+    benterm.cx.run_until_parked();
+
+    assert_eq!(benterm.panel(), Some(pane), "the panel stays open");
+    assert!(benterm.drawn("report-panel"));
+    assert!(!benterm.pane_has_keyboard());
+    // The panel has the keyboard still, so Escape closes it.
+    benterm.cx.simulate_keystrokes("escape");
+    assert_eq!(benterm.panel(), None);
+}
+
+/// The answers are chosen question by question and go to the agent in
+/// one message, from the one button at the end of the questions. The
+/// message is one line, so that a terminal that takes no bracketed
+/// paste, as the pane of the test, does not take a line break for Enter
+/// and send the first answer alone.
+#[gpui::test]
+fn the_answers_to_all_the_questions_go_to_the_agent_as_one_message(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(
+        pane,
+        "Work",
+        &["Keep the old one?", "Tell the others?"],
+        &[],
+    );
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    assert!(benterm.drawn("report-panel-send"));
+
+    // Keep, in place of the recommended Drop, for the second question.
+    benterm.click("report-panel-option-1-0");
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the answers on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Drop. \
+             Regarding \"Tell the others?\": proceed with Keep.",
+        ]
+    );
+    assert_eq!(benterm.panel(), None, "the panel closes once they are sent");
+}
+
+/// A report of one question has the same one button.
+#[gpui::test]
+fn the_one_answer_of_a_report_of_one_question_goes_from_the_same_button(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the answer on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Drop."
+        ]
+    );
+    assert_eq!(benterm.panel(), None);
+}
+
+/// A question without a recommended choice has no answer until one is
+/// chosen; while one has none, nothing goes, and the panel names it.
+#[gpui::test]
+fn nothing_goes_while_a_question_has_no_answer_and_the_panel_names_it(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report_deciding(
+        pane,
+        vec![
+            decision("Keep the old one?", "Drop"),
+            decision("Tell the others?", ""),
+            decision("Ship it?", ""),
+        ],
+    );
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.note(), None);
+
+    benterm.click("report-panel-send");
+
+    assert_eq!(benterm.panel(), Some(pane), "the panel stays open");
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("Choose answers to \"Tell the others?\" and \"Ship it?\" first.")
+    );
+    assert!(benterm.drawn("report-panel-note"));
+
+    benterm.click("report-panel-option-1-0");
+    assert_eq!(benterm.note(), None, "a choice takes the note away");
+    benterm.click("report-panel-send");
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("Choose an answer to \"Ship it?\" first.")
+    );
+    assert_eq!(benterm.lines(pane), vec!["ready"], "nothing was sent");
+
+    benterm.click("report-panel-option-2-1");
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the answers on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Drop. \
+             Regarding \"Tell the others?\": proceed with Keep. \
+             Regarding \"Ship it?\": proceed with Drop.",
+        ]
+    );
+    assert_eq!(benterm.panel(), None);
+}
+
+/// An agent at work takes no answer: the panel says why beside the
+/// button, and what to do, and stays open.
+#[gpui::test]
+fn the_panel_says_why_the_answers_did_not_go_to_an_agent_at_work(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-send");
+
+    assert_eq!(benterm.panel(), Some(pane), "the panel stays open");
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("The agent is working, not waiting for input, so send again once it stops.")
+    );
+    assert!(benterm.drawn("report-panel-note"));
+    assert_eq!(benterm.lines(pane), vec!["ready"], "nothing was sent");
+
+    // Once the turn ends, the same button sends them.
+    benterm.stop(pane);
+    benterm.click("report-panel-send");
+    benterm.wait_until("the answer on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(benterm.panel(), None);
+}
+
+/// An agent that asks a permission would take the answers for its
+/// answer to that.
+#[gpui::test]
+fn the_panel_says_why_the_answers_did_not_go_to_an_agent_that_asks(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.hook(pane, "PermissionRequest");
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-send");
+
+    assert_eq!(benterm.panel(), Some(pane));
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("The agent is waiting for an answer in its pane, so answer it there first.")
+    );
+    assert_eq!(benterm.lines(pane), vec!["ready"]);
+}
+
+/// Nothing goes to the agent of a terminal that has closed, and the
+/// reason says so.
+#[gpui::test]
+fn nothing_goes_to_the_agent_of_a_closed_terminal_and_the_reason_says_so(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let _first = benterm.agent();
+    let second = benterm.split();
+    benterm.start_turn(second);
+    benterm.stop(second);
+    let kill = KillAgent {
+        agent: AgentTarget::Pane(ApiPaneId::new(second.get())),
+    };
+    benterm.call(kill).unwrap();
+    benterm.cx.run_until_parked();
+
+    let sent = benterm
+        .window
+        .update(&mut benterm.cx, |root, _, cx| {
+            root.reply_to_session(second, "Proceed.", cx)
+        })
+        .unwrap();
+
+    assert_eq!(sent, Err(Unsent::Gone));
+    assert_eq!(
+        Unsent::Gone.reason(),
+        "The agent's terminal has closed, so start the agent again to send this."
+    );
+}
+
+/// The arrows move the cursor from choice to choice, on from one
+/// question to the next, Enter chooses the choice at the cursor, and
+/// Cmd-Enter sends the answers.
+#[gpui::test]
+fn the_keyboard_moves_between_the_choices_chooses_and_sends(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(
+        pane,
+        "Work",
+        &["Keep the old one?", "Tell the others?"],
+        &[],
+    );
+    benterm.stop(pane);
+    benterm.cx.simulate_keystrokes("cmd-shift-s down r");
+    assert_eq!(benterm.panel(), Some(pane));
+    assert!(benterm.drawn("report-panel-keys"));
+
+    // At the chosen choice of the first question: the recommended Drop.
+    assert_eq!(benterm.cursor(), Some((0, 1)));
+    benterm.cx.simulate_keystrokes("up");
+    assert_eq!(benterm.cursor(), Some((0, 0)));
+    benterm.cx.simulate_keystrokes("up");
+    assert_eq!(
+        benterm.cursor(),
+        Some((0, 0)),
+        "the first choice is the top"
+    );
+    benterm.cx.simulate_keystrokes("down down");
+    assert_eq!(benterm.cursor(), Some((1, 0)), "on to the next question");
+    benterm.cx.simulate_keystrokes("down down");
+    assert_eq!(benterm.cursor(), Some((1, 1)), "the last choice is the end");
+
+    benterm.cx.simulate_keystrokes("up enter");
+    benterm.cx.simulate_keystrokes("cmd-enter");
+
+    benterm.wait_until("the answers on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Drop. \
+             Regarding \"Tell the others?\": proceed with Keep.",
+        ]
+    );
+    assert_eq!(benterm.panel(), None);
+}
+
+/// The choice at the cursor has a frame, which stays in view while the
+/// cursor moves down the questions, and a click moves the cursor too.
+#[gpui::test]
+fn the_choice_at_the_cursor_is_framed_and_in_view(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.report(
+        pane,
+        "Work",
+        &[
+            "Keep the old one?",
+            "Tell the others?",
+            "Ship it?",
+            "Ask again?",
+        ],
+        &[],
+    );
+    benterm.click("session-report-line-0");
+
+    benterm.draw();
+    let frame = benterm.cx.debug_bounds("report-panel-cursor").unwrap();
+    let choice = benterm.cx.debug_bounds("report-panel-option-0-1").unwrap();
+    assert_eq!(frame, choice, "the frame is around the chosen choice");
+
+    benterm
+        .cx
+        .simulate_keystrokes("down down down down down down");
+    assert_eq!(benterm.cursor(), Some((3, 1)));
+    benterm.draw();
+    let panel = benterm.cx.debug_bounds("report-panel").unwrap();
+    let frame = benterm.cx.debug_bounds("report-panel-cursor").unwrap();
+    let choice = benterm.cx.debug_bounds("report-panel-option-3-1").unwrap();
+    assert_eq!(frame, choice);
+    assert!(
+        frame.bottom() <= panel.bottom() && frame.top() >= panel.top(),
+        "the frame {frame:?} is in the panel {panel:?}"
+    );
+
+    benterm.click("report-panel-option-2-0");
+    assert_eq!(benterm.cursor(), Some((2, 0)));
+}
+
+/// Whether `inner` is within `outer`.
+fn within(inner: gpui::Bounds<gpui::Pixels>, outer: gpui::Bounds<gpui::Pixels>) -> bool {
+    inner.top() >= outer.top() && inner.bottom() <= outer.bottom()
+}
+
+/// A new report in the open panel has answers of its own: the choice
+/// made for the question of the old report at the same place is not an
+/// answer to the new one.
+#[gpui::test]
+fn a_new_report_in_the_open_panel_starts_its_answers_anew(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    benterm.cx.simulate_keystrokes("up");
+    assert_eq!(benterm.cursor(), Some((0, 0)));
+
+    benterm.report_deciding(
+        pane,
+        vec![json!({
+            "question": "Ship it?",
+            "options": [
+                {"label": "Ship", "effect": "It goes out."},
+                {"label": "Wait", "effect": "It stays."},
+            ],
+            "recommend": "",
+            "reason": "It is up to you.",
+        })],
+    );
+    assert_eq!(benterm.panel(), Some(pane));
+    assert_eq!(benterm.cursor(), Some((0, 0)));
+    benterm.click("report-panel-send");
+
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("Choose an answer to \"Ship it?\" first.")
+    );
+    assert_eq!(benterm.lines(pane), vec!["ready"], "nothing was sent");
+}
+
+/// The answers wait for an agent whose program has told that it works,
+/// though the window has not heard of it yet.
+#[gpui::test]
+fn the_answers_wait_for_an_agent_that_has_just_told_it_works(cx: &mut TestAppContext) {
+    let mut benterm = open_running(cx, |dir| {
+        let go = dir.join("go");
+        format!(
+            r#"stty -echo; echo ready; printf '\033]7501;state=done\033\\'; while [ ! -e '{}' ]; do sleep 0.05; done; printf '\033]7501;state=working\033\\'; while read line; do echo "> $line"; done"#,
+            go.display()
+        )
+    });
+    let pane = benterm.focused();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.wait_until("the program to tell it is done", |benterm| {
+        benterm.state() == AgentState::Done
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, window, cx| {
+            root.open_report(pane, window, cx)
+        })
+        .unwrap();
+    benterm.draw();
+    let send = benterm.cx.debug_bounds("report-panel-send").unwrap();
+
+    // The program tells it works; the terminal reads it on its own
+    // thread, and the window is not given the time to hear of it.
+    let go = benterm._dir.path().join("go");
+    fs::write(go, "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    benterm.cx.simulate_click(send.center(), Modifiers::none());
+    benterm.cx.run_until_parked();
+
+    assert_eq!(benterm.panel(), Some(pane), "the panel stays open");
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("The agent is working, not waiting for input, so send again once it stops.")
+    );
+    assert_eq!(benterm.lines(pane), vec!["ready"]);
+    assert_eq!(benterm.state(), AgentState::Working);
+}
+
+/// The reason Cmd-Enter sent nothing is beside the button, which the
+/// panel scrolls to, wherever the panel was scrolled.
+#[gpui::test]
+fn the_reason_cmd_enter_sent_nothing_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.report(
+        pane,
+        "Work",
+        &[
+            "Keep the old one?",
+            "Tell the others?",
+            "Ship it?",
+            "Ask again?",
+            "Write it down?",
+        ],
+        &[],
+    );
+    benterm.click("session-report-line-0");
+
+    benterm.cx.simulate_keystrokes("cmd-enter");
+    benterm.draw();
+    benterm.draw();
+
+    assert!(benterm.note().is_some());
+    let panel = benterm.cx.debug_bounds("report-panel").unwrap();
+    let note = benterm.cx.debug_bounds("report-panel-note").unwrap();
+    assert!(
+        within(note, panel),
+        "the note {note:?} is in the panel {panel:?}"
+    );
+}
+
+/// In a question taller than the panel, the frame of a choice low in it
+/// is scrolled into view, not only the top of the question.
+#[gpui::test]
+fn the_frame_of_a_low_choice_of_a_tall_question_is_in_view(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    let options: Vec<_> = (0..16)
+        .map(|n| json!({"label": format!("Choice {n}"), "effect": "Something happens."}))
+        .collect();
+    benterm.report_deciding(
+        pane,
+        vec![json!({
+            "question": "Which one?",
+            "options": options,
+            "recommend": "",
+            "reason": "Any will do.",
+        })],
+    );
+    benterm.click("session-report-line-0");
+
+    for _ in 0..15 {
+        benterm.cx.simulate_keystrokes("down");
+        benterm.draw();
+    }
+    benterm.draw();
+
+    assert_eq!(benterm.cursor(), Some((0, 15)));
+    let panel = benterm.cx.debug_bounds("report-panel").unwrap();
+    let frame = benterm.cx.debug_bounds("report-panel-cursor").unwrap();
+    assert!(
+        within(frame, panel),
+        "the frame {frame:?} is in the panel {panel:?}"
+    );
+}
+
+/// A choice without a label, which a report the check let through with
+/// problems may have, is shown as no answer, and is none: a click on it
+/// does not make it one.
+#[gpui::test]
+fn a_choice_without_a_label_is_no_answer(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    let mut report = checked(pane, "Work", &[], &["a choice has no label."]);
+    let mut value = serde_json::to_value(&report.report).unwrap();
+    value["decisions"] = json!([{
+        "question": "Go on?",
+        "options": [
+            {"label": " ", "effect": "Nothing is said."},
+            {"label": "Go", "effect": "It goes on."},
+        ],
+        "recommend": "",
+        "reason": "",
+    }]);
+    report.report = serde_json::from_value(value).unwrap();
+    benterm.call(report).unwrap();
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-option-0-0");
+    benterm.click("report-panel-send");
+
+    assert_eq!(
+        benterm.note().as_deref(),
+        Some("Choose an answer to \"Go on?\" first.")
+    );
+    assert_eq!(benterm.lines(pane), vec!["ready"], "nothing was sent");
+}
+
+/// A line break in a label is a space in the answer, as the panel shows
+/// the label on one line.
+#[gpui::test]
+fn a_line_break_in_a_label_is_a_space_in_the_answer(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report_deciding(
+        pane,
+        vec![json!({
+            "question": "Keep the old one?",
+            "options": [
+                {"label": "Keep\nboth", "effect": "Both stay."},
+                {"label": "Drop", "effect": "Only the new one stays."},
+            ],
+            "recommend": "Keep\nboth",
+            "reason": "",
+        })],
+    );
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the answer on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Keep both.",
+        ]
+    );
+    assert_eq!(benterm.panel(), None);
 }

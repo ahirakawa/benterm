@@ -14,6 +14,8 @@ pub struct Screen {
     pub rows: Vec<Row>,
     pub cursor: Cursor,
     pub modes: Modes,
+    /// Number of switches between the primary and alternate screens.
+    pub screen_switches: u64,
     /// Number of rows above the screen.
     pub scrollback_len: usize,
     /// Cumulative number of rows dropped from the oldest end of the scrollback.
@@ -40,6 +42,7 @@ impl Default for Screen {
                 visible: false,
             },
             modes: Modes::default(),
+            screen_switches: 0,
             scrollback_len: 0,
             scrollback_evicted: 0,
             title: None,

@@ -30,11 +30,12 @@ use serde::Serialize;
 use crate::auth::PermissionTable;
 use crate::protocol::{
     AgentHistory, AgentList, AgentShown, AgentSpawned, AgentsWaited, ApiError, CloseTask,
-    CreateTask, CreateWorkspace, ErrorCode, Event, KillAgent, ListAgents, ListPanes, ListTasks,
-    OpenBrowser, PaneAgentState, PaneCreated, PaneList, PaneOutput, ReadAgent, ReadAgentHistory,
-    ReadAgentState, ReadOutput, ReportAccepted, ReportChecked, ReportHook, ReportToParent, Request,
-    RequestFrame, SendKeys, SendText, SendToAgent, ServerMessage, ShowAgent, SpawnAgent, SplitPane,
-    SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents, WorkspaceCreated,
+    CreateTask, CreateWorkspace, ErrorCode, Event, KeyList, KillAgent, ListAgents, ListKeys,
+    ListPanes, ListTasks, OpenBrowser, PaneAgentState, PaneCreated, PaneId, PaneList, PaneOutput,
+    ReadAgent, ReadAgentHistory, ReadAgentState, ReadOutput, ReportAccepted, ReportChecked,
+    ReportHook, ReportToParent, Request, RequestFrame, SendKeys, SendText, SendToAgent,
+    ServerMessage, ShowAgent, SpawnAgent, SplitPane, SubscribeAgentState, TaskClosed, TaskCreated,
+    TaskList, WaitForAgents, WorkspaceCreated,
 };
 
 /// Default maximum number of queued responses, events and outstanding replies
@@ -96,6 +97,7 @@ pub trait App: Send + Sync + 'static {
     fn create_task(&self, request: CreateTask, reply: Reply<TaskCreated>);
     fn list_tasks(&self, request: ListTasks, reply: Reply<TaskList>);
     fn close_task(&self, request: CloseTask, reply: Reply<TaskClosed>);
+    fn list_keys(&self, request: ListKeys, reply: Reply<KeyList>);
     fn read_agent_state(&self, request: ReadAgentState, reply: Reply<PaneAgentState>);
     fn read_agent_history(&self, request: ReadAgentHistory, reply: Reply<AgentHistory>);
     /// `events` sends to the connection that asked. To keep the events
@@ -184,6 +186,8 @@ impl EventSink {
 /// never waits forever for a request the app lost.
 pub struct Reply<T> {
     target: Option<(Arc<Connection>, u64)>,
+    /// See [`Reply::credential_pane`].
+    credential_pane: Option<PaneId>,
     /// When the time the request gave the app runs out.
     deadline: Option<Instant>,
     // `fn(T)` keeps the reply `Send` whatever `T` is: it holds no `T`.
@@ -191,6 +195,13 @@ pub struct Reply<T> {
 }
 
 impl<T> Reply<T> {
+    /// The pane whose pane credential the socket checked for the request:
+    /// `None` for a control credential, a connection trusted as the
+    /// app's own process, and when requests are not checked.
+    pub fn credential_pane(&self) -> Option<PaneId> {
+        self.credential_pane
+    }
+
     /// Whether the time the request gave the app has run out. The app does
     /// not start a request whose time has run out; it answers it with
     /// [`Reply::expire`]. The caller has given up on it, or is about to,
@@ -360,6 +371,7 @@ impl Connection {
     fn open_reply<T>(self: &Arc<Self>, id: u64, deadline: Option<Instant>) -> Reply<T> {
         Reply {
             target: Some((self.clone(), id)),
+            credential_pane: None,
             deadline,
             answer: PhantomData,
         }
@@ -932,23 +944,29 @@ fn handle_line(
             timeout,
             token,
         }) => {
-            if !connection.trusted
-                && let Err(error) = connection.permissions.authorize_from(
+            let checked = if connection.trusted {
+                Ok(None)
+            } else {
+                connection.permissions.authorize_checked(
                     token.as_deref(),
                     &request,
                     connection.peer,
                 )
-            {
-                let unauthorized = error.code == ErrorCode::Unauthorized;
-                let message = ServerMessage::error(Some(id), error);
-                if unauthorized {
-                    connection.cut(message);
-                    return false;
+            };
+            let credential_pane = match checked {
+                Ok(pane) => pane,
+                Err(error) => {
+                    let unauthorized = error.code == ErrorCode::Unauthorized;
+                    let message = ServerMessage::error(Some(id), error);
+                    if unauthorized {
+                        connection.cut(message);
+                        return false;
+                    }
+                    // A forbidden request had a valid credential.
+                    *authenticated = true;
+                    return connection.push(message);
                 }
-                // A forbidden request had a valid credential.
-                *authenticated = true;
-                return connection.push(message);
-            }
+            };
             *authenticated = true;
             if !connection.reserve_reply() {
                 return false;
@@ -1001,7 +1019,9 @@ fn handle_line(
                     app.show_agent(request, connection.open_reply(id, deadline));
                 }
                 Request::SendToAgent(request) => {
-                    app.send_to_agent(request, connection.open_reply(id, deadline));
+                    let mut reply = connection.open_reply(id, deadline);
+                    reply.credential_pane = credential_pane;
+                    app.send_to_agent(request, reply);
                 }
                 Request::ReadAgent(request) => {
                     app.read_agent(request, connection.open_reply(id, deadline));
@@ -1032,6 +1052,9 @@ fn handle_line(
                 }
                 Request::CloseTask(request) => {
                     app.close_task(request, connection.open_reply(id, deadline));
+                }
+                Request::ListKeys(request) => {
+                    app.list_keys(request, connection.open_reply(id, deadline));
                 }
             }
         }
@@ -1095,7 +1118,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::protocol::PaneId;
 
     #[derive(Default)]
     pub(super) struct CountingApp {
@@ -1163,6 +1185,10 @@ mod tests {
         fn close_task(&self, _: CloseTask, reply: Reply<TaskClosed>) {
             self.record("task.close");
             reply.err(ApiError::new(ErrorCode::Failed, "unused"));
+        }
+        fn list_keys(&self, _: ListKeys, reply: Reply<KeyList>) {
+            self.record("keys.list");
+            reply.ok(KeyList::default());
         }
         fn read_agent_state(&self, req: ReadAgentState, reply: Reply<PaneAgentState>) {
             self.record("pane.agent_state");

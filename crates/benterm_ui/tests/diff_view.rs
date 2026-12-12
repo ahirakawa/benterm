@@ -26,7 +26,10 @@ use gpui::{
     AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size,
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// A diff is read once its worktree is watched, and the watches of a
+/// process are set up one after another, about a second each: with the
+/// tests running at once, the last ones wait many seconds for theirs.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")

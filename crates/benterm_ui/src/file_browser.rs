@@ -159,9 +159,24 @@ impl WatchedFolders {
 
 /// Watches only the open folders (non-recursively) and emits coalesced lists
 /// of changed folder paths once events settle. Dropping it stops watching.
+///
+/// Setting up and stopping a watch of the system takes about a second, and
+/// several under load, so the watches are changed on a thread of their own
+/// and never on the UI thread. A folder may be read before its watch is
+/// set up, and the system's watch of every folder starts again when one
+/// is added or removed: after each such change all the watched folders
+/// are emitted as changed, so that no change in between is missed.
 struct FolderWatcher {
-    watcher: RecommendedWatcher,
-    shared: Arc<Mutex<WatchedFolders>>,
+    commands: mpsc::Sender<WatchCommand>,
+}
+
+/// A change of the watched folders, done in order on the thread that owns
+/// the watcher.
+enum WatchCommand {
+    /// Watches exactly these folders.
+    Sync(Vec<PathBuf>),
+    /// Watches this folder too.
+    Watch(PathBuf),
 }
 
 impl FolderWatcher {
@@ -171,6 +186,7 @@ impl FolderWatcher {
         let shared = Arc::new(Mutex::new(WatchedFolders::default()));
         let shared_thread = shared.clone();
         let (sender, changes) = unbounded();
+        let watched_sender = sender.clone();
         std::thread::Builder::new()
             .name("benterm-file-watch".into())
             .spawn(move || {
@@ -194,18 +210,73 @@ impl FolderWatcher {
                 }
             })
             .map_err(notify::Error::io)?;
-        Ok((Self { watcher, shared }, changes))
+        let (commands, received) = mpsc::channel();
+        let mut watches = Watches { watcher, shared };
+        std::thread::Builder::new()
+            .name("benterm-file-watch-setup".into())
+            .spawn(move || {
+                // Ends when the FolderWatcher is dropped, and drops the
+                // watcher here, which stops its watches.
+                while let Ok(command) = received.recv() {
+                    let changed = match command {
+                        WatchCommand::Sync(folders) => watches.sync(&folders),
+                        WatchCommand::Watch(folder) => watches.watch_one(&folder),
+                    };
+                    // The system's watch of every folder starts again when
+                    // one is added or removed, and changes in between are
+                    // lost: all the watched folders are read again.
+                    let watched = watches.all();
+                    if changed
+                        && !watched.is_empty()
+                        && watched_sender.unbounded_send(watched).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .map_err(notify::Error::io)?;
+        Ok((Self { commands }, changes))
     }
 
-    fn sync(&mut self, folders: &[PathBuf]) {
+    /// Watches exactly `folders` from now on.
+    fn sync(&self, folders: &[PathBuf]) {
+        let _ = self.commands.send(WatchCommand::Sync(folders.to_vec()));
+    }
+
+    /// Watches `folder` too.
+    fn watch_one(&self, folder: &Path) {
+        let _ = self.commands.send(WatchCommand::Watch(folder.to_owned()));
+    }
+}
+
+/// The watcher of the system and the folders it watches, on the thread
+/// that changes the watches.
+struct Watches {
+    watcher: RecommendedWatcher,
+    shared: Arc<Mutex<WatchedFolders>>,
+}
+
+impl Watches {
+    fn all(&self) -> Vec<PathBuf> {
+        self.shared
+            .lock()
+            .map(|guard| guard.all())
+            .unwrap_or_default()
+    }
+
+    /// Watches exactly `folders`. Returns whether a watch was added or
+    /// removed.
+    fn sync(&mut self, folders: &[PathBuf]) -> bool {
         let desired: HashSet<PathBuf> = folders.iter().cloned().collect();
         let current: Vec<PathBuf> = self
             .shared
             .lock()
             .map(|guard| guard.all())
             .unwrap_or_default();
+        let mut changed = false;
         for folder in &current {
             if !desired.contains(folder) {
+                changed = true;
                 let _ = self.watcher.unwatch(folder);
                 if let Ok(mut guard) = self.shared.lock() {
                     guard.remove(folder);
@@ -222,11 +293,14 @@ impl FolderWatcher {
                 && let Ok(mut guard) = self.shared.lock()
             {
                 guard.insert(folder);
+                changed = true;
             }
         }
+        changed
     }
 
-    fn watch_one(&mut self, folder: &Path) {
+    /// Watches `folder` too. Returns whether it was not watched before.
+    fn watch_one(&mut self, folder: &Path) -> bool {
         let already = self
             .shared
             .lock()
@@ -240,7 +314,9 @@ impl FolderWatcher {
             && let Ok(mut guard) = self.shared.lock()
         {
             guard.insert(folder.to_owned());
+            return true;
         }
+        false
     }
 }
 
@@ -310,8 +386,9 @@ pub struct FileBrowser {
     next_request: u64,
     /// Latest in-flight request for `target_root`.
     root_request: Option<u64>,
-    /// Latest in-flight request per subfolder path.
-    folder_requests: HashMap<PathBuf, u64>,
+    /// Latest in-flight request per subfolder path, and whether it opens
+    /// the folder.
+    folder_requests: HashMap<PathBuf, (u64, bool)>,
     /// File path currently requested for preview.
     preview_target: Option<PathBuf>,
     /// Monotonic counter for preview read requests.
@@ -409,10 +486,10 @@ impl FileBrowser {
             cx.notify();
             return;
         };
-        // Start watching before reading so changes during the initial read are
-        // not missed.
+        // The watch is set up on its own thread, and tells when it is: a
+        // change during the initial read is not missed.
         self.ensure_watching(cx);
-        if let Some(watching) = &mut self.watching {
+        if let Some(watching) = &self.watching {
             watching.watcher.sync(std::slice::from_ref(&root));
         }
         self.request_root(root, cx);
@@ -445,18 +522,23 @@ impl FileBrowser {
             Some(tree) => tree.open_folders(),
             None => self.target_root.iter().cloned().collect(),
         };
-        if let Some(watching) = &mut self.watching {
+        if let Some(watching) = &self.watching {
             watching.watcher.sync(&folders);
         }
     }
 
+    /// Reads again the folders that changed or have just become watched,
+    /// of those shown or being read: a read that began before the change
+    /// or the watch is replaced.
     fn on_folders_changed(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(root) = self.tree.as_ref().map(|tree| tree.root().to_owned()) else {
+        let Some(root) = self.target_root.clone() else {
             return;
         };
         for folder in folders {
             if folder == root {
                 self.request_root(root.clone(), cx);
+            } else if let Some(&(_, open)) = self.folder_requests.get(&folder) {
+                self.request_folder(folder, open, cx);
             } else if self.tree.as_ref().is_some_and(|tree| tree.is_open(&folder)) {
                 self.request_folder(folder, false, cx);
             }
@@ -528,10 +610,10 @@ impl FileBrowser {
         };
         self.next_request += 1;
         let req_id = self.next_request;
-        self.folder_requests.insert(folder.clone(), req_id);
+        self.folder_requests.insert(folder.clone(), (req_id, open));
         let generation = self.root_generation;
         let reader = self.reader.clone();
-        if open && let Some(watching) = &mut self.watching {
+        if open && let Some(watching) = &self.watching {
             watching.watcher.watch_one(&folder);
         }
         let read_path = folder.clone();
@@ -571,7 +653,7 @@ impl FileBrowser {
     ) {
         if self.root_generation != generation
             || self.target_root.as_deref() != Some(root.as_path())
-            || self.folder_requests.get(&folder) != Some(&req_id)
+            || self.folder_requests.get(&folder).map(|(id, _)| *id) != Some(req_id)
         {
             return;
         }

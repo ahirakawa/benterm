@@ -340,7 +340,9 @@ fn cmd_v_with_nothing_to_paste_sends_nothing(cx: &mut TestAppContext) {
 fn keys_with_command_are_not_sent_to_the_program(cx: &mut TestAppContext) {
     let mut h = Harness::open("", cx);
     let pane = h.focused();
-    h.keys("cmd-c cmd-a cmd-shift-c cmd-shift-left cmd-up cmd-enter cmd-ctrl-c cmd-alt-x");
+    h.keys("cmd-c cmd-a cmd-shift-left cmd-up cmd-enter cmd-ctrl-c cmd-alt-x");
+    // Cmd-Shift-C enters copy mode, which takes the keys until Escape.
+    h.keys("cmd-shift-c escape");
     h.keys("enter");
     h.expect(pane, b"\r");
 }

@@ -230,6 +230,56 @@ pub struct Terminal {
     /// A pane that must be restored with credentials for its own pane only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restricted: Option<RestrictedPane>,
+    /// The agent the pane ran as, a child of another pane of the session.
+    /// A build from before passes it over and restores a plain pane, as
+    /// it did, so it does not raise the version. One that cannot be read
+    /// is read as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub agent: Option<PaneAgent>,
+    /// The names of the children of the pane that ran behind the window.
+    /// They are not restored: the parent is told that they were stopped.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "or_default"
+    )]
+    pub children_behind: Vec<String>,
+}
+
+/// The agent a pane ran as, as the child of another pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneAgent {
+    /// The name the agent is found by, which [`is_agent_name`] holds for.
+    pub name: String,
+    /// The place of the parent's pane among the panes of the session,
+    /// counted from 0 over the workspaces, their tabs and the panes of
+    /// each tab, with the first side of every split before its second.
+    /// Pane ids change with every start, so the file has none.
+    pub parent: usize,
+    /// The agent stays when its parent's pane closes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outlive_parent: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The most names of children behind the window one pane keeps.
+const MAX_CHILDREN_BEHIND: usize = 64;
+
+/// Whether `name` is one an agent is started under: letters, digits,
+/// `-`, `_` and `.`, at most 64 of them, and not a number, which would
+/// be read as a pane id.
+pub fn is_agent_name(name: &str) -> bool {
+    let word = name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    !name.is_empty() && name.len() <= 64 && word && !name.chars().all(|ch| ch.is_ascii_digit())
 }
 
 /// The launch information of a pane restored without control.
@@ -327,6 +377,16 @@ where
     let value = Value::deserialize(reader)?;
     let read = serde_json::from_value::<Conversation>(value).ok();
     Ok(read.and_then(|read| Conversation::new(read.agent, &read.id)))
+}
+
+/// Reads a value, and one that is not of its type as the default.
+fn or_default<'de, D, T>(reader: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = Value::deserialize(reader)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// Reads the order of the session list, and an order this build does
@@ -570,6 +630,72 @@ impl Session {
                 tab.focused_pane = tab.focused_pane.min(panes - 1);
             }
         }
+        self.keep_agents_of_panes();
+    }
+
+    /// Keeps the workspaces `keep` holds for. An agent keeps its parent
+    /// at the place the parent's pane has now, and is dropped with the
+    /// parent's workspace. The selected workspace is not changed.
+    pub fn retain_workspaces(&mut self, mut keep: impl FnMut(&Workspace) -> bool) {
+        let mut places = Vec::new();
+        let mut next = 0;
+        let mut kept = Vec::new();
+        for workspace in &self.workspaces {
+            let stays = keep(workspace);
+            kept.push(stays);
+            let panes: usize = workspace.tabs.iter().map(|tab| tab.root.panes()).sum();
+            for _ in 0..panes {
+                places.push(stays.then_some(next));
+                next += usize::from(stays);
+            }
+        }
+        let mut stays = kept.into_iter();
+        self.workspaces.retain(|_| stays.next().unwrap_or(false));
+        let tabs = self.workspaces.iter_mut().flat_map(|w| &mut w.tabs);
+        for tab in tabs {
+            tab.root.for_each_terminal(&mut |terminal| {
+                terminal.agent = terminal.agent.take().and_then(|mut agent| {
+                    agent.parent = places.get(agent.parent).copied().flatten()?;
+                    Some(agent)
+                });
+            });
+        }
+    }
+
+    /// Drops an agent whose name is not one or is taken by an earlier
+    /// agent, in the order of the panes, and one whose parent is not
+    /// another terminal of the session.
+    fn keep_agents_of_panes(&mut self) {
+        fn leaves<'a>(node: &'a mut Node, out: &mut Vec<&'a mut Node>) {
+            match node {
+                Node::Split(split) => {
+                    leaves(&mut split.first, out);
+                    leaves(&mut split.second, out);
+                }
+                leaf => out.push(leaf),
+            }
+        }
+        let mut panes = Vec::new();
+        let tabs = self.workspaces.iter_mut().flat_map(|w| &mut w.tabs);
+        tabs.for_each(|tab| leaves(&mut tab.root, &mut panes));
+        let terminals: Vec<bool> = panes
+            .iter()
+            .map(|pane| matches!(pane, Node::Terminal(_)))
+            .collect();
+        let mut names = HashSet::new();
+        for (place, pane) in panes.into_iter().enumerate() {
+            let Node::Terminal(terminal) = pane else {
+                continue;
+            };
+            terminal.agent.take_if(|agent| {
+                let parent = agent.parent != place && terminals.get(agent.parent) == Some(&true);
+                !parent || !is_agent_name(&agent.name) || !names.insert(agent.name.clone())
+            });
+            terminal.children_behind.truncate(MAX_CHILDREN_BEHIND);
+            terminal
+                .children_behind
+                .retain(|name| is_agent_name(name) && names.insert(name.clone()));
+        }
     }
 }
 
@@ -583,6 +709,25 @@ fn tab_name(name: String) -> Option<String> {
 }
 
 impl Node {
+    /// How many panes are below the node.
+    fn panes(&self) -> usize {
+        match self {
+            Self::Terminal(_) | Self::Browser(_) => 1,
+            Self::Split(split) => split.first.panes() + split.second.panes(),
+        }
+    }
+
+    fn for_each_terminal(&mut self, each: &mut impl FnMut(&mut Terminal)) {
+        match self {
+            Self::Terminal(terminal) => each(terminal),
+            Self::Browser(_) => {}
+            Self::Split(split) => {
+                split.first.for_each_terminal(each);
+                split.second.for_each_terminal(each);
+            }
+        }
+    }
+
     fn has_restricted_pane(&self) -> bool {
         match self {
             Self::Terminal(terminal) => terminal.restricted.is_some(),

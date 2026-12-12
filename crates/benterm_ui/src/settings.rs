@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use benterm_config::{
-    AttentionSettings, ConfigEvent, ConfigWatcher, Loaded, PtyLogSettings, Role, Roles,
+    AttentionSettings, ConfigEvent, ConfigWatcher, KeySetting, Loaded, PtyLogSettings, Role, Roles,
     RolesWatcher, StallSettings, TaskAgent, Warning, WorktreeSettings, config_path, load_file,
     load_roles,
 };
@@ -45,6 +45,11 @@ pub struct Settings {
     roles: Vec<Role>,
     /// The files of the roles directory that are not roles.
     role_warnings: Vec<Warning>,
+    /// The `[keys]` of the file. Read when the window opens and at every
+    /// save of the file.
+    keys: Vec<KeySetting>,
+    /// What binding `keys` found wrong, or put in place of the app's own.
+    key_messages: Vec<String>,
 }
 
 impl Settings {
@@ -64,6 +69,8 @@ impl Settings {
             not_watched: None,
             roles: Vec::new(),
             role_warnings: Vec::new(),
+            keys: loaded.config.keys,
+            key_messages: Vec::new(),
         }
     }
 
@@ -142,6 +149,7 @@ impl Settings {
                 self.report_check = loaded.config.report.enabled;
                 self.ipc_restricted = loaded.config.ipc.restricted;
                 self.attention = loaded.config.attention;
+                self.keys = loaded.config.keys;
                 let changed = theme != self.theme;
                 self.theme = theme;
                 changed
@@ -151,6 +159,16 @@ impl Settings {
                 false
             }
         }
+    }
+
+    /// The `[keys]` of the file in use.
+    pub fn keys(&self) -> &[KeySetting] {
+        &self.keys
+    }
+
+    /// Takes what binding the keys found to tell.
+    pub(crate) fn set_key_messages(&mut self, messages: Vec<String>) {
+        self.key_messages = messages;
     }
 
     /// Records that saving the file will not change anything.
@@ -170,6 +188,7 @@ impl Settings {
             .chain(self.not_watched.iter().cloned())
             .chain(self.warnings.iter().map(Warning::to_string))
             .chain(self.role_warnings.iter().map(Warning::to_string))
+            .chain(self.key_messages.iter().cloned())
             .collect()
     }
 }

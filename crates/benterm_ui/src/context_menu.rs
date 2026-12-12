@@ -459,7 +459,7 @@ impl BentermWindow {
                         .update(cx, |grid, cx| grid.close_pane(pane, window, cx));
                 } else if let Some(view) = self.terminal_with_id(pane, cx) {
                     if action.is::<Copy>() {
-                        view.update(cx, |view, cx| view.copy(cx));
+                        view.update(cx, |view, cx| view.copy_or_leave(window, cx));
                     } else if action.is::<Paste>() {
                         view.update(cx, |view, cx| view.paste(cx));
                     }

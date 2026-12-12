@@ -305,3 +305,54 @@ fn workspace_icon_colors_can_be_set() {
     assert_eq!(c.colors.workspace.icon_1, color("#ff0000"));
     assert_eq!(c.colors.workspace.icon_2, color("#010203"));
 }
+
+#[test]
+fn panes_have_a_header_unless_it_is_turned_off() {
+    assert!(Config::default().ui.pane_header);
+    let loaded = ok("[ui]\npane_header = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.ui.pane_header);
+}
+
+#[test]
+fn a_pane_header_that_is_not_a_boolean_falls_back_and_warns() {
+    let loaded = ok("[ui]\npane_header = \"no\"\n");
+    assert!(loaded.config.ui.pane_header);
+    assert_eq!(
+        loaded.warnings,
+        vec![warning(
+            "ui.pane_header",
+            Problem::WrongType {
+                expected: "true or false"
+            }
+        )]
+    );
+}
+
+#[test]
+fn unfocused_panes_are_dimmed_by_a_fifth_unless_it_is_set() {
+    assert_eq!(Config::default().ui.unfocused_pane_dim, 0.2);
+    let loaded = ok("[ui]\nunfocused_pane_dim = 0\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert_eq!(loaded.config.ui.unfocused_pane_dim, 0.0);
+    assert_eq!(
+        ok("[ui]\nunfocused_pane_dim = 0.5\n")
+            .config
+            .ui
+            .unfocused_pane_dim,
+        0.5
+    );
+}
+
+#[test]
+fn an_unfocused_pane_dim_out_of_range_falls_back_and_warns() {
+    let loaded = ok("[ui]\nunfocused_pane_dim = 1.5\n");
+    assert_eq!(loaded.config.ui.unfocused_pane_dim, 0.2);
+    assert_eq!(
+        loaded.warnings,
+        vec![warning(
+            "ui.unfocused_pane_dim",
+            Problem::OutOfRange { min: 0.0, max: 1.0 }
+        )]
+    );
+}

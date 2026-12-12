@@ -26,7 +26,7 @@ use gpui::{App, Bounds, Global, Pixels, Window, WindowId, px};
 use crate::BentermWindow;
 use crate::pane_grid::lone_pane_bounds;
 use crate::terminal_view::TerminalView;
-use crate::theme::TerminalTheme;
+use crate::theme::Theme;
 
 /// Where each window last laid out a grid, in window coordinates.
 #[derive(Default)]
@@ -90,16 +90,13 @@ pub(crate) fn pane_area(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
     cx.try_global::<PaneAreas>()?.0.get(&id).copied()
 }
 
-/// The size of a terminal drawn with `theme` that fills the pane area of
-/// `window`: the first pane of a new tab or workspace, shown or not, and
-/// a terminal that has no pane. `None` before the first frame.
-pub(crate) fn terminal_size(
-    window: &Window,
-    theme: &TerminalTheme,
-    cx: &App,
-) -> Option<WindowSize> {
-    let place = lone_pane_bounds(pane_area(window, cx)?);
-    Some(TerminalView::size_in(place.size, theme, cx))
+/// The size of a terminal drawn with `theme` that has the pane area of
+/// `window` to itself, inside the frame and below the header of its pane:
+/// the first pane of a new tab or workspace, shown or not, and a terminal
+/// that has no pane. `None` before the first frame.
+pub(crate) fn terminal_size(window: &Window, theme: &Theme, cx: &App) -> Option<WindowSize> {
+    let place = lone_pane_bounds(pane_area(window, cx)?, &theme.panes);
+    Some(TerminalView::size_in(place.size, &theme.terminal, cx))
 }
 
 #[cfg(test)]
@@ -107,6 +104,7 @@ mod tests {
     use gpui::{point, size};
 
     use super::*;
+    use crate::theme::PaneTheme;
 
     /// A frame lays the panes out in whole pixels, so a terminal started
     /// for an area with half a pixel must not count that half: it could
@@ -115,8 +113,23 @@ mod tests {
     #[test]
     fn a_pane_to_itself_has_the_whole_pixels_of_the_area() {
         let area = Bounds::new(point(px(240.), px(32.)), size(px(860.5), px(420.5)));
-        let place = lone_pane_bounds(area);
-        assert_eq!(place.origin, area.origin);
-        assert_eq!(place.size, size(px(860.), px(420.)));
+        let whole = Bounds::new(area.origin, size(px(860.), px(420.)));
+        for header in [true, false] {
+            let theme = PaneTheme {
+                header,
+                ..Theme::default().panes
+            };
+            let place = lone_pane_bounds(area, &theme);
+            assert!(whole.contains(&place.origin), "{place:?}");
+            assert!(place.right() <= whole.right() && place.bottom() <= whole.bottom());
+            for length in [
+                place.origin.x,
+                place.origin.y,
+                place.size.width,
+                place.size.height,
+            ] {
+                assert_eq!(f32::from(length).fract(), 0., "{place:?}");
+            }
+        }
     }
 }

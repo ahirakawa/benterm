@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use benterm_config::PtyLogSettings;
+use benterm_core::copy_mode::{self, Command, CopyMode, Grid, Position, Shape};
 use benterm_core::{CellWidth, CursorShape, Damage, GridSize, MouseTracking, Rgb, Row, Underline};
 use benterm_terminal::{
     CommandEnd, ForegroundProcess, LockMeter, Notification, PtyConfig, Recorder, Screen,
@@ -35,6 +36,7 @@ use gpui::{
 };
 
 use crate::agent_watch::{AgentListener, AgentStatus, AgentWatch};
+use crate::answer_copy::TranscriptRoots;
 use crate::ime::Composition;
 use crate::input::mouse::{self, MouseReporter};
 use crate::input::{
@@ -48,7 +50,7 @@ use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::recording::start_recorder;
 use crate::redraw_stats::{self, RedrawStats};
 use crate::selection::{
-    Change, DRAG_SCROLL_INTERVAL, Hit, MAX_CHECKED_LINES, Selection, Unit, drag_scroll_lines,
+    Change, DRAG_SCROLL_INTERVAL, Hit, MAX_CHECKED_LINES, Selection, Side, Unit, drag_scroll_lines,
     fingerprint, hit, selects_on_drag, survives,
 };
 use crate::terminal_search::{self, FindNext, FindPrevious, OpenSearch, SearchMatch, SearchState};
@@ -67,6 +69,8 @@ actions!(
         /// Scrolls the line of the next prompt below the top of the pane
         /// to the top, when the shell marks its prompts.
         ScrollToNextPrompt,
+        /// Selects and copies text with keys alone, until Escape.
+        EnterCopyMode,
     ]
 );
 
@@ -82,6 +86,8 @@ pub fn bind_keys(cx: &mut App) {
         // As in Ghostty.
         KeyBinding::new("cmd-up", ScrollToPreviousPrompt, context),
         KeyBinding::new("cmd-down", ScrollToNextPrompt, context),
+        // As in iTerm2.
+        KeyBinding::new("cmd-shift-c", EnterCopyMode, context),
         // A terminal has nothing to undo, cut or select all of, as in
         // Ghostty. The keys are bound so that the terminal takes them
         // and sends nothing, and so that the Edit menu shows them.
@@ -268,6 +274,10 @@ pub enum TerminalEvent {
 /// Draws a terminal and sends it keys.
 pub struct TerminalView {
     pub(crate) restricted: Option<benterm_session::RestrictedPane>,
+    /// The program was started from a command given over the socket
+    /// API without a role. A pane opened again cannot start it with the
+    /// arguments it had, so it does not take its conversation up.
+    pub(crate) own_command: bool,
     terminal: Terminal,
     /// The size the terminal was last given, at its start or by
     /// [`fit`](Self::fit). The program may have set another since then. The view
@@ -331,6 +341,10 @@ pub struct TerminalView {
     reported_button: Option<mouse::Button>,
     /// Which agent runs here and what it is doing.
     agent: AgentWatch,
+    /// Where the agents keep the transcripts a copy looks answers up in.
+    transcript_roots: TranscriptRoots,
+    /// The transcript last found, with the conversation it is of.
+    transcript: Option<(benterm_session::Conversation, PathBuf)>,
     /// Looks at the screen again when a state it shows is due; see
     /// [`watch_agent`](Self::watch_agent).
     agent_timer: Option<Task<()>>,
@@ -347,6 +361,13 @@ pub struct TerminalView {
     front_timer: Option<Task<()>>,
     /// The shell the agent of the terminal gives way to, until it has.
     shell_after: Option<ShellAfter>,
+    /// The name of the program in front and its directory, as last read,
+    /// for the header of the pane.
+    front_name: Option<String>,
+    front_directory: Option<PathBuf>,
+    /// Reads them again a little after the terminal changed; see
+    /// [`schedule_header_look`](Self::schedule_header_look).
+    header_timer: Option<Task<()>>,
     /// When the view started watching this terminal, for detecting
     /// immediate non-zero exits.
     started_at: Instant,
@@ -354,6 +375,12 @@ pub struct TerminalView {
     counting: Option<WakeCounting>,
     /// The in-pane search bar, while open.
     search: Option<OpenSearchBar>,
+    /// Copy mode, while the keys select text instead of going to the
+    /// program.
+    copy_mode: Option<CopyMode>,
+    /// The left button went down in copy mode and has not come up;
+    /// moving the pointer selects from where it went down.
+    copy_dragging: bool,
     /// When the current synchronized update (mode 2026) first deferred a sync.
     sync_update_started: Option<Instant>,
     /// Whether the last sync was deferred by an active synchronized update
@@ -494,6 +521,17 @@ struct CursorPaint {
     color: Hsla,
     /// The character under a filled block cursor, in the background color.
     text: Option<ShapedLine>,
+}
+
+/// What a program is called by, from the arguments it was started with:
+/// the last part of the first, without the `-` a login shell has before
+/// its name, and with no control characters, as the program chose them.
+fn program_name(args: &[std::ffi::OsString]) -> Option<String> {
+    let first = Path::new(args.first()?);
+    let name = first.file_name().unwrap_or(first.as_os_str());
+    let name = name.to_string_lossy();
+    let name = name.trim_start_matches('-');
+    (!name.is_empty()).then(|| crate::pane_grid::header_text(name))
 }
 
 pub(crate) fn hsla(color: Rgb) -> Hsla {
@@ -638,6 +676,7 @@ impl TerminalView {
         let metrics = Metrics::new(&theme.terminal, cx);
         Self {
             restricted,
+            own_command: false,
             terminal,
             fitted,
             screen: Screen::default(),
@@ -666,15 +705,22 @@ impl TerminalView {
             mouse: MouseReporter::default(),
             reported_button: None,
             agent: AgentWatch::new(agent_listener),
+            transcript_roots: TranscriptRoots::from_env(),
+            transcript: None,
             agent_timer: None,
             draft: 0,
             front_read: None,
             front_stale: false,
             front_timer: None,
             shell_after: None,
+            front_name: None,
+            front_directory: None,
+            header_timer: None,
             started_at: cx.background_executor().now(),
             counting,
             search: None,
+            copy_mode: None,
+            copy_dragging: false,
             sync_update_started: None,
             sync_deferred: false,
             sync_update_timer: None,
@@ -867,9 +913,16 @@ impl TerminalView {
     /// program, so a caller about to send input or weigh the agent's
     /// state sees reports that arrived before the next wake.
     pub(crate) fn observe_program(&mut self, cx: &mut Context<Self>) {
-        if self.agent.observe_program(self.terminal.program_status()) {
+        if self.observe_program_records() {
             cx.notify();
         }
+    }
+
+    /// Shows the agent watch what the terminal holds of its program and
+    /// of the program's parts. Returns whether anything shown changed.
+    fn observe_program_records(&mut self) -> bool {
+        let (record, parts) = self.terminal.program_records(self.agent.parts_seen());
+        self.agent.observe_program(record, parts)
     }
 
     /// The end of the last command, as the shell told it. `None` before
@@ -896,6 +949,20 @@ impl TerminalView {
     /// the user or has stopped with an error.
     pub fn agent_msg(&self) -> Option<String> {
         self.agent.msg().map(str::to_owned)
+    }
+
+    /// How far the work of the terminal's program is, in percent, as it
+    /// told with OSC 7501, while it is at work: `None` when it told no
+    /// value.
+    pub fn agent_progress(&self) -> Option<u8> {
+        self.agent.progress()
+    }
+
+    /// The parts of the terminal's program that told of themselves with
+    /// OSC 7501 under an id, in the order of their ids. They are shared
+    /// with the view and copied only when they change.
+    pub fn agent_parts(&self) -> std::sync::Arc<[crate::session_rows::ProgramPart]> {
+        self.agent.parts().clone()
     }
 
     /// Takes an event an agent's hook reported for this pane.
@@ -931,7 +998,7 @@ impl TerminalView {
         // name an agent.
         let front_changed = self.look_at_front(now, false, cx);
         // What the program tells of itself comes before the screen.
-        let told = self.agent.observe_program(self.terminal.program_status());
+        let told = self.observe_program_records();
         let latest_rows;
         let rows = if self.sync_deferred {
             latest_rows = self.terminal.screen_rows();
@@ -1056,6 +1123,50 @@ impl TerminalView {
         });
     }
 
+    /// The header of the pane names the program in front and its
+    /// directory. Both are read from the kernel, so they are read once
+    /// [`FRONT_INTERVAL`] after a change, however many changes come in
+    /// that time, and not for every frame. Reading after the change, not
+    /// at it, finds the program a shell starts right after it printed the
+    /// command line, which may print nothing itself.
+    fn schedule_header_look(&mut self, cx: &mut Context<Self>) {
+        if self.header_timer.is_some() {
+            return;
+        }
+        self.header_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FRONT_INTERVAL).await;
+            let _ = this.update(cx, |this, cx| {
+                this.header_timer = None;
+                this.look_at_header(cx);
+            });
+        }));
+    }
+
+    fn look_at_header(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .terminal
+            .foreground_process()
+            .and_then(|front| program_name(&front.args));
+        let directory = self.terminal.foreground_working_directory();
+        if name != self.front_name || directory != self.front_directory {
+            self.front_name = name;
+            self.front_directory = directory;
+            cx.notify();
+        }
+    }
+
+    /// The name of the program in front, as last read for the header of
+    /// the pane.
+    pub fn program_in_front(&self) -> Option<&str> {
+        self.front_name.as_deref()
+    }
+
+    /// The directory of the program in front, as last read for the header
+    /// of the pane.
+    pub fn directory_in_front(&self) -> Option<&Path> {
+        self.front_directory.as_deref()
+    }
+
     /// The terminal changed: copy the changes and ask for a frame.
     fn woken(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let locks_before = self
@@ -1068,6 +1179,7 @@ impl TerminalView {
         // the error comes before the agent is gone.
         self.take_command_ends(cx);
         self.watch_agent(cx);
+        self.schedule_header_look(cx);
         self.emit_screen_events(cx);
         for notification in self.terminal.take_notifications() {
             cx.emit(TerminalEvent::Notified(notification));
@@ -1132,10 +1244,14 @@ impl TerminalView {
         let old_evicted = self.screen.scrollback_evicted;
         let old_size = self.screen.size;
         let old_modes = self.screen.modes;
+        let old_switches = self.screen.screen_switches;
         let damage = match self.terminal.sync_if_ready(&mut self.screen, force) {
             SyncOutcome::Unchanged => return,
             SyncOutcome::Deferred => {
                 self.sync_deferred = true;
+                if self.copy_mode.is_some() && self.screen_switched_since_sync() {
+                    self.discard_copy_mode(cx);
+                }
                 let started = *self.sync_update_started.get_or_insert(now);
                 if self.sync_update_timer.is_none() {
                     let wait =
@@ -1163,7 +1279,7 @@ impl TerminalView {
         };
         let evicted = usize::try_from(self.screen.scrollback_evicted.saturating_sub(old_evicted))
             .unwrap_or(usize::MAX);
-        if self.screen.modes.alternate_screen != old_modes.alternate_screen
+        if self.screen.screen_switches != old_switches
             || self.screen.modes.mouse_tracking != old_modes.mouse_tracking
         {
             self.mouse.reset_wheel();
@@ -1179,12 +1295,39 @@ impl TerminalView {
                 }
             }
         }
-        self.scroll.scrollback_changed(
-            old_scrollback,
-            self.screen.scrollback_len,
-            evicted,
-            self.metrics.line_height.into(),
-        );
+        // Another screen, or lines wrapped anew, leave nothing for the
+        // cursor to stay on.
+        if self.copy_mode.is_some()
+            && (self.screen.screen_switches != old_switches
+                || self.screen.size.cols != old_size.cols)
+        {
+            self.discard_copy_mode(cx);
+        }
+        if let Some(mode) = &mut self.copy_mode {
+            // The view stays on the lines it shows, as if scrolled back.
+            self.scroll.keep_lines(
+                old_scrollback,
+                self.screen.scrollback_len,
+                evicted,
+                self.metrics.line_height.into(),
+            );
+            mode.shift_up(evicted);
+            let last = self.screen.scrollback_len + usize::from(self.screen.size.rows);
+            let cursor = mode.cursor();
+            if cursor.line >= last {
+                mode.jump_to(Position {
+                    line: last.saturating_sub(1),
+                    ..cursor
+                });
+            }
+        } else {
+            self.scroll.scrollback_changed(
+                old_scrollback,
+                self.screen.scrollback_len,
+                evicted,
+                self.metrics.line_height.into(),
+            );
+        }
         if let Some(mut selection) = self.selection {
             let change = Change {
                 resized: self.screen.size != old_size,
@@ -1205,6 +1348,9 @@ impl TerminalView {
                 self.selection = None;
                 self.selected_lines = None;
                 self.stop_selecting();
+                if let Some(mode) = &mut self.copy_mode {
+                    mode.stop_selecting();
+                }
             }
         }
         if let Some(query) = self
@@ -1483,6 +1629,10 @@ impl TerminalView {
                 }
             }
         }
+        if self.copy_mode_takes_input(cx) {
+            self.copy_mode_press(event, cx);
+            return;
+        }
         if !selects_on_drag(self.screen.modes, event.modifiers.shift) {
             self.report_press(event, cx);
             return;
@@ -1609,6 +1759,14 @@ impl TerminalView {
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.hover(event.position, event.modifiers, cx);
+        if self.copy_mode_takes_input(cx) {
+            if self.copy_dragging && event.pressed_button == Some(MouseButton::Left) {
+                self.copy_mode_drag(event.position, cx);
+            } else {
+                self.copy_dragging = false;
+            }
+            return;
+        }
         if !self.selecting {
             self.report_move(event, cx);
             return;
@@ -1646,6 +1804,13 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.copy_mode_takes_input(cx) {
+            if self.copy_dragging && event.button == MouseButton::Left {
+                self.copy_mode_drag(event.position, cx);
+            }
+            self.copy_dragging = false;
+            return;
+        }
         if self.selecting && event.button == MouseButton::Left {
             self.drag_to(event.position, cx);
             self.stop_selecting();
@@ -1673,6 +1838,21 @@ impl TerminalView {
             return;
         }
         let keystroke = &event.keystroke;
+        // A key the input method is converting with is the input
+        // method's. A key with Command that is bound did its action
+        // before it came here; the rest, which a shell would take as
+        // moving or erasing, go nowhere.
+        if self.copy_mode_takes_input(cx) && self.composition.marked().is_none() {
+            let mods = &keystroke.modifiers;
+            let command = (!mods.platform)
+                .then(|| copy_mode::command(&keystroke.key, mods.shift, mods.control, mods.alt))
+                .flatten();
+            if let Some(command) = command {
+                self.run_copy_command(command, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let key = Key {
             key: &keystroke.key,
             key_char: keystroke.key_char.as_deref(),
@@ -1717,7 +1897,11 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scroll_to_prompt(PageScroll::Up, cx);
+        if self.copy_mode_takes_input(cx) {
+            self.copy_cursor_to_prompt(PageScroll::Up, cx);
+        } else {
+            self.scroll_to_prompt(PageScroll::Up, cx);
+        }
     }
 
     fn on_scroll_to_next_prompt(
@@ -1726,7 +1910,11 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scroll_to_prompt(PageScroll::Down, cx);
+        if self.copy_mode_takes_input(cx) {
+            self.copy_cursor_to_prompt(PageScroll::Down, cx);
+        } else {
+            self.scroll_to_prompt(PageScroll::Down, cx);
+        }
     }
 
     /// Scrolls the line of the prompt above or below the top line of the
@@ -1962,6 +2150,9 @@ impl TerminalView {
             cx.notify();
         });
         let events = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
+            NameEditorEvent::Confirmed(_) if this.copy_mode_takes_input(cx) => {
+                this.copy_search_confirmed(window, cx);
+            }
             NameEditorEvent::Confirmed(_) => this.find_next(cx),
             NameEditorEvent::Cancelled => this.close_search(window, cx),
         });
@@ -1982,6 +2173,305 @@ impl TerminalView {
             window.focus(&self.focus, cx);
             cx.notify();
         }
+    }
+
+    fn screen_switched_since_sync(&self) -> bool {
+        self.terminal.screen_switches() != self.screen.screen_switches
+    }
+
+    /// Input can arrive before the worker's wake reaches the view.
+    fn copy_mode_takes_input(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.copy_mode.is_some() {
+            self.sync(cx);
+        }
+        self.copy_mode.is_some()
+    }
+
+    fn discard_copy_mode(&mut self, cx: &mut Context<Self>) {
+        self.copy_mode = None;
+        self.copy_dragging = false;
+        self.selection = None;
+        self.selected_lines = None;
+        self.scroll = Scroll::default();
+        cx.notify();
+    }
+
+    fn on_enter_copy_mode(&mut self, _: &EnterCopyMode, _: &mut Window, cx: &mut Context<Self>) {
+        self.sync(cx);
+        if self.copy_mode.is_some()
+            || self.composition.marked().is_some()
+            || (self.sync_deferred && self.screen_switched_since_sync())
+        {
+            return;
+        }
+        // At the cursor of the program, or at the bottom of the view if
+        // the cursor is not on view.
+        let history = self.screen.scrollback_len;
+        let rows = usize::from(self.screen.size.rows);
+        let cursor_line = history + usize::from(self.screen.cursor.row);
+        let visible = self.visible_lines();
+        let start = if visible.contains(&cursor_line) {
+            Position {
+                line: cursor_line,
+                col: self
+                    .screen
+                    .cursor
+                    .col
+                    .min(self.screen.size.cols.saturating_sub(1)),
+            }
+        } else {
+            let last = (visible.start + rows).min(history + rows);
+            Position {
+                line: last.saturating_sub(1),
+                col: 0,
+            }
+        };
+        self.stop_selecting();
+        self.selection = None;
+        self.selected_lines = None;
+        self.copy_mode = Some(CopyMode::new(start));
+        cx.notify();
+    }
+
+    fn run_copy_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut mode) = self.copy_mode else {
+            return;
+        };
+        match command {
+            Command::Move(motion) => {
+                // After the wheel moved the view away from the cursor, a
+                // move starts from the nearest line on view.
+                let view = self.whole_lines();
+                let cursor = mode.cursor();
+                if !view.is_empty() && !view.contains(&cursor.line) {
+                    let line = cursor.line.clamp(view.start, view.end - 1);
+                    mode.jump_to(Position { line, ..cursor });
+                }
+                let rows = usize::from(self.screen.size.rows);
+                let grid = Grid {
+                    line_count: self.screen.scrollback_len + rows,
+                    cols: self.screen.size.cols,
+                    page: rows,
+                };
+                mode.move_by(motion, &grid, |line| self.line_rows(line..=line).pop());
+                self.copy_mode = Some(mode);
+                self.show_copy_mode();
+            }
+            Command::Select(shape) => {
+                mode.select(shape);
+                self.copy_mode = Some(mode);
+                self.show_copy_mode();
+            }
+            Command::Copy => {
+                self.copy(cx);
+                self.leave_copy_mode(true, window, cx);
+            }
+            Command::Exit => self.leave_copy_mode(false, window, cx),
+            Command::Search => self.on_open_search(&OpenSearch, window, cx),
+            Command::NextMatch | Command::PreviousMatch => {
+                let Some(search) = &mut self.search else {
+                    return;
+                };
+                let found = if command == Command::NextMatch {
+                    search.state.next()
+                } else {
+                    search.state.previous()
+                };
+                if let Some(at) = found.and_then(match_start) {
+                    self.jump_copy_cursor(at);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows what copy mode selects as the selection, and scrolls to its
+    /// cursor.
+    fn show_copy_mode(&mut self) {
+        let Some(mode) = self.copy_mode else {
+            return;
+        };
+        match mode.selection() {
+            Some((anchor, head, shape)) => {
+                self.set_selection(copy_selection(anchor, head, shape));
+            }
+            None => {
+                self.selection = None;
+                self.selected_lines = None;
+            }
+        }
+        self.scroll_to_match_line(mode.cursor().line);
+    }
+
+    fn jump_copy_cursor(&mut self, to: Position) {
+        if let Some(mode) = &mut self.copy_mode {
+            mode.jump_to(to);
+            self.show_copy_mode();
+        }
+    }
+
+    /// Leaves copy mode, and its search with it, and goes back to the
+    /// bottom of the output.
+    fn leave_copy_mode(
+        &mut self,
+        keep_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_mode = None;
+        self.copy_dragging = false;
+        if !keep_selection {
+            self.selection = None;
+            self.selected_lines = None;
+        }
+        self.close_search(window, cx);
+        self.scroll = Scroll::default();
+        cx.notify();
+    }
+
+    /// Enter in the search bar in copy mode: the cursor goes to the match
+    /// on view, and the keys are the mode's again.
+    fn copy_search_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode.is_none() {
+            return;
+        }
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.editor.read(cx).is_converting() {
+            return;
+        }
+        let found = search.state.current_match().and_then(match_start);
+        window.focus(&self.focus, cx);
+        if let Some(at) = found {
+            self.jump_copy_cursor(at);
+        }
+        cx.notify();
+    }
+
+    /// The lines wholly on view.
+    fn whole_lines(&self) -> Range<usize> {
+        let visible = self.scroll.visible(
+            self.metrics.line_height.into(),
+            self.screen.size.rows,
+            self.screen.scrollback_len,
+        );
+        let first = visible.first_line + usize::from(visible.shift > 0.0);
+        first..visible.first_line + usize::from(self.screen.size.rows)
+    }
+
+    /// The cell under `position` for copy mode's cursor: the start of a
+    /// wide character.
+    fn copy_position_at(&self, position: Point<Pixels>) -> Position {
+        let point = self.hit_at(position).point;
+        let spacer = self
+            .line_rows(point.line..=point.line)
+            .pop()
+            .and_then(|row| row.cells.get(usize::from(point.col)).map(|cell| cell.width))
+            == Some(CellWidth::WideSpacer);
+        Position {
+            line: point.line,
+            col: if spacer {
+                point.col.saturating_sub(1)
+            } else {
+                point.col
+            },
+        }
+    }
+
+    /// A press in copy mode: the left button puts the cursor there, and
+    /// the right one opens the menu. Nothing goes to the program.
+    fn copy_mode_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        match event.button {
+            MouseButton::Left => {
+                let at = self.copy_position_at(event.position);
+                if let Some(mode) = &mut self.copy_mode {
+                    mode.stop_selecting();
+                }
+                self.jump_copy_cursor(at);
+                self.copy_dragging = true;
+                cx.notify();
+            }
+            MouseButton::Right => cx.emit(TerminalEvent::MenuRequested(event.position)),
+            _ => {}
+        }
+    }
+
+    /// A drag in copy mode selects characters from where the button went
+    /// down to the pointer, as `v` and the keys would.
+    fn copy_mode_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.copy_position_at(position);
+        let Some(mode) = &mut self.copy_mode else {
+            return;
+        };
+        if mode.cursor() == at {
+            return;
+        }
+        if mode.selection().is_none() {
+            mode.select(Shape::Characters);
+        }
+        self.jump_copy_cursor(at);
+        cx.notify();
+    }
+
+    /// Cmd-Up and Cmd-Down in copy mode: the cursor goes to the prompt
+    /// above or below it, when the shell marks its prompts.
+    fn copy_cursor_to_prompt(&mut self, direction: PageScroll, cx: &mut Context<Self>) {
+        let Some(mode) = self.copy_mode else {
+            return;
+        };
+        let evicted = self.screen.scrollback_evicted;
+        let cursor = evicted + mode.cursor().line as u64;
+        let prompt = match direction {
+            PageScroll::Up => self.terminal.prompt_before(cursor),
+            PageScroll::Down => self.terminal.prompt_after(cursor),
+        };
+        let Some(line) = prompt.and_then(|line| usize::try_from(line.checked_sub(evicted)?).ok())
+        else {
+            return;
+        };
+        self.jump_copy_cursor(Position { line, col: 0 });
+        cx.notify();
+    }
+
+    /// Whether the keys select text instead of going to the program.
+    pub fn is_in_copy_mode(&self) -> bool {
+        self.copy_mode.is_some()
+    }
+
+    /// Where the cursor of copy mode is, in copy mode.
+    pub fn copy_cursor(&self) -> Option<Position> {
+        self.copy_mode.map(|mode| mode.cursor())
+    }
+
+    /// The label that tells that the pane is in copy mode, and how it
+    /// selects.
+    fn render_copy_mode_label(&self) -> Option<impl IntoElement + use<>> {
+        let mode = self.copy_mode?;
+        let label = match mode.selection().map(|(_, _, shape)| shape) {
+            None => "Copy mode",
+            Some(Shape::Characters) => "Copy mode: characters",
+            Some(Shape::Lines) => "Copy mode: lines",
+            Some(Shape::Block) => "Copy mode: block",
+        };
+        let theme = &self.theme.search;
+        Some(
+            div()
+                .debug_selector(|| "terminal-copy-mode".into())
+                .absolute()
+                .right_2()
+                .bottom_2()
+                .px_2()
+                .py_0p5()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(hsla(theme.background))
+                .border_1()
+                .border_color(hsla(theme.accent))
+                .font_family(SharedString::from(theme.font_family.clone()))
+                .text_size(px(theme.font_size))
+                .text_color(hsla(theme.text))
+                .child(label),
+        )
     }
 
     fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -2055,6 +2545,14 @@ impl TerminalView {
                 return;
             };
             search.state.update(query, &rows, 0, scroll_to_current);
+            // In copy mode the search starts from the match nearest above
+            // the cursor.
+            if let (true, Some(mode)) = (scroll_to_current, self.copy_mode) {
+                let cursor = mode.cursor();
+                search
+                    .state
+                    .select_last_at_or_before(cursor.line, cursor.col);
+            }
             scroll_to_current
                 .then(|| search.state.current_match().map(|m| m.start_line))
                 .flatten()
@@ -2232,6 +2730,13 @@ impl TerminalView {
         self.selected_span().is_some()
     }
 
+    /// Where the agents keep their transcripts, in which a copy looks
+    /// up the answers it copies from; the agents' folders by default.
+    pub fn set_transcript_roots(&mut self, roots: TranscriptRoots) {
+        self.transcript_roots = roots;
+        self.transcript = None;
+    }
+
     pub(crate) fn selection_text(&self) -> Option<String> {
         let span = self.selected_span()?;
         let rows = self.line_rows(span.start.line..=span.end.line);
@@ -2239,15 +2744,48 @@ impl TerminalView {
         Some(span.text_with(&rows, Some(&colors)))
     }
 
-    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy(cx);
+    fn on_copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_or_leave(window, cx);
+    }
+
+    /// Copies the selected text, as [`Copy`] does; in copy mode, leaves the
+    /// mode as well.
+    pub(crate) fn copy_or_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode_takes_input(cx) {
+            self.run_copy_command(Command::Copy, window, cx);
+        } else {
+            self.copy(cx);
+        }
     }
 
     /// Copies the selected text, as [`Copy`] does.
     pub(crate) fn copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selection_text() {
+            let text = self.answer_text(&text).unwrap_or(text);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// The part of an answer of the agent in front that `shown`, the
+    /// selected text, shows, as the agent wrote it: without the breaks
+    /// and the indentation it wrapped the answer with on the screen.
+    /// `None` for a block selection, without an agent's conversation or
+    /// its transcript, and when the transcript's recent answers do not
+    /// have `shown` in one place. Read when a copy asks for it only.
+    fn answer_text(&mut self, shown: &str) -> Option<String> {
+        if self.selected_span()?.block {
+            return None;
+        }
+        let conversation = self.agent.conversation()?;
+        let path = match &self.transcript {
+            Some((known, path)) if *known == conversation => path.clone(),
+            _ => {
+                let path = self.transcript_roots.transcript_of(&conversation)?;
+                self.transcript = Some((conversation, path.clone()));
+                path
+            }
+        };
+        crate::answer_copy::copied_from(&path, shown)
     }
 
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
@@ -2258,6 +2796,10 @@ impl TerminalView {
     /// image: neither Claude Code nor Codex reads an image from a paste,
     /// and both read it from the native clipboard on Ctrl+V.
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        // Nothing is typed into the program in copy mode.
+        if self.copy_mode_takes_input(cx) {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -2277,6 +2819,9 @@ impl TerminalView {
     }
 
     fn on_drop_paths(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_mode_takes_input(cx) {
+            return;
+        }
         let bytes = dropped_path_bytes(paths.paths(), self.screen.modes);
         if !bytes.is_empty() {
             self.send_typed(bytes, false, cx);
@@ -2284,10 +2829,15 @@ impl TerminalView {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let copy_mode = self.copy_mode_takes_input(cx);
         let line_height = self.metrics.line_height;
         if self.screen.modes.mouse_tracking != MouseTracking::Off
             || self.screen.modes.alternate_screen
         {
+            // Nothing is sent to the program in copy mode.
+            if copy_mode {
+                return;
+            }
             // The program asked for the wheel, or runs on the alternate
             // screen where there is no scrollback, so scrolling goes to the
             // program instead of the view.
@@ -2486,10 +3036,16 @@ impl TerminalView {
         let composition = self
             .cursor_cell
             .and_then(|cell| self.composition_paint(cell, window));
-        // The composition has a caret of its own.
-        let cursor = (self.screen.cursor.visible && cursor_on_view && composition.is_none())
-            .then(|| self.cursor_paint(origin, cursor_line - visible.first_line, window))
-            .flatten();
+        // The composition has a caret of its own, and copy mode a cursor of
+        // its own.
+        let cursor = match self.copy_mode {
+            Some(mode) => {
+                self.copy_cursor_paint(mode.cursor(), origin, visible.first_line..last_line)
+            }
+            None => (self.screen.cursor.visible && cursor_on_view && composition.is_none())
+                .then(|| self.cursor_paint(origin, cursor_line - visible.first_line, window))
+                .flatten(),
+        };
 
         Frame {
             clip: bounds,
@@ -2548,6 +3104,40 @@ impl TerminalView {
     }
 
     /// The cursor, `line` rows below `origin`.
+    /// The cursor of copy mode, a hollow block in the accent color, if
+    /// it is on one of the `lines` on view.
+    fn copy_cursor_paint(
+        &self,
+        at: Position,
+        origin: Point<Pixels>,
+        lines: Range<usize>,
+    ) -> Option<CursorPaint> {
+        if !lines.contains(&at.line) {
+            return None;
+        }
+        let wide = self
+            .line_rows(at.line..=at.line)
+            .pop()
+            .and_then(|row| row.cells.get(usize::from(at.col)).map(|cell| cell.width))
+            == Some(CellWidth::Wide);
+        let columns = if wide { 2. } else { 1. };
+        let (cell_width, line_height) = (self.metrics.cell_width, self.metrics.line_height);
+        Some(CursorPaint {
+            bounds: Bounds::new(
+                origin
+                    + point(
+                        cell_width * f32::from(at.col),
+                        line_height * (at.line - lines.start) as f32,
+                    ),
+                size(cell_width * columns, line_height),
+            ),
+            shape: CursorShape::Block,
+            active: false,
+            color: hsla(self.theme.search.accent),
+            text: None,
+        })
+    }
+
     fn cursor_paint(
         &self,
         origin: Point<Pixels>,
@@ -2603,6 +3193,40 @@ impl TerminalView {
             text,
         })
     }
+}
+
+/// Where a search match starts.
+fn match_start(found: &SearchMatch) -> Option<Position> {
+    let (line, cols) = found.spans.first()?;
+    Some(Position {
+        line: *line,
+        col: cols.start,
+    })
+}
+
+/// The selection of copy mode from `anchor` to `head`, as a pointer would
+/// make it: both end cells are in it.
+fn copy_selection(anchor: Position, head: Position, shape: Shape) -> Selection {
+    let (unit, head_first) = match shape {
+        Shape::Characters => (Unit::Cell, head < anchor),
+        Shape::Lines => (Unit::Line, false),
+        Shape::Block => (Unit::Block, head.col < anchor.col),
+    };
+    let (anchor_side, head_side) = if head_first {
+        (Side::Right, Side::Left)
+    } else {
+        (Side::Left, Side::Right)
+    };
+    let hit = |at: Position, side| Hit {
+        point: crate::selection::Point {
+            line: at.line,
+            col: at.col,
+        },
+        side,
+    };
+    let mut selection = Selection::new(hit(anchor, anchor_side), unit);
+    selection.extend_to(hit(head, head_side));
+    selection
 }
 
 /// The button a mouse report names, if it names this one.
@@ -2809,6 +3433,12 @@ impl CompositionPaint {
 /// The input method's side of the terminal: it shows marked text through
 /// the view and types committed text into the program.
 impl EntityInputHandler for TerminalView {
+    /// In copy mode the keys are the mode's, so an input method does not
+    /// take letters to convert.
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.copy_mode.is_none() || self.screen_switched_since_sync()
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -2910,6 +3540,7 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         let search_bar = self.render_search_bar(cx);
         let link_target = self.render_link_target();
+        let copy_mode_label = self.render_copy_mode_label();
         let search_ticks = self.search.as_ref().and_then(|search| {
             let matches = search.state.matches();
             if matches.is_empty() {
@@ -2960,6 +3591,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_scroll_to_previous_prompt))
             .on_action(cx.listener(Self::on_scroll_to_next_prompt))
+            .on_action(cx.listener(Self::on_enter_copy_mode))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_action(|_: &Undo, _, _| {})
             .on_action(|_: &Redo, _, _| {})
@@ -3001,6 +3633,7 @@ impl Render for TerminalView {
             .when_some(search_ticks, |this, ticks| this.child(ticks))
             .when_some(search_bar, |this, bar| this.child(bar))
             .when_some(link_target, |this, target| this.child(target))
+            .when_some(copy_mode_label, |this, label| this.child(label))
     }
 }
 
@@ -3014,6 +3647,23 @@ mod tests {
     use super::*;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_program_is_named_by_the_last_part_of_its_first_argument() {
+        let name = |args: &[&str]| {
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            program_name(&args)
+        };
+        assert_eq!(name(&["/bin/zsh"]).as_deref(), Some("zsh"));
+        assert_eq!(name(&["-zsh"]).as_deref(), Some("zsh"));
+        assert_eq!(name(&["vim", "notes.md"]).as_deref(), Some("vim"));
+        assert_eq!(name(&[]), None);
+        assert_eq!(name(&["-"]), None);
+        // A crafted first argument cannot break the header's line.
+        let crafted = name(&["/bin/evil\nname\u{1b}[2J"]).unwrap();
+        assert!(!crafted.chars().any(char::is_control), "{crafted:?}");
+        assert!(crafted.starts_with("evil"), "{crafted:?}");
+    }
 
     fn screen_text(view: &Entity<TerminalView>, cx: &VisualTestContext) -> String {
         view.read_with(cx, |view, _| {

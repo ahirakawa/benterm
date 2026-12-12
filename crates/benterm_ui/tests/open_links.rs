@@ -223,8 +223,9 @@ fn a_command_click_on_an_address_opens_it_at_the_right(cx: &mut TestAppContext) 
     // keyboard.
     let grid = app.grid();
     grid.read_with(&app.cx, |grid, _| {
-        let bounds = grid.pane_bounds();
-        assert_eq!(bounds[1].1.origin.x, bounds[0].1.right());
+        // The frames of the panes have a gap of 6 points between them.
+        let bounds = grid.pane_frames();
+        assert_eq!(bounds[1].1.origin.x, bounds[0].1.right() + px(6.));
         assert_eq!(bounds[1].1.origin.y, bounds[0].1.origin.y);
         assert_eq!(grid.focused(), first);
     });
@@ -523,18 +524,21 @@ impl Peeking {
     }
 
     /// Command-clicks the middle of `col` on the `row`th row of the
-    /// terminal of the peek, which is drawn under the peek's bar.
+    /// terminal of the peek.
     fn click_in_peek(&mut self, row: usize, col: usize) {
         self.draw();
         let pane = self
             .root(|root, _| root.peeked())
             .expect("the peek is open");
-        let bar = self.cx.debug_bounds("peek-bar").expect("the peek is drawn");
+        let terminal = self
+            .cx
+            .debug_bounds("peek-terminal")
+            .expect("the peek is drawn");
         let cell = self
             .terminal(pane)
             .read_with(&self.cx, |view, _| view.cell_size());
         let padding = px(Theme::default().terminal.padding);
-        let at = bar.bottom_left()
+        let at = terminal.origin
             + point(
                 padding + cell.width * (col as f32 + 0.5),
                 padding + cell.height * (row as f32 + 0.5),
@@ -551,8 +555,9 @@ impl Peeking {
         assert_eq!(self.url_of(panes[1]).as_deref(), Some(url));
         let grid = self.grid();
         grid.read_with(&self.cx, |grid, _| {
-            let bounds = grid.pane_bounds();
-            assert_eq!(bounds[1].1.origin.x, bounds[0].1.right());
+            // The frames of the panes have a gap of 6 points between them.
+            let bounds = grid.pane_frames();
+            assert_eq!(bounds[1].1.origin.x, bounds[0].1.right() + px(6.));
             assert_eq!(grid.focused(), left);
         });
         let handle = self

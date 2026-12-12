@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 781e5ddb57d49b3e8deb0c4ae78297ab9cc23e2b68203803f855787b1a9e6164 # shrinks to steps = [(0, Screen(Some(Working))), (0, Hook { says: State(Error), session: 0, subagent: false }), (0, Screen(Some(Working))), (166, Hook { says: Nothing, session: 0, subagent: false }), (334, Hook { says: Gone, session: 1, subagent: false })], last = Done
+cc 9c9b72ec758ab9a99f1ef98c3fbe953da2479a9a3b51444843257af64b9aa2e2 # shrinks to steps = [(0, Hook { says: State(Working), session: 0, subagent: false }), (0, Hook { says: Nothing, session: 2, subagent: false }), (0, Screen(Some(Working))), (0, Hook { says: State(Waiting(Question)), session: 0, subagent: false })]

@@ -13,6 +13,7 @@ Benterm runs on one Mac for one user. It protects the user's agents from each ot
 - The app's socket and its state directory can be used only by the user who runs it.
 - Every terminal gets its own credential for the socket. The panes the user opens may use the whole API. An agent started with `benterm agent run` gets a credential that lets it report its own state and report to the pane that started it; it may start and direct other agents only when started with `--control`.
 - A credential works only from the processes of its own pane. A program outside Benterm, including one in tmux inside a pane, is refused.
+- Each request refused for lack of permission is written to the app's standard error with the time, the method, the reason and the pane of the credential, never with the credential or what the request carried. At most ten such lines are written a minute; the refusals over that are counted in the next line.
 - A report from a child agent is typed into its parent only when the parent is Claude Code or Codex. A parent shell does not get it, so a child cannot run commands there.
 - Codex workers that Benterm starts in a `workspace-write` sandbox may write only to their workspace and their own mailbox, so they cannot pose as one another.
 

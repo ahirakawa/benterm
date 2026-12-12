@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use benterm_layout::titlebar::nearest_tab;
-use benterm_layout::{PaneId, TabError, TabId, TabList};
+use benterm_layout::{PaneId, PanePlace, TabError, TabId, TabList};
 use benterm_terminal::Notification;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -21,6 +21,7 @@ use gpui::{
 use crate::APP_NAME;
 use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::pane_grid::{FirstPane, PaneGrid, PaneGridEvent, RestoredPanes, SpawnTerminal};
+use crate::tab_panes::PaneListHover;
 use crate::terminal_view::hsla;
 use crate::theme::{TabTheme, Theme};
 
@@ -103,10 +104,10 @@ const NAME_FIELD_WIDTH: f32 = 140.;
 
 /// The label a tab shows while the program in its focused pane has set no
 /// title.
-const UNTITLED: &str = "Terminal";
+pub(crate) const UNTITLED: &str = "Terminal";
 
 /// What a tab group tells the window it is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TabGroupEvent {
     /// The selected tab, or the title of its focused pane, changed.
     TitleChanged,
@@ -126,6 +127,22 @@ pub enum TabGroupEvent {
     OpenPath(PaneId, PathBuf),
     /// A pane's program failed on startup, right before the pane closes.
     StartupFailed(PaneId, crate::toast::StartupFailure),
+    /// The user closed a pane of a tab that has others, which was at the
+    /// place. The tab's grid holds what it showed; see
+    /// [`PaneGrid::take_closed`].
+    PaneClosed {
+        tab: TabId,
+        pane: PaneId,
+        place: PanePlace,
+    },
+    /// The user closed a tab that was at `position`, counted from 0 on
+    /// the left, with the name it had. The group holds its panes for
+    /// [`TabGroup::take_closed_tab`] to take, in the same update.
+    TabClosed {
+        tab: TabId,
+        position: usize,
+        name: Option<String>,
+    },
 }
 
 struct Tab {
@@ -145,11 +162,16 @@ pub struct TabGroup {
     tabs: TabList<Tab>,
     renaming: Option<Renaming>,
     spawn: SpawnTerminal,
-    theme: Theme,
+    pub(crate) theme: Theme,
     /// The scroll of the tabs in the bar when there are more than fit.
     scroll: ScrollHandle,
     /// The space at the left of the bar for the traffic lights over it.
     leading_inset: f32,
+    /// The panes of the tabs the user closed, until the window takes them.
+    closed: Vec<(TabId, Entity<PaneGrid>)>,
+    /// Where the mouse is over the tabs, and which tab shows the list of
+    /// its panes.
+    pub(crate) pane_hover: PaneListHover,
 }
 
 impl TabGroup {
@@ -170,6 +192,8 @@ impl TabGroup {
             theme,
             scroll: ScrollHandle::new(),
             leading_inset: 0.,
+            closed: Vec::new(),
+            pane_hover: PaneListHover::default(),
         }
     }
 
@@ -221,6 +245,8 @@ impl TabGroup {
             theme,
             scroll: ScrollHandle::new(),
             leading_inset: 0.,
+            closed: Vec::new(),
+            pane_hover: PaneListHover::default(),
         }
     }
 
@@ -240,6 +266,39 @@ impl TabGroup {
 
     pub fn selected_grid(&self) -> &Entity<PaneGrid> {
         &self.tabs.selected_tab().grid
+    }
+
+    /// Takes the panes of the tab `id`, which the user closed. Dropped in
+    /// the update that takes them, they end their programs.
+    pub(crate) fn take_closed_tab(&mut self, id: TabId) -> Option<Entity<PaneGrid>> {
+        let at = self.closed.iter().position(|(tab, _)| *tab == id)?;
+        Some(self.closed.remove(at).1)
+    }
+
+    /// What starts the terminals of the group's new tabs.
+    pub(crate) fn spawn(&self) -> &SpawnTerminal {
+        &self.spawn
+    }
+
+    /// Opens a closed tab again at `position`, counted from 0 on the
+    /// left, with `panes` and `name`, and gives it the keyboard.
+    pub(crate) fn reopen_tab(
+        &mut self,
+        panes: RestoredPanes,
+        position: usize,
+        name: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        let (spawn, theme) = (self.spawn.clone(), self.theme.clone());
+        let grid = cx.new(|cx| PaneGrid::restored(panes, spawn, theme, window, cx));
+        let id = self.tabs.open(Self::tab_with(grid, window, cx));
+        let _ = self.tabs.move_to(id, position);
+        if let Some(name) = name {
+            self.rename_tab(id, name, cx);
+        }
+        self.show_selected(true, window, cx);
+        id
     }
 
     /// The text a tab shows: the name the user gave it, or else the title
@@ -349,8 +408,8 @@ impl TabGroup {
     /// pane.
     pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let directory = self.selected_grid().read(cx).directory_for_new_terminal(cx);
+        let size = crate::pane_area::terminal_size(window, &self.theme, cx);
         let theme = &self.theme.terminal;
-        let size = crate::pane_area::terminal_size(window, theme, cx);
         let first = FirstPane::start(&self.spawn, theme, directory.as_deref(), size);
         let first = match first {
             Ok(first) => first,
@@ -489,7 +548,7 @@ impl TabGroup {
         let had_focus = self.has_focus(window, cx);
         for other in self.tabs.ids() {
             if other != id {
-                let _ = self.tabs.close(other);
+                let _ = self.close_and_tell(other, true, cx);
             }
         }
         let renamed = self.end_renaming_of_closed_tab();
@@ -499,6 +558,40 @@ impl TabGroup {
 
     /// Closes a tab and its panes. The last tab empties the group.
     pub(crate) fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_with(id, true, window, cx);
+    }
+
+    /// Closes a tab and returns what it held. With `keep`, as when the
+    /// user closes it, the window is told what it was, to open it again.
+    fn close_and_tell(
+        &mut self,
+        id: TabId,
+        keep: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Tab, TabError> {
+        let position = self.tabs.position(id);
+        let name = self.tabs.name(id).map(str::to_owned);
+        let closed = self.tabs.close(id);
+        if let (true, Ok(tab), Some(position)) = (keep, &closed, position) {
+            // Not in the event: an entity in an event is let go only in
+            // the next update, and with it the programs.
+            self.closed.push((id, tab.grid.clone()));
+            cx.emit(TabGroupEvent::TabClosed {
+                tab: id,
+                position,
+                name,
+            });
+        }
+        closed
+    }
+
+    fn close_tab_with(
+        &mut self,
+        id: TabId,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let was_selected = self.tabs.selected() == id;
         // The tab that takes its place gets the keyboard only if the
         // closed one had it. A group in a workspace that is not shown, or
@@ -506,7 +599,7 @@ impl TabGroup {
         let had_focus = self
             .grid(id)
             .is_some_and(|grid| grid.read(cx).has_focus(window, cx));
-        let closed = self.tabs.close(id);
+        let closed = self.close_and_tell(id, keep, cx);
         // The field for its name goes with it, and the keyboard with it.
         let renamed = closed.is_ok() && self.end_renaming_of_closed_tab();
         match closed {
@@ -606,7 +699,14 @@ impl TabGroup {
             PaneGridEvent::Notified(pane, notification) => {
                 cx.emit(TabGroupEvent::Notified(pane, notification));
             }
-            PaneGridEvent::Emptied => self.close_tab(id, window, cx),
+            PaneGridEvent::Emptied { keep } => self.close_tab_with(id, keep, window, cx),
+            PaneGridEvent::PaneClosed(pane, place) => {
+                cx.emit(TabGroupEvent::PaneClosed {
+                    tab: id,
+                    pane,
+                    place,
+                });
+            }
             PaneGridEvent::MenuRequested(pane, position) => {
                 cx.emit(TabGroupEvent::MenuRequested(pane, position));
             }
@@ -626,10 +726,26 @@ impl TabGroup {
     fn tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme.tabs;
         let selected = self.tabs.selected();
+        let listed = self.pane_hover.shown();
         let tabs = self.tabs.iter().enumerate().map(|(position, (id, tab))| {
             let label = self.label(id, cx);
-            let panes = tab.grid.read(cx).panes().len();
+            let grid = tab.grid.read(cx);
+            let panes = grid.panes();
+            // How far the work of the tab is, as the programs in its panes
+            // told with OSC 7501: the least of the values of those at work
+            // that told one, as the tab's work is over when the last of
+            // them is.
+            let progress = panes
+                .iter()
+                .filter_map(|pane| grid.terminal(*pane)?.read(cx).agent_progress())
+                .min();
+            let panes = panes.len();
             let attention = tab.grid.read(cx).has_attention();
+            // The icon of the pane the tab's keys go to.
+            let icon = {
+                let grid = tab.grid.read(cx);
+                grid.program_icon(grid.focused(), cx)
+            };
             let active = id == selected;
             let field = self
                 .renaming
@@ -682,6 +798,17 @@ impl TabGroup {
                             .bg(hsla(theme.attention)),
                     )
                 })
+                .children(icon.map(|icon| {
+                    let color = if active {
+                        theme.active_text
+                    } else {
+                        theme.text
+                    };
+                    div()
+                        .debug_selector(move || format!("tab-{position}-icon-{}", icon.name()))
+                        .flex_none()
+                        .child(crate::icons::program(icon, hsla(color), theme.font_size))
+                }))
                 .map(|tab| match field {
                     // A press in the field stays there, and does not
                     // select the tab, which would end the typing.
@@ -694,7 +821,24 @@ impl TabGroup {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(field),
                     ),
-                    None => tab.child(label),
+                    None => tab.child(
+                        div()
+                            .debug_selector(move || format!("tab-{position}-label"))
+                            .child(label),
+                    ),
+                })
+                .when_some(progress, |tab, percent| {
+                    tab.child(
+                        div()
+                            .debug_selector(|| format!("tab-progress-{position}"))
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .text_color(hsla(theme.secondary_text))
+                            .child(
+                                div()
+                                    .debug_selector(|| format!("tab-progress-{position}-{percent}"))
+                                    .child(format!("{percent}%")),
+                            ),
+                    )
                 })
                 .when(panes > 1, |tab| {
                     tab.child(
@@ -704,13 +848,27 @@ impl TabGroup {
                             .child(format!("{panes} panes")),
                     )
                 })
+                // The list of the tab's panes, under it while the mouse
+                // rests on it.
+                .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                    this.hover_tab(id, *hovered, window, cx)
+                }))
+                .child(self.tab_drawn_at(id))
+                .when(listed == Some(id), |tab| {
+                    tab.child(self.pane_list_element(id, cx))
+                })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| this.select(id, window, cx)),
+                    cx.listener(move |this, _, window, cx| {
+                        this.pane_hover.dismiss();
+                        this.select(id, window, cx)
+                    }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.pane_hover.dismiss();
+                        cx.notify();
                         cx.emit(TabGroupEvent::TabMenuRequested(id, event.position));
                     }),
                 )
@@ -818,7 +976,10 @@ impl TabGroup {
 impl EventEmitter<TabGroupEvent> for TabGroup {}
 
 impl Render for TabGroup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = &self.tabs;
+        self.pane_hover
+            .settle(window.mouse_position(), |id| tabs.get(id).is_some());
         div()
             .size_full()
             .flex()

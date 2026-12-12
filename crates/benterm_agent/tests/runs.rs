@@ -229,6 +229,26 @@ fn with_an_agent_in_front_the_start_of_another_session_changes_nothing() {
 }
 
 #[test]
+fn the_start_of_a_session_names_the_owner_of_an_agent_already_in_front() {
+    // A role's agent, or one taken up again, is read in front before
+    // its first hook comes. Its session is the one to take up again,
+    // although no turn has begun yet.
+    let mut detector = Detector::new(definitions());
+    let t = Instant::now();
+    detector.observe_front_process(100, &args(&["claude", "--resume", "a"]));
+    assert_eq!(agent(&detector), Some("claude"));
+    detector.observe_hook(&claude("a", "SessionStart"), t);
+    assert_eq!(detector.owner(), Some("a"));
+    assert_eq!(detector.state(), AgentState::Unknown);
+    // The same for an agent its banner named.
+    let mut detector = Detector::new(definitions());
+    detector.observe_screen(&screen_of(&["Claude Code", "❯ "]), t);
+    assert_eq!(agent(&detector), Some("claude"));
+    detector.observe_hook(&claude("a", "SessionStart"), t);
+    assert_eq!(detector.owner(), Some("a"));
+}
+
+#[test]
 fn a_start_that_names_no_session_changes_nothing() {
     let (mut detector, t) = after_a_failed_turn(None);
     detector.observe_hook(&HookEvent::new("claude", "SessionStart"), t);

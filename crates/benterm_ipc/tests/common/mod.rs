@@ -299,6 +299,24 @@ impl App for FakeApp {
         });
     }
 
+    fn list_keys(&self, request: benterm_ipc::ListKeys, reply: Reply<benterm_ipc::KeyList>) {
+        self.record(Request::ListKeys(request));
+        reply.ok(benterm_ipc::KeyList {
+            keys: vec![
+                benterm_ipc::KeyInfo {
+                    key: "cmd-d".into(),
+                    command: "Pane: Split Right".into(),
+                    context: Some("PaneGrid".into()),
+                },
+                benterm_ipc::KeyInfo {
+                    key: "cmd-k".into(),
+                    command: "Command Palette: Toggle Command Palette".into(),
+                    context: None,
+                },
+            ],
+        });
+    }
+
     fn close_task(&self, request: benterm_ipc::CloseTask, reply: Reply<benterm_ipc::TaskClosed>) {
         self.record(Request::CloseTask(request.clone()));
         if request.task == DIRTY_TASK && !request.force {

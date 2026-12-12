@@ -73,6 +73,23 @@ fn alternate_screen_is_reported() {
 }
 
 #[test]
+fn screen_switches_count_round_trips_with_and_without_scrollback() {
+    for history in [0, 100] {
+        let mut core = AlacrittyCore::new(GridSize::new(4, 20), history);
+        core.feed(b"\x1b[?1049h\x1b[?1049l");
+        assert_eq!(core.screen_switches(), 2);
+        core.feed(b"\x1b[?1049l\x1b[?10");
+        assert_eq!(core.screen_switches(), 2);
+        core.feed(b"49h\x1b[?1049h");
+        assert_eq!(core.screen_switches(), 3);
+        assert!(core.modes().alternate_screen);
+        core.feed(b"\x1bc\x1bc");
+        assert_eq!(core.screen_switches(), 4);
+        assert!(!core.modes().alternate_screen);
+    }
+}
+
+#[test]
 fn one_sequence_can_set_several_modes() {
     let modes = modes_after(b"\x1b[?1;2004;1002;1006h");
     assert_eq!(

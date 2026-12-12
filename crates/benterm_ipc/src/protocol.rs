@@ -159,6 +159,29 @@ pub struct CreateTask {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTasks {}
 
+/// `keys.list`: the keys in effect and the commands they run, after the
+/// `[keys]` of the settings, in the order the app binds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListKeys {}
+
+/// A key in effect, as `keys.list` tells it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    /// As the settings write it, such as `cmd-shift-d`.
+    pub key: String,
+    /// The name of the command as the command palette shows it.
+    pub command: String,
+    /// Where the key works, as `PaneGrid` for a pane, or `Terminal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// The answer to `keys.list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyList {
+    pub keys: Vec<KeyInfo>,
+}
+
 /// `task.close`: close a task and its workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseTask {
@@ -808,6 +831,11 @@ impl Method for ListTasks {
     type Output = TaskList;
 }
 
+impl Method for ListKeys {
+    const NAME: &'static str = "keys.list";
+    type Output = KeyList;
+}
+
 impl Method for CloseTask {
     const NAME: &'static str = "task.close";
     type Output = TaskClosed;
@@ -929,6 +957,7 @@ pub enum Request {
     CreateTask(CreateTask),
     ListTasks(ListTasks),
     CloseTask(CloseTask),
+    ListKeys(ListKeys),
 }
 
 impl Request {
@@ -958,6 +987,7 @@ impl Request {
             Self::CreateTask(_) => CreateTask::NAME,
             Self::ListTasks(_) => ListTasks::NAME,
             Self::CloseTask(_) => CloseTask::NAME,
+            Self::ListKeys(_) => ListKeys::NAME,
         }
     }
 }
@@ -1116,6 +1146,7 @@ impl RequestFrame {
             Request::CreateTask(params) => request_line(id, params, timeout, token),
             Request::ListTasks(params) => request_line(id, params, timeout, token),
             Request::CloseTask(params) => request_line(id, params, timeout, token),
+            Request::ListKeys(params) => request_line(id, params, timeout, token),
         }
     }
 
@@ -1177,6 +1208,7 @@ impl RequestFrame {
             CreateTask::NAME => params_of(id, params).map(Request::CreateTask),
             ListTasks::NAME => params_of(id, params).map(Request::ListTasks),
             CloseTask::NAME => params_of(id, params).map(Request::CloseTask),
+            ListKeys::NAME => params_of(id, params).map(Request::ListKeys),
             _ => Err(RequestError {
                 id: Some(id),
                 error: ApiError::new(

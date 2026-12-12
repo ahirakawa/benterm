@@ -83,6 +83,14 @@ impl Scroll {
         self.scroll_by(0.0, line_height, new_len);
     }
 
+    /// Like [`scrollback_changed`](Self::scrollback_changed), but keeps
+    /// showing the same lines even at the bottom, as copy mode does.
+    pub fn keep_lines(&mut self, old_len: usize, new_len: usize, evicted: usize, line_height: f32) {
+        let pushed = (new_len as f64 - old_len as f64) + evicted as f64;
+        self.offset += (pushed * f64::from(line_height)) as f32;
+        self.scroll_by(0.0, line_height, new_len);
+    }
+
     /// The lines visible in a pane of `rows` rows.
     pub fn visible(&self, line_height: f32, rows: u16, scrollback_len: usize) -> Visible {
         let max = scrollback_len as f32 * line_height;

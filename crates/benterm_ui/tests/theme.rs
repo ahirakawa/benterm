@@ -285,6 +285,71 @@ fn the_pane_lines_follow_the_palette_through_their_defaults() {
 }
 
 #[test]
+fn the_pane_headers_take_the_pane_colors_and_ui_font_of_the_config() {
+    let panes = Theme::default().panes;
+    assert!(panes.header);
+    assert_eq!(panes.header_background, Rgb(0x25, 0x26, 0x2a));
+    assert_eq!(panes.header_text, Rgb(0x8b, 0x8f, 0x98));
+    assert_eq!(panes.header_border, Rgb(0x39, 0x3b, 0x41));
+
+    let panes = from_toml(
+        "[ui]\npane_header = false\nfont_size = 15\n\
+         [colors.pane]\nheader_background = \"#010203\"\nheader_text = \"#040506\"",
+    )
+    .panes;
+    assert!(!panes.header);
+    assert_eq!(panes.font_size, 15.);
+    assert_eq!(panes.header_background, Rgb(1, 2, 3));
+    assert_eq!(panes.header_text, Rgb(4, 5, 6));
+}
+
+#[test]
+fn the_panes_without_the_focus_take_the_dim_of_the_config() {
+    assert_eq!(Theme::default().panes.unfocused_dim, 0.2);
+    assert_eq!(
+        from_toml("[ui]\nunfocused_pane_dim = 0.4")
+            .panes
+            .unfocused_dim,
+        0.4
+    );
+}
+
+/// The contrast ratio of WCAG 2 between two colors.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let luminance = |Rgb(r, g, b): Rgb| {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
+fn the_default_dim_keeps_the_text_of_a_terminal_readable() {
+    let theme = Theme::default();
+    let (text, background) = (theme.terminal.foreground, theme.terminal.background);
+    let dim = theme.panes.unfocused_dim;
+    // The dim paints the background over the pane at that opacity.
+    let mix = |t: u8, b: u8| (f32::from(t) * (1. - dim) + f32::from(b) * dim).round() as u8;
+    let dimmed = Rgb(
+        mix(text.0, background.0),
+        mix(text.1, background.1),
+        mix(text.2, background.2),
+    );
+    // The level AA of WCAG asks of body text.
+    assert!(contrast(dimmed, background) >= 4.5);
+    // And it is still clearly darker than the focused pane's text.
+    assert!(contrast(dimmed, background) < contrast(text, background) * 0.9);
+}
+
+#[test]
 fn the_sidebar_takes_the_sidebar_colors_and_ui_font_of_the_config() {
     let sidebar = Theme::default().sidebar;
     assert_eq!(sidebar.background, Rgb(0x25, 0x26, 0x2a));

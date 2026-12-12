@@ -3,6 +3,7 @@
 
 mod alacritty;
 mod command_mark;
+pub mod copy_mode;
 mod core;
 mod event;
 mod history;

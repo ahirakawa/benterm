@@ -129,6 +129,7 @@ fn the_tab_pane_and_workspace_commands_are_listed_with_their_keys(cx: &mut TestA
         ("Pane: Resize Up", "⌃⌘↑"),
         ("Pane: Resize Down", "⌃⌘↓"),
         ("Pane: Toggle Zoom", "⇧⌘↩"),
+        ("Pane: Equalize Panes", "⌃⌘="),
         ("Workspace: New Workspace", "⌘N"),
         ("Workspace: Close Workspace", "⇧⌘W"),
         ("Workspace: Select Next Workspace", "⌃⌘]"),
@@ -353,6 +354,31 @@ fn palette_runs_pane_resize_and_toggle_zoom(cx: &mut TestAppContext) {
         .read_with(&cx, |root, cx| root.grid(cx).read(cx).zoomed())
         .unwrap();
     assert!(zoomed.is_some());
+}
+
+#[gpui::test]
+fn palette_equalizes_the_panes(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
+    let widths = |cx: &mut VisualTestContext| {
+        window
+            .read_with(cx, |root, cx| {
+                let bounds = root.grid(cx).read(cx).pane_bounds();
+                (bounds[0].1.size.width, bounds[1].1.size.width)
+            })
+            .unwrap()
+    };
+    let even = widths(&mut cx);
+    cx.simulate_keystrokes("ctrl-cmd-left");
+    cx.run_until_parked();
+    assert_ne!(widths(&mut cx), even);
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("equalize");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(widths(&mut cx), even);
 }
 
 #[gpui::test]

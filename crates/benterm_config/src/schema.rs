@@ -372,6 +372,8 @@ pub const FONT_SIZE_RANGE: (f32, f32) = (6.0, 72.0);
 pub const LINE_HEIGHT_RANGE: (f32, f32) = (1.0, 3.0);
 /// Padding around the terminal grid, in points.
 pub const PADDING_RANGE: (f32, f32) = (0.0, 100.0);
+/// The dim of the panes without the focus: an opacity.
+pub const DIM_RANGE: (f32, f32) = (0.0, 1.0);
 
 /// The terminal grid: its font, line height and padding.
 #[derive(Clone, Debug, PartialEq)]
@@ -433,10 +435,22 @@ impl Default for TerminalSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSettings {
     pub font: Font,
+    /// Whether each pane has a header row with its program, its directory
+    /// and buttons to split, zoom and close it.
+    pub pane_header: bool,
+    /// How much the panes without the focus are dimmed when there are
+    /// several, from 0 (not at all) to 1: the opacity of the terminal
+    /// background painted over them.
+    pub unfocused_pane_dim: f32,
 }
 
 impl UiSettings {
-    pub(crate) const KEYS: &'static [&'static str] = &["font_family", "font_size"];
+    pub(crate) const KEYS: &'static [&'static str] = &[
+        "font_family",
+        "font_size",
+        "pane_header",
+        "unfocused_pane_dim",
+    ];
 
     fn read(r: &mut Reader, table: Option<&Table>) -> Self {
         let d = Self::default();
@@ -447,6 +461,14 @@ impl UiSettings {
                 family: r.families(table, path, "font_family", d.font.family),
                 size: r.number(table, path, "font_size", d.font.size, FONT_SIZE_RANGE),
             },
+            pane_header: r.boolean(table, path, "pane_header", d.pane_header),
+            unfocused_pane_dim: r.number(
+                table,
+                path,
+                "unfocused_pane_dim",
+                d.unfocused_pane_dim,
+                DIM_RANGE,
+            ),
         }
     }
 }
@@ -459,6 +481,10 @@ impl Default for UiSettings {
                 family: vec![".SystemUIFont".into()],
                 size: 13.0,
             },
+            pane_header: true,
+            // Enough to tell the focused pane at a glance, while the text
+            // of the others keeps the contrast WCAG AA asks of body text.
+            unfocused_pane_dim: 0.2,
         }
     }
 }
@@ -534,6 +560,8 @@ pub struct Config {
     pub report: ReportSettings,
     pub ipc: IpcSettings,
     pub attention: AttentionSettings,
+    /// The entries of `[keys]`, in the order of their keys.
+    pub keys: Vec<crate::keys::KeySetting>,
 }
 
 impl Config {
@@ -551,6 +579,7 @@ impl Config {
         "report",
         "ipc",
         "attention",
+        "keys",
     ];
 
     pub(crate) fn read(r: &mut Reader, root: &Table) -> Self {
@@ -582,6 +611,8 @@ impl Config {
         let ipc = IpcSettings::read(r, ipc_table);
         let attention_table = r.table(root, "", "attention");
         let attention = AttentionSettings::read(r, attention_table);
+        let keys_table = r.table(root, "", "keys");
+        let keys = crate::keys::read(r, keys_table);
         Self {
             palette,
             colors,
@@ -596,6 +627,7 @@ impl Config {
             report,
             ipc,
             attention,
+            keys,
         }
     }
 }
@@ -617,6 +649,7 @@ impl Default for Config {
             report: ReportSettings::default(),
             ipc: IpcSettings::default(),
             attention: AttentionSettings::default(),
+            keys: Vec::new(),
         }
     }
 }

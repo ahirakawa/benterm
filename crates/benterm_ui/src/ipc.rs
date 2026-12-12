@@ -25,12 +25,12 @@ use benterm_agent::{AgentState, HookEvent, PlanUpdate, WaitReason};
 use benterm_ipc::{
     AgentActivity, AgentHistory, AgentList, AgentShown, AgentSpawned, AgentStateChanged,
     AgentsWaited, ApiError, CONTROL_TOKEN_ENV, CloseTask, ConnectionId, CreateTask,
-    CreateWorkspace, ErrorCode, Event, EventSink, KillAgent, ListAgents, ListPanes, ListTasks,
-    OpenBrowser, PANE_ID_ENV, PANE_TOKEN_ENV, PaneAgentState, PaneClosed, PaneCreated, PaneInfo,
-    PaneList, PaneOutput, PermissionTable, ReadAgent, ReadAgentHistory, ReadAgentState, ReadOutput,
-    Reply, ReportAccepted, ReportChecked, ReportHook, ReportToParent, SOCKET_ENV, SendKeys,
-    SendText, SendToAgent, Server, ServerLimits, ShowAgent, SpawnAgent, SplitPane,
-    SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents, WaitingFor,
+    CreateWorkspace, ErrorCode, Event, EventSink, KeyList, KillAgent, ListAgents, ListKeys,
+    ListPanes, ListTasks, OpenBrowser, PANE_ID_ENV, PANE_TOKEN_ENV, PaneAgentState, PaneClosed,
+    PaneCreated, PaneInfo, PaneList, PaneOutput, PermissionTable, ReadAgent, ReadAgentHistory,
+    ReadAgentState, ReadOutput, Reply, ReportAccepted, ReportChecked, ReportHook, ReportToParent,
+    SOCKET_ENV, SendKeys, SendText, SendToAgent, Server, ServerLimits, ShowAgent, SpawnAgent,
+    SplitPane, SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents, WaitingFor,
     WorkspaceCreated,
 };
 use benterm_layout::{PaneId, SplitDirection};
@@ -86,6 +86,7 @@ pub(crate) enum Call {
     CreateTask(CreateTask, Reply<TaskCreated>),
     ListTasks(ListTasks, Reply<TaskList>),
     CloseTask(CloseTask, Reply<TaskClosed>),
+    ListKeys(ListKeys, Reply<KeyList>),
 }
 
 impl Call {
@@ -174,6 +175,7 @@ impl Call {
             Self::CreateTask(_, reply) => reply.expired(),
             Self::ListTasks(_, reply) => reply.expired(),
             Self::CloseTask(_, reply) => reply.expired(),
+            Self::ListKeys(_, reply) => reply.expired(),
         }
     }
 
@@ -204,6 +206,7 @@ impl Call {
             Self::CreateTask(_, reply) => reply.expire(),
             Self::ListTasks(_, reply) => reply.expire(),
             Self::CloseTask(_, reply) => reply.expire(),
+            Self::ListKeys(_, reply) => reply.expire(),
         }
     }
 
@@ -235,6 +238,7 @@ impl Call {
             Self::CreateTask(_, reply) => reply.err(error),
             Self::ListTasks(_, reply) => reply.err(error),
             Self::CloseTask(_, reply) => reply.err(error),
+            Self::ListKeys(_, reply) => reply.err(error),
         }
     }
 }
@@ -398,6 +402,10 @@ impl benterm_ipc::App for ApiSender {
 
     fn list_tasks(&self, request: ListTasks, reply: Reply<TaskList>) {
         self.submit(Call::ListTasks(request, reply));
+    }
+
+    fn list_keys(&self, request: ListKeys, reply: Reply<KeyList>) {
+        self.submit(Call::ListKeys(request, reply));
     }
 
     fn close_task(&self, request: CloseTask, reply: Reply<TaskClosed>) {
@@ -925,7 +933,10 @@ impl BentermWindow {
             }
             Call::ListAgents(request, reply) => reply.ok(self.list_agents(&request, cx)),
             Call::ShowAgent(request, reply) => reply.send(self.show_agent(&request, window, cx)),
-            Call::SendToAgent(request, reply) => reply.send(self.send_to_agent(&request, cx)),
+            Call::SendToAgent(request, reply) => {
+                let credential_pane = reply.credential_pane();
+                reply.send(self.send_to_agent_checked(&request, credential_pane, cx))
+            }
             Call::ReadAgent(request, reply) => reply.send(self.read_agent(&request, cx)),
             Call::SendKeys(request, reply) => reply.send(self.send_keys(&request, cx)),
             Call::KillAgent(request, reply) => {
@@ -944,6 +955,9 @@ impl BentermWindow {
             }
             Call::ListTasks(_, reply) => reply.send(self.list_tasks()),
             Call::CloseTask(request, reply) => self.close_task_for(request, reply, window, cx),
+            Call::ListKeys(_, reply) => reply.ok(KeyList {
+                keys: crate::keymap::keys_in_effect(cx),
+            }),
         }
     }
 
@@ -1043,8 +1057,9 @@ impl BentermWindow {
         let spawn = shells.spawn_in(cwd);
         // The workspace is not shown, so no frame will fit its terminal:
         // it starts at the size it would have on view.
-        let theme = &self.settings.theme().terminal;
+        let theme = self.settings.theme();
         let size = crate::pane_area::terminal_size(window, theme, cx);
+        let theme = &theme.terminal;
         let first =
             FirstPane::start(&spawn, theme, None, size).map_err(|error| could_not_start(&error))?;
         let pane = first.id();

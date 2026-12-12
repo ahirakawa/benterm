@@ -37,6 +37,7 @@ use std::time::SystemTime;
 use benterm_agent::{AgentState, PlanStatus, WaitReason};
 use benterm_ipc::ReportStatus;
 use benterm_layout::PaneId;
+use benterm_terminal::WriteError;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
@@ -156,7 +157,7 @@ struct Reply {
     _focus_out: Subscription,
 }
 
-fn state_color(theme: &SidebarTheme, state: SessionState) -> benterm_core::Rgb {
+pub(crate) fn state_color(theme: &SidebarTheme, state: SessionState) -> benterm_core::Rgb {
     match state {
         SessionState::Working => theme.session_working,
         SessionState::Waiting(_) => theme.session_waiting,
@@ -164,6 +165,26 @@ fn state_color(theme: &SidebarTheme, state: SessionState) -> benterm_core::Rgb {
         SessionState::Error => theme.session_error,
         SessionState::Starting | SessionState::Idle => theme.session_idle,
     }
+}
+
+/// A thin bar filled `ratio` of the way with `fill`, over `track`. It
+/// is drawn still: it changes only when it is drawn with a new ratio.
+fn meter(ratio: f32, fill: benterm_core::Rgb, track: benterm_core::Rgb) -> gpui::Div {
+    div()
+        .w_full()
+        .h(px(3.))
+        .mt(px(2.))
+        .mb(px(2.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(hsla(track))
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(ratio))
+                .rounded_full()
+                .bg(hsla(fill)),
+        )
 }
 
 impl BentermWindow {
@@ -283,6 +304,8 @@ impl BentermWindow {
                 checked: self.checked_report(pane).cloned(),
                 stalled: self.is_stalled(pane),
                 msg: view.agent_msg(),
+                progress: view.agent_progress(),
+                parts: view.agent_parts(),
                 changed: self.sessions.times.changed(pane),
             })
         };
@@ -334,23 +357,36 @@ impl BentermWindow {
     /// it were pasted there with Enter after it, as `agent send` sends a
     /// request: an agent that asks for pastes to be marked, as Codex
     /// does, takes a carriage return in a paste for a line break and
-    /// only Enter after the marks for sending. Returns whether it was
-    /// sent: nothing is sent without text, to a terminal that is gone,
-    /// or to an agent that takes no line of text now, as one at work or
-    /// one that asks a permission or a question of choices.
-    pub fn reply_to_session(&mut self, pane: PaneId, text: &str, cx: &mut Context<Self>) -> bool {
+    /// only Enter after the marks for sending. Nothing is sent without
+    /// text, to a terminal that is gone, or to an agent that takes no
+    /// line of text now, as one at work or one that asks a permission or
+    /// a question of choices; the error says which.
+    pub fn reply_to_session(
+        &mut self,
+        pane: PaneId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Unsent> {
         if text.trim().is_empty() {
-            return false;
+            return Err(Unsent::Empty);
         }
         let Some(view) = self.terminal_with_id(pane, cx) else {
-            return false;
+            return Err(Unsent::Gone);
         };
+        // What the terminal already holds of its program may say it has
+        // begun to work since the window last heard of it.
+        view.update(cx, |view, cx| view.observe_program(cx));
         let view = view.read(cx);
-        let takes_text = matches!(
-            view.agent_status().state,
-            AgentState::Waiting(WaitReason::Question) | AgentState::Done | AgentState::Error
-        );
-        takes_text && view.enter_message(text).is_ok()
+        match view.agent_status().state {
+            AgentState::Waiting(WaitReason::Question) | AgentState::Done | AgentState::Error => {}
+            AgentState::Working => return Err(Unsent::Working),
+            AgentState::Waiting(_) => return Err(Unsent::Asking),
+            AgentState::Unknown => return Err(Unsent::Unknown),
+        }
+        view.enter_message(text).map_err(|error| match error {
+            WriteError::Full => Unsent::Full,
+            WriteError::Closed => Unsent::Exited,
+        })
     }
 
     /// Does what `button` of the row of `pane` is for: going to the pane,
@@ -692,7 +728,7 @@ impl BentermWindow {
                 window,
                 move |this, editor, event, window, cx| match event {
                     NameEditorEvent::Confirmed(text) => {
-                        if this.reply_to_session(pane, text, cx) {
+                        if this.reply_to_session(pane, text, cx).is_ok() {
                             editor.update(cx, |editor, cx| editor.clear(cx));
                             this.leave_reply(window, cx);
                         }
@@ -997,6 +1033,10 @@ impl BentermWindow {
         let plan = row
             .plan_view()
             .map(|view| self.session_plan(position, &view));
+        let progress = row
+            .progress
+            .map(|percent| self.session_progress(position, percent));
+        let parts = self.session_parts(position, row);
         let indent = INDENT * row.depth.min(MAX_INDENT_STEPS) as f32;
         let is_error = matches!(row.state, SessionState::Error);
         let is_idle = matches!(row.state, SessionState::Idle);
@@ -1039,11 +1079,13 @@ impl BentermWindow {
             })
             .child(top)
             .child(says)
+            .children(progress)
             .children(msg)
             .children(report_line)
             .children(reply)
             .children(buttons)
             .children(plan)
+            .children(parts)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.select_session(pane, window, cx)),
@@ -1186,21 +1228,7 @@ impl BentermWindow {
         } else {
             (view.done as f32 / view.total as f32).clamp(0.0, 1.0)
         };
-        let meter = div()
-            .w_full()
-            .h(px(3.))
-            .mt(px(2.))
-            .mb(px(2.))
-            .rounded_full()
-            .overflow_hidden()
-            .bg(hsla(theme.field_background))
-            .child(
-                div()
-                    .h_full()
-                    .w(gpui::relative(ratio))
-                    .rounded_full()
-                    .bg(hsla(theme.session_done)),
-            );
+        let meter = meter(ratio, theme.session_done, theme.field_background);
         div()
             .debug_selector(move || format!("session-plan-{position}"))
             .flex()
@@ -1215,6 +1243,74 @@ impl BentermWindow {
             .children(items)
             .children(more(view.after))
             .into_any_element()
+    }
+
+    /// How far the work of a row's program is, as it told: a still bar
+    /// and the percent after it. It changes only when a new value comes.
+    fn session_progress(&self, position: usize, percent: u8) -> AnyElement {
+        let theme = &self.settings.theme().sidebar;
+        let ratio = f32::from(percent.min(100)) / 100.;
+        div()
+            .debug_selector(move || format!("session-progress-{position}"))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .mt(px(4.))
+            .text_size(px(crate::theme::small_text(theme.font_size)))
+            .text_color(hsla(theme.item_secondary_text))
+            .child(div().flex_1().child(meter(
+                ratio,
+                theme.session_working,
+                theme.field_background,
+            )))
+            .child(div().flex_none().child(format!("{percent}%")))
+            .into_any_element()
+    }
+
+    /// The parts of a row's program, each on a line with its title and
+    /// how far it is, if it told. What the row leaves out is counted
+    /// after them.
+    fn session_parts(&self, position: usize, row: &SessionRow) -> Option<AnyElement> {
+        let (parts, more) = row.shown_parts();
+        if parts.is_empty() {
+            return None;
+        }
+        let theme = &self.settings.theme().sidebar;
+        let lines = parts.iter().enumerate().map(|(at, part)| {
+            let indent = INDENT * part.depth.min(MAX_INDENT_STEPS) as f32;
+            let progress = part.progress.map(|percent| {
+                div()
+                    .debug_selector(move || format!("session-part-progress-{position}-{at}"))
+                    .flex_none()
+                    .child(format!("{percent}%"))
+            });
+            div()
+                .debug_selector(move || format!("session-part-{position}-{at}"))
+                .flex()
+                .gap(px(GAP))
+                .pl(px(indent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(hsla(theme.item_text))
+                        .child(part.title.clone()),
+                )
+                .children(progress)
+        });
+        let more = (more > 0).then(|| div().child(format!("{more} more")));
+        let element = div()
+            .debug_selector(move || format!("session-parts-{position}"))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .mt(px(6.))
+            .text_size(px(crate::theme::small_text(theme.font_size)))
+            .text_color(hsla(theme.item_secondary_text))
+            .children(lines)
+            .children(more);
+        Some(element.into_any_element())
     }
 
     /// One button under a row. Allow comes first and is filled, as in
@@ -1275,5 +1371,52 @@ impl BentermWindow {
                 }),
             );
         Some(element.into_any_element())
+    }
+}
+
+/// Why a reply did not go to an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// There was no text.
+    Empty,
+    /// The agent's terminal has closed.
+    Gone,
+    /// The agent's program has exited, and its terminal is still there.
+    Exited,
+    /// The agent is at work and does not read a line of text.
+    Working,
+    /// The agent asks a permission, or a question that takes one of its
+    /// choices: Enter would answer it.
+    Asking,
+    /// What the agent does is not known.
+    Unknown,
+    /// The agent does not read its input, which is full.
+    Full,
+}
+
+impl Unsent {
+    /// Why, and what to do, in one sentence.
+    ///
+    /// The words follow those of sending a review's comments.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Unsent::Empty => "There is nothing to send.",
+            Unsent::Gone => {
+                "The agent's terminal has closed, so start the agent again to send this."
+            }
+            Unsent::Exited => "The agent's program has exited, so start it again to send this.",
+            Unsent::Working => {
+                "The agent is working, not waiting for input, so send again once it stops."
+            }
+            Unsent::Asking => {
+                "The agent is waiting for an answer in its pane, so answer it there first."
+            }
+            Unsent::Unknown => {
+                "It is not known whether the agent is waiting for input, so send again once it waits at its prompt."
+            }
+            Unsent::Full => {
+                "The agent's input queue is full, as it is not reading input, so send again once it reads."
+            }
+        }
     }
 }

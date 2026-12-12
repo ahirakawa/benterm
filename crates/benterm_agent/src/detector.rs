@@ -161,6 +161,8 @@ pub struct Detector {
     program: Option<Told>,
     /// The serial of the last record taken.
     program_serial: Option<u64>,
+    /// How many runs of a program ended with what they told dropped.
+    program_runs_ended: u64,
     /// How many times the program had begun to work by the last record
     /// taken.
     program_work: u64,
@@ -278,6 +280,7 @@ impl Detector {
             front: Front::Unread,
             front_pid: None,
             program: None,
+            program_runs_ended: 0,
             program_serial: None,
             program_work: 0,
             work_begun: 0,
@@ -522,6 +525,12 @@ impl Detector {
                 self.named_by_screen = false;
                 return;
             }
+            // The agent the front or the screen named has no session
+            // yet: this is its own, to take up again after a restart.
+            if self.agent == Some(index) && self.owner.is_none() {
+                self.owner.clone_from(&event.session);
+                return;
+            }
             // The start of a session that is not the owner's is the
             // start of the next run, where no agent in front tells the
             // runs apart by its process. A start that names no session
@@ -631,8 +640,17 @@ impl Detector {
         let held_back = self.program.is_some_and(|told| self.told_before_hook(told));
         if !self.told_since_front || held_back {
             self.program = None;
+            self.program_runs_ended += 1;
         }
         self.rested_at_work = None;
+    }
+
+    /// How many times the run of the program in front ended and what it
+    /// told was dropped, though the terminal may still hold it: every
+    /// record taken before is of a run that is over. A report that came
+    /// since the front was last read is not dropped, and does not count.
+    pub fn program_runs_ended(&self) -> u64 {
+        self.program_runs_ended
     }
 
     /// The recognised agent, if any.

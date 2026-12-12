@@ -39,9 +39,9 @@ use std::time::Duration;
 use benterm_agent::{AgentState, WaitReason};
 use benterm_ipc::{
     AgentActivity, AgentInfo, AgentList, AgentShown, AgentSpawned, AgentTarget, AgentsWaited,
-    ApiError, ConnectionId, ErrorCode, KillAgent, ListAgents, PaneOutput, ReadAgent, Reply,
-    ReportAccepted, ReportStatus, ReportToParent, SendKeys, SendToAgent, ShowAgent, SpawnAgent,
-    WaitForAgents, WaitedAgent,
+    ApiError, ConnectionId, ErrorCode, KillAgent, ListAgents, Method, PaneOutput, ReadAgent,
+    RefusalReason, Reply, ReportAccepted, ReportStatus, ReportToParent, SendKeys, SendToAgent,
+    ShowAgent, SpawnAgent, WaitForAgents, WaitedAgent,
 };
 use benterm_layout::PaneId;
 use benterm_terminal::{PtyConfig, WriteError};
@@ -69,6 +69,25 @@ pub(crate) const REPORT_LIMIT: usize = 64 << 10;
 /// How many waits the window holds before new ones are refused.
 const WAIT_CAPACITY: usize = 256;
 const NAME_LIMIT: usize = 64;
+
+/// What a parent is told of a child that was restored in its tab.
+const RESTORED: &str = "Benterm was restarted. This agent's pane was restored, with its \
+    conversation taken up where it had one, but what it was doing stopped with the \
+    restart: it may have stopped in the middle of its task. Send it a message to go on.";
+
+/// What a parent is told of a child that ran behind the window.
+const LOST: &str = "Benterm was restarted. This agent ran behind the window, in no tab, so it \
+    was not restored, and its work stopped with the restart. Start it again if its work \
+    is still needed.";
+
+/// An agent of a saved session whose pane and parent's pane were made
+/// again, under their new ids.
+pub(crate) struct RestoredAgent {
+    pub(crate) name: String,
+    pub(crate) pane: PaneId,
+    pub(crate) parent: PaneId,
+    pub(crate) outlive_parent: bool,
+}
 
 /// An agent the window runs, for the views that list them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +319,29 @@ impl Agents {
     }
 
     /// The name the terminal with the pane id `pane` was started under.
+    /// The name, the parent and `outlive_parent` of the agent in the
+    /// pane `pane` of a tab, if it is the child of another pane.
+    pub(crate) fn child_in_tab(&self, pane: PaneId) -> Option<(&str, PaneId, bool)> {
+        let agent = self.with_pane(pane.get())?;
+        let parent = agent.parent?;
+        matches!(agent.place, Place::Tab(_)).then_some((
+            agent.name.as_str(),
+            parent,
+            agent.outlive_parent,
+        ))
+    }
+
+    /// The names of the children of `pane` that run behind the window,
+    /// oldest first.
+    pub(crate) fn children_behind(&self, pane: PaneId) -> Vec<String> {
+        self.list
+            .iter()
+            .filter(|agent| agent.parent == Some(pane))
+            .filter(|agent| matches!(agent.place, Place::Behind { .. }))
+            .map(|agent| agent.name.clone())
+            .collect()
+    }
+
     pub(crate) fn name_of(&self, pane: u64) -> Option<&str> {
         self.with_pane(pane).map(|agent| agent.name.as_str())
     }
@@ -649,7 +691,7 @@ impl BentermWindow {
         // Nothing draws the terminal, so no frame will fit it: it starts
         // at the size a pane that has the window to itself would have.
         let theme = self.settings.theme().clone();
-        let size = crate::pane_area::terminal_size(window, &theme.terminal, cx);
+        let size = crate::pane_area::terminal_size(window, &theme, cx);
         let first = FirstPane::start(&spawn, &theme.terminal, None, size).map_err(|error| {
             if let Some(dir) = &mailbox_dir {
                 crate::mailbox::cleanup_mailbox(dir);
@@ -673,6 +715,8 @@ impl BentermWindow {
         lone.view().update(cx, |view, _| {
             if let Some(role) = role {
                 view.restricted = Some(benterm_session::RestrictedPane { role: Some(role) });
+            } else if !request.command.is_empty() {
+                view.own_command = true;
             }
             if request.shell_after && !request.command.is_empty() {
                 view.give_way_to(crate::roles::shell_argv(&shells.pty));
@@ -741,6 +785,82 @@ impl BentermWindow {
             mailbox_dir: None,
         });
         self.sync_graph(cx);
+    }
+
+    /// Makes the agents of a restored session children of their parents'
+    /// new panes again, and tells each parent, as a report from the
+    /// child, that the restart stopped its child: `restored` were made
+    /// again in their tabs, `lost` ran behind the window and were not.
+    ///
+    /// An agent gets no more than the parent: its pane was started with
+    /// the control the session file kept for it, as without the agent.
+    pub(crate) fn restore_agents(
+        &mut self,
+        restored: Vec<RestoredAgent>,
+        lost: Vec<(PaneId, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for agent in restored {
+            if check_name(&agent.name).is_err() || self.agents.named(&agent.name).is_some() {
+                continue;
+            }
+            let (Ok((_, view)), Ok((_, parent_view))) = (
+                self.find_terminal(api_id(agent.pane), cx),
+                self.find_terminal(api_id(agent.parent), cx),
+            ) else {
+                continue;
+            };
+            self.follow(agent.pane, &view, window, cx);
+            self.follow(agent.parent, &parent_view, window, cx);
+            self.agents.list.push(Agent {
+                name: agent.name.clone(),
+                pane: agent.pane,
+                parent: Some(agent.parent),
+                outlive_parent: agent.outlive_parent,
+                allow_peers: false,
+                max_peer_rounds: benterm_ipc::DEFAULT_MAX_PEER_ROUNDS,
+                place: Place::Tab(view.downgrade()),
+                first_message_line: None,
+                report_status: None,
+                mailbox_dir: None,
+            });
+            self.tell_restarted(agent.parent, agent.name, agent.pane.get(), RESTORED, cx);
+        }
+        for (parent, name) in lost {
+            // Without a pane of its own, it is from pane 0, as a notice
+            // of the app is.
+            self.tell_restarted(parent, name, 0, LOST, cx);
+        }
+        self.sync_graph(cx);
+        cx.notify();
+    }
+
+    /// Puts `text` in the inbox of `parent` as a report from the child
+    /// `name` in the pane numbered `pane`.
+    fn tell_restarted(
+        &mut self,
+        parent: PaneId,
+        name: String,
+        pane: u64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_terminal(api_id(parent), cx).is_err() {
+            return;
+        }
+        let inbox = self.agents.inboxes.entry(parent.get()).or_default();
+        if inbox.items.len() >= INBOX_CAPACITY {
+            return;
+        }
+        inbox.items.push_back(InboxItem {
+            to: parent,
+            from_name: name,
+            from_pane: pane,
+            text: text.to_owned(),
+            kind: InboxKind::Report { status: None },
+        });
+        self.deliver_inbox(parent, cx);
     }
 
     fn follow(
@@ -824,7 +944,7 @@ impl BentermWindow {
         if let Some(place) = self.locate(pane.get(), cx) {
             place
                 .grid
-                .update(cx, |grid, cx| grid.close_pane(place.pane, window, cx));
+                .update(cx, |grid, cx| grid.end_pane(place.pane, window, cx));
         }
         self.keep_closed_node(pane, cx);
         // Behind the window the agent is all that keeps the terminal.
@@ -993,13 +1113,33 @@ impl BentermWindow {
         request: &SendToAgent,
         cx: &mut Context<Self>,
     ) -> Result<(), ApiError> {
+        self.send_to_agent_checked(request, None, cx)
+    }
+
+    /// `agent.send` for which the socket checked the pane credential of
+    /// `credential_pane`, the pane a record of its refusal names. With a
+    /// control credential, or from the app itself, the caller may be any
+    /// pane, and the record names none.
+    pub(crate) fn send_to_agent_checked(
+        &mut self,
+        request: &SendToAgent,
+        credential_pane: Option<benterm_ipc::PaneId>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ApiError> {
         let (pane, view, name) = self.resolve(&request.agent, cx)?;
         let sender_policy = request
             .caller
             .and_then(|caller| self.peer_policy(caller.get()));
         let target_policy = self.peer_policy(pane.get());
+        let permissions = self.shells.as_ref().and_then(|shells| shells.permissions());
+        let refuse = |reason: RefusalReason| {
+            if let Some(permissions) = permissions {
+                permissions.record_refusal(SendToAgent::NAME, reason, credential_pane);
+            }
+        };
         match authorize_send(sender_policy, target_policy, pane.get()) {
             Err(ErrorCode::PeerNotAllowed) => {
+                refuse(RefusalReason::PeerNotAllowed);
                 let who = name.unwrap_or_else(|| format!("terminal {pane}"));
                 return Err(ApiError::new(
                     ErrorCode::PeerNotAllowed,
@@ -1026,12 +1166,12 @@ impl BentermWindow {
                 // and what the agent left running there holds it. A
                 // sender whose pane is gone has no credential left to
                 // have come with: someone with control names it.
-                let permissions = self.shells.as_ref().and_then(|shells| shells.permissions());
                 if let (Some(permissions), Some(caller)) = (permissions, request.caller)
                     && permissions.is_restricted()
                     && !permissions.has_control(caller)
                     && self.find_terminal(caller, cx).is_ok()
                 {
+                    refuse(RefusalReason::OutsideItsPeers);
                     return Err(ApiError::new(
                         ErrorCode::Forbidden,
                         "a pane without control may send only to its peers; \

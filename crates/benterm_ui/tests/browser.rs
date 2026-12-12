@@ -17,6 +17,9 @@ use pages::Pages;
 
 const URL: &str = "http://127.0.0.1:8080/docs";
 
+/// The space between the frames of two panes.
+const GAP: Pixels = px(6.);
+
 struct App {
     window: WindowHandle<BentermWindow>,
     cx: VisualTestContext,
@@ -56,6 +59,15 @@ impl App {
     fn bounds(&mut self, id: PaneId) -> Bounds<Pixels> {
         self.grid().read_with(&self.cx, |grid, _| {
             let all = grid.pane_bounds();
+            all.into_iter().find(|(pane, _)| *pane == id).unwrap().1
+        })
+    }
+
+    /// The frame drawn around pane `id`, which is [`GAP`] from the frames
+    /// beside it.
+    fn frame(&mut self, id: PaneId) -> Bounds<Pixels> {
+        self.grid().read_with(&self.cx, |grid, _| {
+            let all = grid.pane_frames();
             all.into_iter().find(|(pane, _)| *pane == id).unwrap().1
         })
     }
@@ -113,9 +125,9 @@ fn opening_a_url_adds_a_pane_that_loads_it(cx: &mut TestAppContext) {
         assert!(grid.browser(first).is_none());
     });
     // The pane is at the right of the one it was opened from.
-    let (left, right) = (app.bounds(first), app.bounds(new));
+    let (left, right) = (app.frame(first), app.frame(new));
     assert_eq!(left.origin.y, right.origin.y);
-    assert_eq!(right.origin.x, left.right());
+    assert_eq!(right.origin.x, left.right() + GAP);
 }
 
 #[gpui::test]
@@ -173,9 +185,9 @@ fn a_browser_is_opened_beside_the_pane_that_is_named(cx: &mut TestAppContext) {
     app.cx.run_until_parked();
 
     assert_eq!(app.panes(), [first, new, second]);
-    let (above, below) = (app.bounds(first), app.bounds(new));
+    let (above, below) = (app.frame(first), app.frame(new));
     assert_eq!(below.origin.x, above.origin.x);
-    assert_eq!(below.origin.y, above.bottom());
+    assert_eq!(below.origin.y, above.bottom() + GAP);
 
     // A pane that is gone.
     app.cx.simulate_keystrokes("cmd-w");
@@ -250,17 +262,20 @@ fn dragging_the_border_resizes_a_browser_and_its_page(cx: &mut TestAppContext) {
     let first = app.focused();
     let browser = app.browse(Some(URL), false).unwrap();
     let page = app.pages.page(0);
-    let before = app.bounds(first);
-    let browser_before = app.bounds(browser);
+    let before = app.frame(first);
+    let browser_before = app.frame(browser);
     let page_before = page.borrow().place().expect("the page is shown");
-    let border = point(before.right(), before.center().y);
+    // In the gap between the frames.
+    let border = point(before.right() + GAP / 2., before.center().y);
 
-    // Aim just beside the one-third snap point.
-    let width = before.size.width + browser_before.size.width;
+    // Aim just beside the one-third snap point. The tree gives each pane
+    // its frame and half the gap on each side.
+    let start = before.left() - GAP / 2.;
+    let width = browser_before.right() + GAP / 2. - start;
     let snapped_width = px((f32::from(width) / 3.).round());
-    let growth = before.size.width - snapped_width;
+    let growth = before.size.width + GAP - snapped_width;
     assert!(growth > px(0.));
-    let target = point(before.left() + snapped_width + px(4.), border.y);
+    let target = point(start + snapped_width + px(4.), border.y);
     app.cx
         .simulate_mouse_down(border, MouseButton::Left, Modifiers::none());
     app.cx
@@ -269,9 +284,9 @@ fn dragging_the_border_resizes_a_browser_and_its_page(cx: &mut TestAppContext) {
         .simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
     app.cx.run_until_parked();
 
-    assert_eq!(app.bounds(first).size.width, snapped_width);
-    let browser_after = app.bounds(browser);
-    assert_eq!(browser_after.origin.x, app.bounds(first).right());
+    assert_eq!(app.frame(first).size.width, snapped_width - GAP);
+    let browser_after = app.frame(browser);
+    assert_eq!(browser_after.origin.x, app.frame(first).right() + GAP);
     assert_eq!(browser_after.size.width, browser_before.size.width + growth);
     let page_after = page.borrow().place().expect("the page is shown");
     assert_eq!(page_after.size.width, page_before.size.width + growth);
