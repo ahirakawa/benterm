@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::{Range, RangeInclusive};
 use std::time::Duration;
 
+use benterm_core::copy_mode::SEPARATORS;
 use benterm_core::{CellWidth, Damage, Modes, MouseTracking, ReportedColors, Row, RowEnd};
 
 /// A cell: its line and its column.
@@ -81,6 +82,8 @@ pub enum Unit {
     Word,
     /// Whole lines, from a triple click.
     Line,
+    /// The same columns of every line, from copy mode.
+    Block,
 }
 
 impl Unit {
@@ -151,6 +154,22 @@ impl Selection {
             row(last.point.line)?
         };
         let (start, end) = match self.unit {
+            Unit::Block => {
+                let (a, b) = (self.anchor.edge().col, self.head.edge().col);
+                let start = Point {
+                    col: a.min(b),
+                    ..first.point
+                };
+                let end = Point {
+                    col: a.max(b),
+                    ..last.point
+                };
+                return (start.col < end.col).then_some(Span {
+                    start,
+                    end,
+                    block: true,
+                });
+            }
             Unit::Cell => {
                 let (a, b) = (self.anchor.edge(), self.head.edge());
                 let (start, end) = if b < a { (b, a) } else { (a, b) };
@@ -196,17 +215,26 @@ impl Selection {
                 },
             ),
         };
-        (start < end).then_some(Span { start, end })
+        (start < end).then_some(Span {
+            start,
+            end,
+            block: false,
+        })
     }
 }
 
 /// Selected cells in reading order: from `start` up to, not including,
 /// `end`. A column here is an edge between cells, from 0 to the number
 /// of columns, and never the middle of a wide character.
+///
+/// A block takes the columns from `start.col` up to `end.col` of every
+/// line from `start.line` to `end.line`, and a wide character it cuts
+/// whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
     pub start: Point,
     pub end: Point,
+    pub block: bool,
 }
 
 impl Span {
@@ -215,6 +243,9 @@ impl Span {
     pub fn columns(&self, line: usize, cols: u16) -> Range<u16> {
         if line < self.start.line || line > self.end.line {
             return 0..0;
+        }
+        if self.block {
+            return self.start.col.min(cols)..self.end.col.min(cols);
         }
         let start = if line == self.start.line {
             self.start.col
@@ -247,7 +278,10 @@ impl Span {
         let mut text = String::new();
         for (offset, row) in rows.iter().enumerate() {
             let line = self.start.line + offset;
-            let range = self.columns(line, columns(row));
+            let mut range = self.columns(line, columns(row));
+            if self.block {
+                range = start_of_char(row, range.start)..end_of_char(row, range.end);
+            }
             // The blank left before a wide character that went on to the
             // next row is not part of the text.
             let len = match row.end {
@@ -266,7 +300,7 @@ impl Span {
             let last = offset + 1 == rows.len();
             // Every row but the last is selected to its end, so a row
             // that wraps goes on in the next selected row.
-            if row.end.wraps() && !last {
+            if row.end.wraps() && !last && !self.block {
                 text.push_str(&piece);
                 continue;
             }
@@ -307,12 +341,6 @@ fn start_of_char(row: &Row, edge: u16) -> u16 {
 fn end_of_char(row: &Row, edge: u16) -> u16 {
     if is_spacer(row, edge) { edge + 1 } else { edge }
 }
-
-/// Characters that end a word, besides blanks. The rest of a path or a
-/// URL stays one word.
-const SEPARATORS: &[char] = &[
-    '"', '\'', '`', '|', '│', '(', ')', '[', ']', '{', '}', '<', '>', ',', ';',
-];
 
 #[derive(PartialEq)]
 enum Class {

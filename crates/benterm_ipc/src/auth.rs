@@ -6,12 +6,13 @@
 //! unchanged. When restricted mode is on, every request is checked against the
 //! live table, including subsequent requests on an already-open connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{ApiError, ErrorCode, PaneId, Request};
+use crate::refusals::{RefusalLog, RefusalReason, RefusalSink};
 
 /// The level of access a credential grants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +59,22 @@ struct State {
     /// The programs of the panes whose credentials only their own
     /// processes may use.
     processes: HashMap<PaneId, PaneProcess>,
+    /// The credentials of the panes revoked last, with their panes, to
+    /// tell a refusal of one from that of a credential never given. Kept
+    /// in memory only, and at most [`REMEMBERED_REVOKED`].
+    revoked: VecDeque<(String, PaneId)>,
+}
+
+/// How many revoked credentials of panes the table remembers.
+const REMEMBERED_REVOKED: usize = 256;
+
+impl State {
+    fn remember_revoked(&mut self, token: String, pane: PaneId) {
+        if self.revoked.len() == REMEMBERED_REVOKED {
+            self.revoked.pop_front();
+        }
+        self.revoked.push_back((token, pane));
+    }
 }
 
 #[derive(Default)]
@@ -65,6 +82,8 @@ struct Shared {
     state: Mutex<State>,
     /// Told when the process of a pane's program becomes known.
     process_told: Condvar,
+    /// Where the requests refused for lack of permission are written.
+    refusals: RefusalLog,
 }
 
 /// Server-side table mapping opaque tokens to their [`Grant`]s.
@@ -102,6 +121,7 @@ impl PermissionTable {
                     ..State::default()
                 }),
                 process_told: Condvar::new(),
+                refusals: RefusalLog::default(),
             }),
         }
     }
@@ -111,6 +131,26 @@ impl PermissionTable {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sends the log of the requests refused for lack of permission to
+    /// `sink`, one line per call, instead of to standard error.
+    pub fn set_refusal_sink(&self, sink: RefusalSink) {
+        self.shared.refusals.set_sink(sink);
+    }
+
+    /// Records that the app refused a request of `method`, one of the
+    /// protocol's names, for `reason`; `pane` is the pane of the caller's
+    /// credential, when known. For the refusals the app makes past the
+    /// check of [`authorize_from`](Self::authorize_from), which records
+    /// its own.
+    pub fn record_refusal(
+        &self,
+        method: &'static str,
+        reason: RefusalReason,
+        pane: Option<PaneId>,
+    ) {
+        self.shared.refusals.record(method, reason, pane);
     }
 
     /// Whether restricted mode is currently enabled.
@@ -179,6 +219,9 @@ impl PermissionTable {
         let Some(grant) = state.tokens.remove(token) else {
             return false;
         };
+        if let Some(pane) = grant.pane {
+            state.remember_revoked(token.to_owned(), pane);
+        }
         if let Some(pane) = grant.pane
             && let Some(list) = state.pane_tokens.get_mut(&pane)
         {
@@ -197,6 +240,7 @@ impl PermissionTable {
         if let Some(tokens) = state.pane_tokens.remove(&pane) {
             for token in tokens {
                 state.tokens.remove(&token);
+                state.remember_revoked(token, pane);
             }
         }
         state.processes.remove(&pane);
@@ -273,22 +317,66 @@ impl PermissionTable {
         request: &Request,
         peer: Option<u32>,
     ) -> Result<(), ApiError> {
+        self.authorize_checked(token, request, peer).map(|_| ())
+    }
+
+    /// Like [`authorize_from`](Self::authorize_from), and tells the pane
+    /// whose pane credential was checked: `None` for a control
+    /// credential, and when requests are not checked. A refusal is
+    /// recorded.
+    pub(crate) fn authorize_checked(
+        &self,
+        token: Option<&str>,
+        request: &Request,
+        peer: Option<u32>,
+    ) -> Result<Option<PaneId>, ApiError> {
+        match self.check(token, request, peer) {
+            Ok(grant) => Ok(grant
+                .filter(|grant| grant.scope == PermissionScope::Pane)
+                .and_then(|grant| grant.pane)),
+            Err(refused) => {
+                self.record_refusal(request.method_name(), refused.reason, refused.pane);
+                Err(refused.error)
+            }
+        }
+    }
+
+    fn check(
+        &self,
+        token: Option<&str>,
+        request: &Request,
+        peer: Option<u32>,
+    ) -> Result<Option<Grant>, Refused> {
         let mut state = self.lock();
         if !state.restricted {
-            return Ok(());
+            return Ok(None);
         }
         let Some(token) = token.filter(|token| !token.is_empty()) else {
-            return Err(ApiError::new(
-                ErrorCode::Unauthorized,
-                "authentication token is required",
+            return Err(Refused::new(
+                RefusalReason::NoCredential,
+                None,
+                ApiError::new(ErrorCode::Unauthorized, "authentication token is required"),
             ));
         };
         let deadline = Instant::now() + START_WAIT;
         let (grant, program) = loop {
             let Some(&grant) = state.tokens.get(token) else {
-                return Err(ApiError::new(
-                    ErrorCode::Unauthorized,
-                    "authentication token is invalid or revoked",
+                let closed = state
+                    .revoked
+                    .iter()
+                    .find(|(revoked, _)| revoked == token)
+                    .map(|(_, pane)| *pane);
+                let reason = match closed {
+                    Some(_) => RefusalReason::ClosedPane,
+                    None => RefusalReason::UnknownCredential,
+                };
+                return Err(Refused::new(
+                    reason,
+                    closed,
+                    ApiError::new(
+                        ErrorCode::Unauthorized,
+                        "authentication token is invalid or revoked",
+                    ),
                 ));
             };
             let process = grant.pane.and_then(|pane| state.processes.get(&pane));
@@ -298,8 +386,10 @@ impl PermissionTable {
                 Some(PaneProcess::Starting) => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(not_the_panes(
-                            "the app has not told which process the pane runs",
+                        return Err(Refused::new(
+                            RefusalReason::ProcessNotTold,
+                            grant.pane,
+                            not_the_panes("the app has not told which process the pane runs"),
                         ));
                     }
                     state = self
@@ -317,20 +407,44 @@ impl PermissionTable {
             match peer.map(|peer| crate::process::belongs_to(peer, program)) {
                 Some(Some(true)) => {}
                 Some(Some(false)) => {
-                    return Err(not_the_panes(
-                        "the caller is not a process the pane started",
+                    return Err(Refused::new(
+                        RefusalReason::NotThePanesProcess,
+                        grant.pane,
+                        not_the_panes("the caller is not a process the pane started"),
                     ));
                 }
                 Some(None) | None => {
-                    return Err(not_the_panes(
-                        "the app could not tell whether the pane started the caller",
+                    return Err(Refused::new(
+                        RefusalReason::ProcessUnknown,
+                        grant.pane,
+                        not_the_panes("the app could not tell whether the pane started the caller"),
                     ));
                 }
             }
         }
         match grant.scope {
-            PermissionScope::Control => Ok(()),
-            PermissionScope::Pane => authorize_pane_request(grant.pane, request),
+            PermissionScope::Control => {}
+            PermissionScope::Pane => authorize_pane_request(grant.pane, request)
+                .map_err(|(reason, error)| Refused::new(reason, grant.pane, error))?,
+        }
+        Ok(Some(grant))
+    }
+}
+
+/// A request refused for lack of permission: why, the pane of the
+/// credential when it is known, and what the caller is told.
+struct Refused {
+    reason: RefusalReason,
+    pane: Option<PaneId>,
+    error: ApiError,
+}
+
+impl Refused {
+    fn new(reason: RefusalReason, pane: Option<PaneId>, error: ApiError) -> Self {
+        Self {
+            reason,
+            pane,
+            error,
         }
     }
 }
@@ -343,11 +457,17 @@ fn not_the_panes(reason: &str) -> ApiError {
     )
 }
 
-fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(), ApiError> {
+fn authorize_pane_request(
+    pane: Option<PaneId>,
+    request: &Request,
+) -> Result<(), (RefusalReason, ApiError)> {
     let Some(authed_pane) = pane else {
-        return Err(ApiError::new(
-            ErrorCode::Forbidden,
-            "pane credential is not bound to a pane",
+        return Err((
+            RefusalReason::NotBoundToPane,
+            ApiError::new(
+                ErrorCode::Forbidden,
+                "pane credential is not bound to a pane",
+            ),
         ));
     };
     match request {
@@ -355,8 +475,8 @@ fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(),
             if req.pane == authed_pane {
                 Ok(())
             } else {
-                Err(ApiError::new(
-                    ErrorCode::Forbidden,
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
                     "pane credential cannot report hooks for another pane",
                 ))
             }
@@ -365,8 +485,8 @@ fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(),
             if req.pane == authed_pane {
                 Ok(())
             } else {
-                Err(ApiError::new(
-                    ErrorCode::Forbidden,
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
                     "pane credential cannot submit checked reports for another pane",
                 ))
             }
@@ -375,8 +495,8 @@ fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(),
             if req.from == authed_pane {
                 Ok(())
             } else {
-                Err(ApiError::new(
-                    ErrorCode::Forbidden,
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
                     "pane credential cannot report to parent as another pane",
                 ))
             }
@@ -388,8 +508,8 @@ fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(),
             if req.caller == Some(authed_pane) {
                 Ok(())
             } else {
-                Err(ApiError::new(
-                    ErrorCode::Forbidden,
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
                     "pane credential can send to an agent only as its own pane",
                 ))
             }
@@ -399,20 +519,24 @@ fn authorize_pane_request(pane: Option<PaneId>, request: &Request) -> Result<(),
             if req.parent.is_none() && req.siblings_of == Some(authed_pane) {
                 Ok(())
             } else {
-                Err(ApiError::new(
-                    ErrorCode::Forbidden,
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
                     "pane credential can list only the peers of its own pane",
                 ))
             }
         }
-        _ => Err(ApiError::new(
-            ErrorCode::Forbidden,
+        _ => Err(forbidden(
+            RefusalReason::NeedsControl,
             format!(
                 "method {} requires control permission",
                 request.method_name()
             ),
         )),
     }
+}
+
+fn forbidden(reason: RefusalReason, message: impl Into<String>) -> (RefusalReason, ApiError) {
+    (reason, ApiError::new(ErrorCode::Forbidden, message))
 }
 
 /// Generates a 256-bit cryptographically secure random hex token.

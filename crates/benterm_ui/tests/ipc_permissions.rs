@@ -148,6 +148,21 @@ impl App {
         }
     }
 
+    /// Collects the records of refused requests from here on.
+    fn capture_refusals(&mut self) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let permissions = self
+            .window
+            .read_with(&self.cx, |root, _| root.ipc_permissions())
+            .unwrap()
+            .expect("the window serves the socket API");
+        permissions.set_refusal_sink(std::sync::Arc::new(move |line: &str| {
+            sink.lock().unwrap().push(line.to_owned());
+        }));
+        lines
+    }
+
     fn spawn(&mut self, name: &str, control: bool) -> u64 {
         let spawned = self
             .call(SpawnAgent {
@@ -301,6 +316,50 @@ fn an_agent_without_control_sends_only_to_its_peers(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+#[gpui::test]
+fn a_send_the_app_refuses_for_lack_of_control_is_recorded(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let lines = app.capture_refusals();
+    let worker = app.spawn("worker", false);
+    let lead = app.spawn("lead", true);
+    for (name, parent) in [("child", worker), ("lead-child", lead)] {
+        app.call(SpawnAgent {
+            name: name.into(),
+            command: vec!["/bin/sh".into(), "-c".into(), NAMES.into()],
+            parent: Some(ApiPaneId::new(parent)),
+            ..SpawnAgent::default()
+        })
+        .unwrap();
+    }
+
+    let refused = app.call(SendToAgent {
+        agent: AgentTarget::Name("child".into()),
+        text: "secret words".into(),
+        caller: Some(ApiPaneId::new(worker)),
+    });
+    assert!(refused.is_err());
+    let recorded = lines.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    // The test's connection is trusted as the app's own process, which
+    // may name any caller: no pane's credential was checked, and the
+    // record names none.
+    assert!(
+        recorded[0]
+            .ends_with("refused agent.send: a pane without control sending outside its peers"),
+        "{recorded:?}"
+    );
+    assert!(!recorded[0].contains("secret words"));
+
+    // A send the app lets through leaves no record.
+    app.call(SendToAgent {
+        agent: AgentTarget::Name("lead-child".into()),
+        text: "go".into(),
+        caller: Some(ApiPaneId::new(lead)),
+    })
+    .unwrap();
+    assert_eq!(lines.lock().unwrap().len(), 1);
+}
+
 /// What stands in for an agent that leaves a job behind: the job sends
 /// one `agent.send` from the agent's own pane, with the pane's own
 /// credential, each time the test asks, as a program of the pane and not
@@ -326,6 +385,7 @@ while read line; do [ "$line" = quit ] && exit 0; done"#
 fn what_an_agent_left_in_its_pane_sends_to_no_pane_once_a_shell_took_over(cx: &mut TestAppContext) {
     // The shell stays the program in front of its pane, as a user's does.
     let mut app = open_running("echo listed; sleep 60; :", cx);
+    let recorded = app.capture_refusals();
     let first = app.pane;
     app.listed(first);
     let dir = tempfile::tempdir().unwrap();
@@ -383,4 +443,18 @@ fn what_an_agent_left_in_its_pane_sends_to_no_pane_once_a_shell_took_over(cx: &m
         .unwrap()
         .text;
     assert!(!text.contains("typed-by-the-worker"), "{text}");
+
+    // The worker sent with its own pane's credential, which the socket
+    // checked: both records name its pane.
+    let recorded = recorded.lock().unwrap().clone();
+    let worker = worker.get();
+    let told = [
+        "a message to a peer that the agents did not both allow",
+        "a pane without control sending outside its peers",
+    ];
+    assert_eq!(recorded.len(), told.len(), "{recorded:?}");
+    for (line, told) in recorded.iter().zip(told) {
+        let told = format!("refused agent.send: {told} (pane {worker})");
+        assert!(line.ends_with(&told), "{recorded:?}");
+    }
 }

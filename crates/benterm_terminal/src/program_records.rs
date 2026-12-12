@@ -10,6 +10,26 @@ use benterm_core::{ProgramState, ProgramStatus};
 /// terminal keep more, however many ids it reports under.
 const RECORD_LIMIT: usize = 256;
 
+/// What a part of a program told last, as the terminal hands it out:
+/// what a line under the program's row is made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramPartRecord {
+    pub id: String,
+    pub title: Option<String>,
+    pub progress: Option<u8>,
+    /// The serial of the part's last report; see [`ProgramRecord`].
+    pub serial: u64,
+}
+
+/// The records of the parts of a program, in no order, as they were
+/// after `changes` changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramParts {
+    /// How many times the parts changed: a part told, or parts dropped.
+    pub changes: u64,
+    pub parts: Vec<ProgramPartRecord>,
+}
+
 #[derive(Default)]
 pub(crate) struct ProgramRecords {
     /// By id; the id of the program itself is the empty one.
@@ -18,6 +38,8 @@ pub(crate) struct ProgramRecords {
     /// How many times the program itself began to work: told that it
     /// is working when its record did not say so.
     work: u64,
+    /// How many times the records under an id changed.
+    parts_changes: u64,
 }
 
 impl ProgramRecords {
@@ -26,6 +48,7 @@ impl ProgramRecords {
     pub(crate) fn report(&mut self, status: ProgramStatus) {
         self.serial += 1;
         let id = status.id.clone().unwrap_or_default();
+        let parts_before = self.parts_len();
         if self.records.len() >= RECORD_LIMIT && !self.records.contains_key(&id) {
             let oldest = self
                 .records
@@ -51,12 +74,30 @@ impl ProgramRecords {
             serial: self.serial,
             work: self.work,
         };
+        // A part told, or one that made room for the program itself.
+        if !id.is_empty() || self.parts_len() != parts_before {
+            self.parts_changes += 1;
+        }
         self.records.insert(id, record);
+    }
+
+    /// How many records are under an id.
+    fn parts_len(&self) -> usize {
+        self.records.len() - usize::from(self.records.contains_key(""))
+    }
+
+    /// Counts a change of the parts if any went since `before` of them
+    /// were held.
+    fn note_dropped_parts(&mut self, before: usize) {
+        if self.parts_len() != before {
+            self.parts_changes += 1;
+        }
     }
 
     /// Removes the record `id` and every record beneath it, or every
     /// record for `None`.
     pub(crate) fn clear(&mut self, id: Option<&str>) {
+        let before = self.parts_len();
         match id {
             None => self.records.clear(),
             Some(id) => self.records.retain(|key, _| {
@@ -66,22 +107,49 @@ impl ProgramRecords {
                 key != id && !beneath
             }),
         }
+        self.note_dropped_parts(before);
     }
 
     /// The program ended or a prompt started: what was going on is over,
     /// and what was reached stays to be found.
     pub(crate) fn end_run(&mut self) {
+        let before = self.parts_len();
         self.records.retain(|_, record| {
             !matches!(
                 record.status.state,
                 ProgramState::Working | ProgramState::Blocked
             )
         });
+        self.note_dropped_parts(before);
     }
 
     /// What the program itself told last.
     pub(crate) fn root(&self) -> Option<&ProgramRecord> {
         self.records.get("")
+    }
+
+    /// What the parts of the program told last, every record under an
+    /// id, unless they are as they were after `seen` changes. Only what
+    /// a line under the program's row needs is copied.
+    pub(crate) fn parts_since(&self, seen: u64) -> Option<ProgramParts> {
+        if seen == self.parts_changes {
+            return None;
+        }
+        let parts = self
+            .records
+            .iter()
+            .filter(|(id, _)| !id.is_empty())
+            .map(|(id, record)| ProgramPartRecord {
+                id: id.clone(),
+                title: record.status.title.clone(),
+                progress: record.status.progress,
+                serial: record.serial,
+            })
+            .collect();
+        Some(ProgramParts {
+            changes: self.parts_changes,
+            parts,
+        })
     }
 }
 
@@ -187,6 +255,49 @@ mod tests {
         assert!(records.root().is_none());
         assert!(records.records.contains_key("first"));
         assert!(records.records.contains_key("one-more"));
+    }
+
+    fn part_ids(parts: &ProgramParts) -> Vec<&str> {
+        let mut ids: Vec<&str> = parts.parts.iter().map(|part| part.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn the_parts_are_the_records_under_an_id() {
+        let mut records = ProgramRecords::default();
+        for id in [Some("test"), None, Some("build/link"), Some("build")] {
+            records.report(status(ProgramState::Working, id));
+        }
+        let parts = records.parts_since(u64::MAX).unwrap();
+        assert_eq!(part_ids(&parts), ["build", "build/link", "test"]);
+    }
+
+    /// The UI asks for the parts at every wake, which ordinary output
+    /// brings: they are copied only when they changed.
+    #[test]
+    fn the_parts_are_handed_out_only_after_they_changed() {
+        let mut records = ProgramRecords::default();
+        records.report(status(ProgramState::Working, None));
+        records.report(status(ProgramState::Done, Some("build")));
+        let seen = records.parts_since(0).unwrap().changes;
+        assert_eq!(records.parts_since(seen), None);
+        // What the program itself tells is no change of its parts.
+        records.report(status(ProgramState::Working, None));
+        assert_eq!(records.parts_since(seen), None);
+        // Nor is an end of a run that drops none of them.
+        records.end_run();
+        records.clear(Some("missing"));
+        assert_eq!(records.parts_since(seen), None);
+
+        records.report(status(ProgramState::Working, Some("test")));
+        let seen = records.parts_since(seen).unwrap().changes;
+        records.end_run();
+        let parts = records.parts_since(seen).unwrap();
+        assert_eq!(part_ids(&parts), ["build"]);
+        records.clear(Some("build"));
+        let parts = records.parts_since(parts.changes).unwrap();
+        assert!(parts.parts.is_empty());
     }
 
     #[test]

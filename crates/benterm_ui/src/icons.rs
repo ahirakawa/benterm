@@ -1,9 +1,12 @@
-//! The small icons of the sidebar, drawn as paths of our own: the kinds
-//! of the agents, and the eye that opens a peek. Each is drawn in one
+//! The small icons of the sidebar and of the headers of the panes, drawn
+//! as paths of our own: the kinds of the agents, the eye that opens a
+//! peek, the programs in front of the panes, and the buttons that split
+//! and zoom a pane. Each is drawn in one
 //! color of the theme, so the shapes are what tells them apart.
 
 use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, point, px};
 
+use crate::program_icon::ProgramIcon;
 use crate::session_rows::AgentIcon;
 
 /// The width of the lines of an icon.
@@ -221,6 +224,108 @@ pub(crate) fn close(color: Hsla, side: f32) -> impl IntoElement {
         move |bounds, (), window, _| {
             stroke(window, bounds, color, &[(4., 4.), (12., 12.)], false);
             stroke(window, bounds, color, &[(12., 4.), (4., 12.)], false);
+        },
+    )
+    .flex_none()
+    .size(px(side))
+}
+
+/// A window split in two on the 16x16 / 1.5px stroke grid: side by side,
+/// or one above the other if `down`.
+pub(crate) fn split(down: bool, color: Hsla, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            stroke(
+                window,
+                bounds,
+                color,
+                &[(2., 2.5), (14., 2.5), (14., 13.5), (2., 13.5)],
+                true,
+            );
+            let line: &[(f32, f32)] = if down {
+                &[(2., 8.), (14., 8.)]
+            } else {
+                &[(8., 2.5), (8., 13.5)]
+            };
+            stroke(window, bounds, color, line, false);
+        },
+    )
+    .flex_none()
+    .size(px(side))
+}
+
+/// Four corners pointing out, for what makes a pane fill its tab, on the
+/// 16x16 / 1.5px stroke grid.
+pub(crate) fn maximize(color: Hsla, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            for corner in [
+                [(2.5, 6.5), (2.5, 2.5), (6.5, 2.5)],
+                [(9.5, 2.5), (13.5, 2.5), (13.5, 6.5)],
+                [(13.5, 9.5), (13.5, 13.5), (9.5, 13.5)],
+                [(6.5, 13.5), (2.5, 13.5), (2.5, 9.5)],
+            ] {
+                stroke(window, bounds, color, &corner, false);
+            }
+        },
+    )
+    .flex_none()
+    .size(px(side))
+}
+
+/// The icon of the program in front of a pane, `side` points wide and
+/// high. The agents have the icons of the sidebar. A shell is a prompt,
+/// and any other program a ring around a dot.
+pub(crate) fn program(icon: ProgramIcon, color: Hsla, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| match icon {
+            ProgramIcon::ClaudeCode | ProgramIcon::Codex => {
+                let agent = if icon == ProgramIcon::ClaudeCode {
+                    AgentIcon::ClaudeCode
+                } else {
+                    AgentIcon::Codex
+                };
+                for (points, closed) in agent_lines(agent) {
+                    stroke(window, bounds, color, points, *closed);
+                }
+            }
+            ProgramIcon::Shell => {
+                stroke(
+                    window,
+                    bounds,
+                    color,
+                    &[(2.5, 4.), (7., 8.), (2.5, 12.)],
+                    false,
+                );
+                stroke(window, bounds, color, &[(8.5, 12.5), (14., 12.5)], false);
+            }
+            ProgramIcon::Other => {
+                let scale = f32::from(bounds.size.width) / 16.;
+                let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+                let mut ring = PathBuilder::stroke(px(STROKE));
+                ring.move_to(at(8., 2.));
+                ring.curve_to(at(14., 8.), at(14., 2.));
+                ring.curve_to(at(8., 14.), at(14., 14.));
+                ring.curve_to(at(2., 8.), at(2., 14.));
+                ring.curve_to(at(8., 2.), at(2., 2.));
+                ring.close();
+                if let Ok(path) = ring.build() {
+                    window.paint_path(path, color);
+                }
+                let mut dot = PathBuilder::fill();
+                dot.move_to(at(8., 6.));
+                dot.curve_to(at(10., 8.), at(10., 6.));
+                dot.curve_to(at(8., 10.), at(10., 10.));
+                dot.curve_to(at(6., 8.), at(6., 10.));
+                dot.curve_to(at(8., 6.), at(6., 6.));
+                dot.close();
+                if let Ok(path) = dot.build() {
+                    window.paint_path(path, color);
+                }
+            }
         },
     )
     .flex_none()

@@ -908,6 +908,114 @@ fn a_waiting_row_shows_its_osc_7501_msg_and_drops_it_when_working(cx: &mut TestA
     assert!(!benterm.drawn("session-msg-0"));
 }
 
+/// A made-up program tells with OSC 7501 how far its work is, and how
+/// far its parts are. Its row and its tab show it, and change only when
+/// a new value comes; work without a value looks as it did before.
+#[gpui::test]
+fn the_progress_of_a_program_is_on_its_row_and_its_tab(cx: &mut TestAppContext) {
+    // "Build" in base64: QnVpbGQ=, "Unit tests": VW5pdCB0ZXN0cw==
+    let mut benterm = open_program(
+        cx,
+        "deploy",
+        r"stty raw -echo; \
+          printf '\033]7501;state=working:app=deploy:progress=40\033\\'; \
+          printf '\033]7501;state=working:id=build:progress=30:title=QnVpbGQ=\033\\'; \
+          printf '\033]7501;state=working:id=test:title=VW5pdCB0ZXN0cw==\033\\'; \
+          dd bs=1 count=1 >/dev/null 2>&1; \
+          printf '\033]7501;state=working:app=deploy:progress=70\033\\'; \
+          dd bs=1 count=1 >/dev/null 2>&1; \
+          printf '\033]7501;state=working:app=deploy\033\\'; sleep 30",
+    );
+    let pane = ApiPaneId::new(benterm.focused().get());
+
+    benterm.wait_until("the row with its parts", |benterm| {
+        benterm.rows().len() == 1 && benterm.rows()[0].parts.len() == 2
+    });
+    let row = benterm.rows().remove(0);
+    assert_eq!(row.state, SessionState::Working);
+    assert_eq!(row.progress, Some(40));
+    let parts: Vec<(String, Option<u8>)> = row
+        .parts
+        .iter()
+        .map(|part| (part.title.clone(), part.progress))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("Build".to_owned(), Some(30)),
+            ("Unit tests".to_owned(), None)
+        ]
+    );
+    assert!(benterm.drawn("session-progress-0"));
+    assert!(benterm.drawn("tab-progress-0"));
+    assert!(benterm.drawn("tab-progress-0-40"));
+    assert!(benterm.drawn("session-part-0-0"));
+    assert!(benterm.drawn("session-part-progress-0-0"));
+    assert!(benterm.drawn("session-part-0-1"));
+    assert!(!benterm.drawn("session-part-progress-0-1"));
+
+    let text = "x".to_owned();
+    benterm.call(SendText { pane, text }).unwrap();
+    benterm.wait_until("the new value", |benterm| {
+        benterm.rows()[0].progress == Some(70)
+    });
+    // The tab follows: it shows the new number and not the first.
+    assert!(benterm.drawn("tab-progress-0-70"));
+    assert!(!benterm.drawn("tab-progress-0-40"));
+
+    let text = "x".to_owned();
+    benterm.call(SendText { pane, text }).unwrap();
+    benterm.wait_until("work without a value", |benterm| {
+        benterm.rows()[0].progress.is_none()
+    });
+    assert_eq!(benterm.rows()[0].state, SessionState::Working);
+    assert!(!benterm.drawn("session-progress-0"));
+    assert!(!benterm.drawn("tab-progress-0"));
+}
+
+/// Two panes of a tab run programs that tell how far they are: the tab
+/// shows the least of the two, which follows the one that is behind.
+#[gpui::test]
+fn a_tab_shows_the_least_progress_of_its_panes(cx: &mut TestAppContext) {
+    // The first program to start tells 60, the second 20 and then 90.
+    let mut benterm = open_program(
+        cx,
+        "deploy",
+        r#"d=$(dirname "$0"); if mkdir "$d/first" 2>/dev/null; then p=60; else p=20; fi; \
+          stty raw -echo; \
+          printf "\033]7501;state=working:app=deploy:progress=$p\033\\\\"; printf ready; \
+          dd bs=1 count=1 >/dev/null 2>&1; \
+          printf '\033]7501;state=working:app=deploy:progress=90\033\\'; sleep 30"#,
+    );
+    let first = benterm.focused();
+    benterm.wait_until("the first value", |benterm| {
+        benterm.rows().len() == 1 && benterm.rows()[0].progress == Some(60)
+    });
+    let second = benterm.split();
+    benterm.wait_until("the second value", |benterm| {
+        benterm.rows().len() == 2
+            && benterm
+                .rows()
+                .iter()
+                .any(|row| row.pane == second && row.progress == Some(20))
+    });
+    assert!(benterm.drawn("tab-progress-0-20"));
+    assert!(!benterm.drawn("tab-progress-0-60"));
+
+    let pane = ApiPaneId::new(second.get());
+    let text = "x".to_owned();
+    benterm.call(SendText { pane, text }).unwrap();
+    benterm.wait_until("the second program to pass the first", |benterm| {
+        benterm
+            .rows()
+            .iter()
+            .any(|row| row.pane == second && row.progress == Some(90))
+    });
+    assert!(benterm.rows().iter().any(|row| row.pane == first));
+    assert!(benterm.drawn("tab-progress-0-60"));
+    assert!(!benterm.drawn("tab-progress-0-20"));
+}
+
 /// A made-up Claude Code tells its state with OSC 7501 alone, as the
 /// real one does once its query was answered.
 #[gpui::test]

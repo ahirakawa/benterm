@@ -26,13 +26,14 @@ use benterm_config::Role;
 use benterm_core::history_bytes_within;
 use benterm_layout::{PaneId, SplitDirection, TreeShape, WorkspaceColor, WorkspaceList};
 use benterm_session::{
-    Axis, Browser, MAX_SCROLLBACK_BYTES, Node, Session, SessionStore, Split, Tab, Terminal, Ticket,
-    Workspace, new_scrollback_key,
+    Axis, Browser, MAX_SCROLLBACK_BYTES, Node, PaneAgent, Session, SessionStore, Split, Tab,
+    Terminal, Ticket, Workspace, new_scrollback_key,
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Task, Window, WindowHandle};
 
+use crate::agents::RestoredAgent;
 use crate::ipc::Shells;
-use crate::pane_grid::{FirstPane, RestoredPanes, SpawnTerminal, StartedPane, spawn_in};
+use crate::pane_grid::{FirstPane, PaneGrid, RestoredPanes, SpawnTerminal, StartedPane, spawn_in};
 use crate::settings::ConfigFeed;
 use crate::tab_group::TabGroup;
 use crate::terminal_view::TerminalView;
@@ -109,6 +110,10 @@ struct StartedSession {
     folded: Vec<String>,
     /// How the session list ordered its rows.
     order: benterm_session::SessionOrder,
+    /// The agents whose panes and parents' panes were made again.
+    agents: Vec<RestoredAgent>,
+    /// The children that ran behind the window, with their parents' panes.
+    lost: Vec<(PaneId, String)>,
 }
 
 struct StartedWorkspace {
@@ -249,33 +254,23 @@ fn start(
 ) -> io::Result<StartedSession> {
     let mut keys = Vec::new();
     let mut workspaces = Vec::new();
+    // Every pane of the session, at its place, with its new id.
+    let mut placed: Vec<(Option<PaneId>, &Node)> = Vec::new();
     for workspace in &session.workspaces {
         let mut tabs = Vec::new();
         for tab in &workspace.tabs {
             let shape = shape_of(&tab.root);
             let mut panes = RestoredPanes::start_with(shape, tab.focused_pane, |id, node| {
-                let terminal = match node {
-                    Node::Terminal(terminal) => terminal,
-                    Node::Browser(browser) => {
-                        return Ok(StartedPane::Browser(browser.url().map(str::to_owned)));
-                    }
-                    Node::Split(_) => unreachable!("only leaves are panes"),
-                };
-                let started = if let Some(restricted) = &terminal.restricted {
-                    let shells = shells.ok_or_else(|| {
-                        io::Error::other("this window cannot restore a pane without control")
-                    })?;
-                    shells.restore_restricted(id, theme, terminal, restricted, roles)?
-                } else {
-                    let mut started =
-                        spawn_in(spawn, id, theme, terminal.directory(), Default::default())?;
-                    if let Some(conversation) = &terminal.conversation {
-                        started.type_first(conversation.resume_command());
-                    }
-                    started
-                };
-                Ok(StartedPane::Terminal(Box::new(started)))
+                start_leaf(id, node, spawn, theme, shells, roles)
             })?;
+            let mut leaves = Vec::new();
+            leaves_of(&tab.root, &mut leaves);
+            placed.extend(
+                leaves
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, leaf)| (panes.id(index), leaf)),
+            );
             let mut saved = Vec::new();
             keys_of(&tab.root, &mut saved);
             for (index, key) in saved.into_iter().enumerate() {
@@ -300,7 +295,31 @@ fn start(
             selected_tab: workspace.selected_tab,
         });
     }
+    // The file has the places of the parents, as the ids change with
+    // every start.
+    let mut agents = Vec::new();
+    let mut lost = Vec::new();
+    for (pane, leaf) in &placed {
+        let (Some(pane), Node::Terminal(terminal)) = (pane, leaf) else {
+            continue;
+        };
+        if let Some(agent) = &terminal.agent
+            && let Some((Some(parent), Node::Terminal(_))) = placed.get(agent.parent)
+            && parent != pane
+        {
+            agents.push(RestoredAgent {
+                name: agent.name.clone(),
+                pane: *pane,
+                parent: *parent,
+                outlive_parent: agent.outlive_parent,
+            });
+        }
+        let children = terminal.children_behind.iter();
+        lost.extend(children.map(|name| (*pane, name.clone())));
+    }
     Ok(StartedSession {
+        agents,
+        lost,
         keys,
         workspaces,
         selected: session.selected_workspace,
@@ -308,6 +327,92 @@ fn start(
         folded: session.folded_repositories.clone(),
         order: session.session_order,
     })
+}
+
+/// Starts what the saved leaf `node` had in the pane `id`: a browser at
+/// its address, or a terminal in its directory, which takes the
+/// conversation of its agent up again.
+pub(crate) fn start_leaf(
+    id: PaneId,
+    node: &Node,
+    spawn: &SpawnTerminal,
+    theme: &TerminalTheme,
+    shells: Option<&Rc<Shells>>,
+    roles: &[Role],
+) -> io::Result<StartedPane> {
+    let terminal = match node {
+        Node::Terminal(terminal) => terminal,
+        Node::Browser(browser) => {
+            return Ok(StartedPane::Browser(browser.url().map(str::to_owned)));
+        }
+        Node::Split(_) => unreachable!("only leaves are panes"),
+    };
+    let started = if let Some(restricted) = &terminal.restricted {
+        let shells = shells
+            .ok_or_else(|| io::Error::other("this window cannot restore a pane without control"))?;
+        shells.restore_restricted(id, theme, terminal, restricted, roles)?
+    } else {
+        let mut started = spawn_in(spawn, id, theme, terminal.directory(), Default::default())?;
+        if let Some(conversation) = &terminal.conversation {
+            started.type_first(conversation.resume_command());
+        }
+        started
+    };
+    Ok(StartedPane::Terminal(Box::new(started)))
+}
+
+/// The leaf of `pane` of `grid` as the session file has it, without a
+/// scrollback key, and where the pane's shell is. `known` is where the
+/// shell was when it last told, for a shell that does not tell now.
+pub(crate) fn leaf_of(
+    grid: &PaneGrid,
+    pane: PaneId,
+    known: Option<&PathBuf>,
+    cx: &App,
+) -> (Node, Option<PathBuf>) {
+    if let Some(browser) = grid.browser(pane) {
+        // Where the page is now, not where it started.
+        let url = browser.read(cx).url().unwrap_or_default();
+        return (Node::Browser(Browser::at(&url)), None);
+    }
+    let view = grid.terminal(pane).map(|view| view.read(cx));
+    let directory = view
+        .and_then(TerminalView::working_directory)
+        .or_else(|| known.cloned());
+    let mut terminal = Terminal::in_directory(directory.as_deref());
+    terminal.conversation = view.and_then(TerminalView::conversation);
+    terminal.restricted = view.and_then(|view| view.restricted.clone());
+    (Node::Terminal(terminal), directory)
+}
+
+/// The tab with `name` that shows `grid`, as the session file has it.
+/// `leaf` is asked for each pane in tree order.
+pub(crate) fn tab_of(
+    grid: &PaneGrid,
+    name: Option<&str>,
+    leaf: &mut impl FnMut(PaneId) -> Node,
+) -> Tab {
+    let focused = grid.focused();
+    Tab {
+        name: name.map(str::to_owned),
+        focused_pane: grid
+            .panes()
+            .iter()
+            .position(|pane| *pane == focused)
+            .unwrap_or(0),
+        root: node_of(grid.shape(), leaf),
+    }
+}
+
+/// The panes of a saved tab, in tree order.
+fn leaves_of<'a>(node: &'a Node, leaves: &mut Vec<&'a Node>) {
+    match node {
+        Node::Split(split) => {
+            leaves_of(&split.first, leaves);
+            leaves_of(&split.second, leaves);
+        }
+        leaf => leaves.push(leaf),
+    }
 }
 
 /// The scrollback key of each pane of a saved tab, in tree order.
@@ -323,7 +428,7 @@ fn keys_of<'a>(node: &'a Node, keys: &mut Vec<Option<&'a str>>) {
 }
 
 /// The splits of a saved tab, with the saved node at each leaf.
-fn shape_of(node: &Node) -> TreeShape<&Node> {
+pub(crate) fn shape_of(node: &Node) -> TreeShape<&Node> {
     match node {
         Node::Terminal(_) | Node::Browser(_) => TreeShape::Pane(node),
         Node::Split(split) => TreeShape::Split {
@@ -409,6 +514,7 @@ impl BentermWindow {
         let mut root = Self::with_workspaces(workspaces, spawn, feed, window, cx);
         root.sidebar.folded = started.folded.into_iter().map(PathBuf::from).collect();
         root.sessions.order = started.order;
+        root.restore_agents(started.agents, started.lost, window, cx);
         root
     }
 
@@ -426,6 +532,16 @@ impl BentermWindow {
         let known = self.session.as_ref().map(|saver| &saver.directories);
         let kept = self.session.as_ref().map(|saver| &saver.scrollback);
         let mut directories = HashMap::new();
+        // The place of every pane, which the file names a parent by.
+        let mut places = HashMap::new();
+        for workspace in self.workspaces.iter() {
+            let group = workspace.content().tabs.read(cx);
+            for grid in group.tabs().iter().filter_map(|id| group.grid(*id)) {
+                for pane in grid.read(cx).panes() {
+                    places.insert(pane, places.len());
+                }
+            }
+        }
         let mut workspaces = Vec::new();
         for workspace in self.workspaces.iter() {
             let group = workspace.content().tabs.read(cx);
@@ -433,34 +549,27 @@ impl BentermWindow {
             let mut tabs = Vec::new();
             for (id, grid) in ids.iter().filter_map(|id| Some((*id, group.grid(*id)?))) {
                 let grid = grid.read(cx);
-                let root = node_of(grid.shape(), &mut |pane| {
-                    if let Some(browser) = grid.browser(pane) {
-                        // Where the page is now, not where it started.
-                        let url = browser.read(cx).url().unwrap_or_default();
-                        return Node::Browser(Browser::at(&url));
+                tabs.push(tab_of(grid, group.name(id), &mut |pane| {
+                    let (mut node, directory) =
+                        leaf_of(grid, pane, known.and_then(|known| known.get(&pane)), cx);
+                    if let Node::Terminal(terminal) = &mut node {
+                        let key = kept.and_then(|kept| kept.get(&pane));
+                        terminal.scrollback = key.map(|kept| kept.key.clone());
+                        // Only with its parent's pane: without it, the
+                        // agent is restored as a pane like any other.
+                        let agent = self.agents.child_in_tab(pane);
+                        terminal.agent = agent.and_then(|(name, parent, outlive_parent)| {
+                            Some(PaneAgent {
+                                name: name.to_owned(),
+                                parent: *places.get(&parent)?,
+                                outlive_parent,
+                            })
+                        });
+                        terminal.children_behind = self.agents.children_behind(pane);
                     }
-                    let view = grid.terminal(pane).map(|view| view.read(cx));
-                    let directory = view
-                        .and_then(TerminalView::working_directory)
-                        .or_else(|| known?.get(&pane).cloned());
-                    let mut terminal = Terminal::in_directory(directory.as_deref());
-                    terminal.conversation = view.and_then(TerminalView::conversation);
-                    terminal.restricted = view.and_then(|view| view.restricted.clone());
-                    let key = kept.and_then(|kept| kept.get(&pane));
-                    terminal.scrollback = key.map(|kept| kept.key.clone());
                     directories.extend(directory.map(|directory| (pane, directory)));
-                    Node::Terminal(terminal)
-                });
-                let focused = grid.focused();
-                tabs.push(Tab {
-                    name: group.name(id).map(str::to_owned),
-                    focused_pane: grid
-                        .panes()
-                        .iter()
-                        .position(|pane| *pane == focused)
-                        .unwrap_or(0),
-                    root,
-                });
+                    node
+                }));
             }
             let selected = group.selected();
             workspaces.push(Workspace {
@@ -529,6 +638,12 @@ impl BentermWindow {
             }
         }
         gone
+    }
+
+    /// Where the shell of `pane` was when the session was last saved.
+    pub(crate) fn known_directory(&self, pane: PaneId) -> Option<PathBuf> {
+        let saver = self.session.as_ref()?;
+        saver.directories.get(&pane).cloned()
     }
 
     /// The store of the session, if this window saves its session.

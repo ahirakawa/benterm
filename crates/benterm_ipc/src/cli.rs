@@ -20,10 +20,10 @@ use serde_json::Value;
 use crate::client::{Client, ClientError};
 use crate::protocol::{
     AgentActivity, AgentStateChanged, AgentTarget, CloseTask, CreateTask, CreateWorkspace,
-    ErrorCode, KillAgent, ListAgents, ListPanes, ListTasks, Method, OpenBrowser, PaneClosed,
-    PaneId, ReadAgent, ReadAgentHistory, ReadOutput, ReportHook, ReportStatus, ReportToParent,
-    SendKeys, SendText, SendToAgent, ShowAgent, SpawnAgent, SplitDirection, SplitPane,
-    SubscribeAgentState, WaitForAgents, WaitingFor,
+    ErrorCode, KillAgent, ListAgents, ListKeys, ListPanes, ListTasks, Method, OpenBrowser,
+    PaneClosed, PaneId, ReadAgent, ReadAgentHistory, ReadOutput, ReportHook, ReportStatus,
+    ReportToParent, SendKeys, SendText, SendToAgent, ShowAgent, SpawnAgent, SplitDirection,
+    SplitPane, SubscribeAgentState, WaitForAgents, WaitingFor,
 };
 use crate::setup::{self, SetupEnv};
 use crate::socket::{CONTROL_TOKEN_ENV, MAILBOX_DIR_ENV, PANE_ID_ENV, PANE_TOKEN_ENV, SOCKET_ENV};
@@ -42,6 +42,13 @@ commands:
       waiting, done, error or unknown) and its working directory or -.
       With --json, print one JSON object on a line with the fields of
       pane.list: pane, workspace, tab, name, cwd, agent, state and reason.
+  keys [--json]
+      Print a line for each key in effect: the key, as the [keys] of the
+      settings write it, the command it runs, by the name the command
+      palette shows, and in brackets where it works, as PaneGrid for a
+      pane. The [keys] of the settings are in it. With --json, print one
+      JSON object on a line with the fields of keys.list: key, command
+      and context.
   split [--pane ID] [--right | --down]
       Split a pane and print the id of the new pane. Without --pane, split
       the pane this command runs in. The default direction is --right.
@@ -197,6 +204,14 @@ commands:
       --force removes them all the same. Files that git ignores are not
       counted and go with the worktree. A task closed with its worktree
       kept can be closed again with --remove.
+  theme import FILE
+      Print the colors of FILE, a Ghostty theme or an iTerm2 .itermcolors
+      preset, as the [palette] and [colors.terminal] tables of the
+      settings, to be put in the settings file in place of its own. The
+      terminal colors are the theme's; the palette of the rest of the
+      window is made from them. What the file has and the settings cannot
+      hold, or a value that does not read, is named on standard error,
+      and the rest is printed all the same. It does not need the app.
   setup install [--yes] [--bin-dir DIR]
   setup status [--bin-dir DIR]
   setup uninstall [--yes] [--bin-dir DIR]
@@ -227,8 +242,9 @@ the pane first. The same goes for agent send and agent report. agent wait
 gives the app --timeout seconds to start waiting, and --wait on top.
 ";
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 16] = [
     "list",
+    "keys",
     "split",
     "browse",
     "new-workspace",
@@ -241,6 +257,7 @@ const COMMANDS: [&str; 14] = [
     "agent",
     "role",
     "task",
+    "theme",
     "setup",
 ];
 
@@ -1026,6 +1043,23 @@ fn execute(
             }
             Ok(lines)
         }
+        "keys" => {
+            arguments.allow(command, &["--json"], false)?;
+            let list = call(socket()?.call(&ListKeys {}))?;
+            if arguments.has("--json") {
+                return json_lines(&list.keys);
+            }
+            let mut lines = String::new();
+            for key in list.keys {
+                match key.context {
+                    Some(context) => {
+                        lines.push_str(&format!("{} {} ({context})\n", key.key, key.command));
+                    }
+                    None => lines.push_str(&format!("{} {}\n", key.key, key.command)),
+                }
+            }
+            Ok(lines)
+        }
         "read" => {
             arguments.allow(command, &["--pane", "--lines"], false)?;
             let pane = arguments.required_pane(command)?;
@@ -1061,10 +1095,44 @@ fn execute(
         "setup" => Err(usage(
             "setup goes first: benterm setup install|status|uninstall",
         )),
+        "theme" => theme(&arguments, env, stderr),
         unknown => Err(usage(format!(
             "unknown command {unknown:?}; see benterm --help"
         ))),
     }
+}
+
+/// `theme import FILE`: the settings of a theme file, after naming on
+/// standard error what was left out of them. It needs no app.
+fn theme(arguments: &Arguments, env: &CliEnv, stderr: &mut dyn Write) -> Result<String, Failure> {
+    arguments.allow("theme", &[], true)?;
+    let file = match &arguments.words[..] {
+        [command, file] if command == "import" => file,
+        [command] if command == "import" => return Err(usage("theme import needs FILE")),
+        [command, _, extra, ..] if command == "import" => {
+            return Err(usage(format!("unexpected argument {extra:?}")));
+        }
+        [] => return Err(usage("theme needs a subcommand: import")),
+        [unknown, ..] => {
+            return Err(usage(format!(
+                "unknown subcommand {unknown:?} of theme; there is import"
+            )));
+        }
+    };
+    let path = match &env.cwd {
+        Some(cwd) => cwd.join(file),
+        None => PathBuf::from(file),
+    };
+    let fail = |message: String| Failure::Failed(format!("theme import: {file}: {message}"));
+    let text = std::fs::read_to_string(&path).map_err(|err| fail(err.to_string()))?;
+    let name = Path::new(file)
+        .file_stem()
+        .map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
+    let theme = benterm_config::import_theme(&name, &text).map_err(fail)?;
+    for skipped in &theme.skipped {
+        let _ = writeln!(stderr, "benterm: theme import: {file}: {skipped}");
+    }
+    Ok(theme.toml)
 }
 
 /// A line of `events`: the fields of a record of `history` but the key,

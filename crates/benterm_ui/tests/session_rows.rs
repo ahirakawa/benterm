@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use benterm_agent::{AgentState, Plan, PlanItem, PlanStatus, WaitReason};
@@ -13,9 +14,9 @@ use benterm_layout::{PaneId, PaneTree, Size};
 use benterm_report::{Choice, Decision, Report};
 use benterm_ui::checked_reports::{CheckedReport, shown_line, shown_text};
 use benterm_ui::session_rows::{
-    AnswerKey, PLAN_LINES, ReportLine, ReportMark, SessionButton, SessionEntry, SessionOrder,
-    SessionPlace, SessionRow, SessionState, StateTimes, keep_order, ordered_session_rows,
-    session_rows,
+    AnswerKey, PART_LINES, PLAN_LINES, ProgramPart, ReportLine, ReportMark, SessionButton,
+    SessionEntry, SessionOrder, SessionPlace, SessionRow, SessionState, StateTimes, keep_order,
+    ordered_session_rows, session_rows,
 };
 use proptest::prelude::*;
 
@@ -43,6 +44,8 @@ fn entry(pane: PaneId, agent: Option<&'static str>, state: AgentState) -> Sessio
         checked: None,
         stalled: false,
         msg: None,
+        progress: None,
+        parts: Arc::from([]),
         changed: None,
     }
 }
@@ -960,6 +963,54 @@ fn a_row_shows_sanitized_msg_only_when_waiting_or_error() {
         "\u{07}\u{1b}\n\t  ",
     )]);
     assert_eq!(rows[0].msg, None);
+}
+
+fn part(title: &str, progress: Option<u8>, depth: usize) -> ProgramPart {
+    ProgramPart {
+        title: title.to_owned(),
+        progress,
+        depth,
+    }
+}
+
+#[test]
+fn a_row_shows_the_progress_of_its_program_only_while_at_work() {
+    let [working, plain, waiting, failed] = panes(4).try_into().unwrap();
+    let with_progress = |pane, state| SessionEntry {
+        progress: Some(40),
+        ..entry(pane, None, state)
+    };
+    let rows = session_rows(vec![
+        with_progress(working, AgentState::Working),
+        entry(plain, None, AgentState::Working),
+        with_progress(waiting, AgentState::Waiting(WaitReason::Question)),
+        with_progress(failed, AgentState::Error),
+    ]);
+    let progress: Vec<Option<u8>> = rows.iter().map(|row| row.progress).collect();
+    assert_eq!(progress, [Some(40), None, None, None]);
+}
+
+#[test]
+fn a_row_lists_the_parts_of_its_program_and_counts_those_past_the_limit() {
+    let [few, many] = panes(2).try_into().unwrap();
+    let parts = vec![part("Build", Some(30), 0), part("test", None, 0)];
+    let rows = session_rows(vec![
+        SessionEntry {
+            parts: parts.clone().into(),
+            ..entry(few, None, AgentState::Working)
+        },
+        SessionEntry {
+            parts: (0..PART_LINES + 2)
+                .map(|n| part(&format!("n{n}"), None, 0))
+                .collect(),
+            ..entry(many, None, AgentState::Error)
+        },
+    ]);
+    assert_eq!(*rows[0].parts, *parts);
+    assert_eq!(rows[0].shown_parts(), (parts.as_slice(), 0));
+    let (shown, more) = rows[1].shown_parts();
+    assert_eq!((shown.len(), more), (PART_LINES, 2));
+    assert_eq!(shown[0].title, "n0");
 }
 
 /// `seconds` after a time of our own.

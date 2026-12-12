@@ -1,14 +1,18 @@
 //! The agent of one pane: a [`Detector`] fed with the pane's screen and
 //! its hook events, and somebody to tell when what it decides changes.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use benterm_agent::{AgentState, Detector, HookEvent, Plan, PlanTracker, builtin};
-use benterm_core::Row;
+use benterm_core::{ProgramState, Row};
 use benterm_session::{Agent, Conversation};
-use benterm_terminal::{CommandEnd, ForegroundProcess, ProgramRecord};
+use benterm_terminal::{
+    CommandEnd, ForegroundProcess, ProgramPartRecord, ProgramParts, ProgramRecord,
+};
 
 use crate::checked_reports::shown_line;
+use crate::session_rows::ProgramPart;
 
 /// Which agent runs in a pane and what it is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,29 @@ pub(crate) struct AgentWatch {
     /// The `msg` from the terminal's latest root OSC 7501 record, on one
     /// line without control characters.
     program_msg: Option<String>,
+    /// The `progress` of the terminal's latest root OSC 7501 record
+    /// while it says working, with the serial of the record.
+    program_progress: Option<(u64, u8)>,
+    /// The parts of the terminal's program in the order of their ids,
+    /// each with the serial of its record.
+    program_parts: Vec<(u64, ProgramPart)>,
+    /// How many changes of the parts the terminal had made when they
+    /// were last taken.
+    parts_seen: u64,
+    /// The parts were taken since the shown ones were picked from them.
+    parts_taken: bool,
+    /// The highest serial of the records taken.
+    latest_serial: u64,
+    /// The runs of the program the detector had ended when the shown
+    /// progress and parts were last picked.
+    runs_ended: u64,
+    /// Records up to this serial are of a run that is over, and are not
+    /// shown.
+    ended_through: u64,
+    /// The progress as the views show it.
+    shown_progress: Option<u8>,
+    /// The parts as the views show them, which they share.
+    shown_parts: Arc<[ProgramPart]>,
     listener: Option<AgentListener>,
 }
 
@@ -63,6 +90,15 @@ impl AgentWatch {
             ran: None,
             plan: PlanTracker::default(),
             program_msg: None,
+            program_progress: None,
+            program_parts: Vec::new(),
+            parts_seen: 0,
+            parts_taken: false,
+            latest_serial: 0,
+            runs_ended: detector.program_runs_ended(),
+            ended_through: 0,
+            shown_progress: None,
+            shown_parts: Arc::from([]),
             detector,
             listener,
         }
@@ -90,21 +126,105 @@ impl AgentWatch {
         show.then_some(self.program_msg.as_deref()).flatten()
     }
 
+    /// How far the program's work is, in percent, as it told with OSC
+    /// 7501 (`progress`), while the pane is at work. What a run that is
+    /// over told is not shown.
+    pub(crate) fn progress(&self) -> Option<u8> {
+        self.shown_progress
+    }
+
+    /// The parts of the program that told of themselves with OSC 7501
+    /// under an id, in the order of their ids. What a run that is over
+    /// told is not shown.
+    pub(crate) fn parts(&self) -> &Arc<[ProgramPart]> {
+        &self.shown_parts
+    }
+
+    /// Picks the progress and the parts to show from what was taken,
+    /// leaving out what a run that the detector ended told. Returns
+    /// whether either changed.
+    fn pick_shown(&mut self) -> bool {
+        let runs = self.detector.program_runs_ended();
+        let run_ended = runs != self.runs_ended;
+        if run_ended {
+            self.runs_ended = runs;
+            self.ended_through = self.latest_serial;
+        }
+        let current = |serial: u64| serial > self.ended_through;
+        let working = self.detector.state() == AgentState::Working;
+        let progress = self
+            .program_progress
+            .filter(|(serial, _)| working && current(*serial))
+            .map(|(_, percent)| percent);
+        let progress_changed = progress != self.shown_progress;
+        self.shown_progress = progress;
+        if !run_ended && !self.parts_taken {
+            return progress_changed;
+        }
+        self.parts_taken = false;
+        let parts: Vec<ProgramPart> = self
+            .program_parts
+            .iter()
+            .filter(|(serial, _)| current(*serial))
+            .map(|(_, part)| part.clone())
+            .collect();
+        if *self.shown_parts == *parts {
+            return progress_changed;
+        }
+        self.shown_parts = parts.into();
+        true
+    }
+
     /// Looks at the screen. Returns whether the status changed.
     pub(crate) fn observe_rows(&mut self, rows: &[Row], now: Instant) -> bool {
         self.detector.observe_rows(rows, now);
         self.tell()
     }
 
+    /// How many changes of the parts of the program the watch has taken;
+    /// see [`ProgramParts::changes`].
+    pub(crate) fn parts_seen(&self) -> u64 {
+        self.parts_seen
+    }
+
     /// Takes what the terminal holds of what its program told of itself
-    /// with OSC 7501. Returns whether the status or shown `msg` changed.
-    pub(crate) fn observe_program(&mut self, record: Option<ProgramRecord>) -> bool {
+    /// with OSC 7501, and of the parts of its program: `None` for parts
+    /// that are as they were. Returns whether
+    /// the status, the shown `msg`, the progress or the parts changed.
+    pub(crate) fn observe_program(
+        &mut self,
+        record: Option<ProgramRecord>,
+        parts: Option<ProgramParts>,
+    ) -> bool {
         let msg_before = self.msg().map(str::to_owned);
         self.program_msg = record
             .as_ref()
             .and_then(|record| record.status.msg.as_deref())
             .map(shown_line)
             .filter(|msg| !msg.is_empty());
+        self.program_progress = record
+            .as_ref()
+            .filter(|record| record.status.state == ProgramState::Working)
+            .and_then(|record| Some((record.serial, record.status.progress?)));
+        if let Some(record) = &record {
+            self.latest_serial = self.latest_serial.max(record.serial);
+        }
+        // Parts that are as they were are not handed over, and nothing
+        // is done for them.
+        if let Some(parts) = parts {
+            self.parts_seen = parts.changes;
+            self.parts_taken = true;
+            let mut records = parts.parts;
+            // Compared segment by segment, `build/link` comes right after
+            // `build` and before `build-all`.
+            records.sort_unstable_by(|a, b| a.id.split('/').cmp(b.id.split('/')));
+            self.program_parts = records
+                .iter()
+                .map(|record| (record.serial, part_of(record)))
+                .collect();
+            let latest = records.iter().map(|record| record.serial).max();
+            self.latest_serial = self.latest_serial.max(latest.unwrap_or_default());
+        }
         self.detector.observe_program(record.as_ref());
         let msg_changed = self.msg() != msg_before.as_deref();
         self.tell() || msg_changed
@@ -217,8 +337,10 @@ impl AgentWatch {
     }
 
     /// Tells the listener a new status or a short turn that ended in the
-    /// same state. Returns whether the view's observers should be notified.
+    /// same state, and picks the progress and the parts to show. Returns
+    /// whether the view's observers should be notified.
     fn tell(&mut self) -> bool {
+        let shown_changed = self.pick_shown();
         let status = self.status();
         if status.agent.is_some() {
             self.ran = status.agent;
@@ -240,7 +362,7 @@ impl AgentWatch {
                 AgentState::Done | AgentState::Error | AgentState::Waiting(_)
             );
         if same_status && !completed_short_turn {
-            return turn_began;
+            return turn_began || shown_changed;
         }
         self.told = status;
         if let Some(listener) = &mut self.listener {
@@ -255,6 +377,23 @@ impl Drop for AgentWatch {
         if let Some(listener) = &mut self.listener {
             listener(AgentNews::Closed);
         }
+    }
+}
+
+/// A part of the program as the session list shows it: its title on
+/// one line, or else its id.
+fn part_of(record: &ProgramPartRecord) -> ProgramPart {
+    let id = record.id.as_str();
+    let title = record
+        .title
+        .as_deref()
+        .map(shown_line)
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| id.to_owned());
+    ProgramPart {
+        title,
+        progress: record.progress,
+        depth: id.matches('/').count(),
     }
 }
 
@@ -370,13 +509,149 @@ mod tests {
         }
     }
 
+    impl AgentWatch {
+        /// Takes a record of the program itself, with no parts.
+        fn observe_program_root(&mut self, record: Option<ProgramRecord>) -> bool {
+            self.observe_program(record, None)
+        }
+    }
+
+    fn told(
+        serial: u64,
+        state: benterm_core::ProgramState,
+        id: Option<&str>,
+        progress: Option<u8>,
+        title: Option<&str>,
+    ) -> ProgramRecord {
+        let mut told = record(serial, 1, state, None, None);
+        told.status.id = id.map(str::to_owned);
+        told.status.progress = progress;
+        told.status.title = title.map(str::to_owned);
+        told
+    }
+
+    /// The parts as the terminal hands them out after `changes` changes.
+    fn parts_of(changes: u64, records: &[ProgramRecord]) -> ProgramParts {
+        let parts = records
+            .iter()
+            .map(|record| ProgramPartRecord {
+                id: record.status.id.clone().unwrap_or_default(),
+                title: record.status.title.clone(),
+                progress: record.status.progress,
+                serial: record.serial,
+            })
+            .collect();
+        ProgramParts { changes, parts }
+    }
+
+    /// Claude Code told how far it is, and a part of it, and Codex took
+    /// the pane with no prompt in between: the terminal still holds what
+    /// Claude Code told, which the detector no longer counts.
+    #[test]
+    fn what_the_run_before_told_goes_when_another_agent_takes_the_pane() {
+        use benterm_core::ProgramState::Working;
+
+        let mut watch = AgentWatch::new(None);
+        let now = Instant::now();
+        watch.observe_front(front(100, "claude"));
+        let root = Some(told(1, Working, None, Some(72), None));
+        let old_job = told(2, Working, Some("old_job"), Some(10), None);
+        watch.observe_program(root.clone(), Some(parts_of(1, &[old_job])));
+        watch.observe_front(front(100, "claude"));
+        assert_eq!(watch.progress(), Some(72));
+        assert_eq!(watch.parts().len(), 1);
+
+        watch.observe_front(front(200, "codex"));
+        watch.observe_program(root.clone(), None);
+        watch.observe_hook(&hook("codex", "UserPromptSubmit", "b"), now);
+        watch.observe_program(root, None);
+        assert_eq!(
+            watch.status(),
+            AgentStatus {
+                agent: Some("codex"),
+                state: AgentState::Working,
+            }
+        );
+        assert_eq!(watch.progress(), None);
+        assert!(watch.parts().is_empty());
+
+        // What the new run tells shows, beside what is left of the old.
+        let new_job = told(4, Working, Some("new_job"), Some(5), None);
+        let old_job = told(2, Working, Some("old_job"), Some(10), None);
+        let root = Some(told(3, Working, None, Some(5), None));
+        watch.observe_program(root, Some(parts_of(2, &[old_job, new_job])));
+        assert_eq!(watch.progress(), Some(5));
+        let titles: Vec<&str> = watch
+            .parts()
+            .iter()
+            .map(|part| part.title.as_str())
+            .collect();
+        assert_eq!(titles, ["new_job"]);
+    }
+
+    #[test]
+    fn the_progress_of_the_program_shows_while_it_works_and_changes_with_each_value() {
+        use benterm_core::ProgramState::{Blocked, Working};
+
+        let mut watch = AgentWatch::new(None);
+        assert!(watch.observe_program_root(Some(told(1, Working, None, Some(40), None))));
+        assert_eq!(watch.progress(), Some(40));
+        // The same value told again changes nothing.
+        assert!(!watch.observe_program_root(Some(told(2, Working, None, Some(40), None))));
+        assert!(watch.observe_program_root(Some(told(3, Working, None, Some(70), None))));
+        assert_eq!(watch.progress(), Some(70));
+        // Working without a value shows none.
+        assert!(watch.observe_program_root(Some(told(4, Working, None, None, None))));
+        assert_eq!(watch.progress(), None);
+        // A wait is no work, whatever it tells.
+        watch.observe_program_root(Some(told(5, Blocked, None, Some(50), None)));
+        assert_eq!(watch.progress(), None);
+    }
+
+    #[test]
+    fn the_parts_of_the_program_are_its_records_under_an_id_with_their_titles() {
+        use benterm_core::ProgramState::{Done, Working};
+
+        let mut watch = AgentWatch::new(None);
+        // In no order, as the terminal hands them out.
+        let parts = parts_of(
+            1,
+            &[
+                told(4, Done, Some("test"), None, Some("   ")),
+                told(2, Working, Some("build"), Some(30), Some("Build\ncrates")),
+                told(3, Working, Some("build/link"), None, None),
+            ],
+        );
+        let root = Some(told(1, Working, None, None, None));
+        assert!(watch.observe_program(root.clone(), Some(parts.clone())));
+        assert_eq!(watch.parts_seen(), 1);
+        let part = |title: &str, progress, depth| ProgramPart {
+            title: title.to_owned(),
+            progress,
+            depth,
+        };
+        assert_eq!(
+            **watch.parts(),
+            [
+                part("Build crates", Some(30), 0),
+                part("build/link", None, 1),
+                part("test", None, 0),
+            ]
+        );
+        assert!(!watch.observe_program(root.clone(), Some(parts)));
+        assert!(!watch.observe_program(root.clone(), None));
+        assert_eq!(watch.parts().len(), 3);
+        assert!(watch.observe_program(root, Some(parts_of(2, &[]))));
+        assert!(watch.parts().is_empty());
+    }
+
     #[test]
     fn program_msg_shows_only_when_waiting_or_error_and_strips_control_chars() {
         use benterm_core::{BlockKind, ProgramState};
 
         let mut watch = AgentWatch::new(None);
         // Waiting with msg.
-        assert!(watch.observe_program(Some(record(
+        assert!(watch.observe_program_root(Some(record(
             1,
             0,
             ProgramState::Blocked,
@@ -386,7 +661,7 @@ mod tests {
         assert_eq!(watch.msg(), Some("Allow Bash: cargo test"));
 
         // Working clears msg even if the record carries one.
-        assert!(watch.observe_program(Some(record(
+        assert!(watch.observe_program_root(Some(record(
             2,
             1,
             ProgramState::Working,
@@ -397,7 +672,7 @@ mod tests {
         assert_eq!(watch.msg(), None);
 
         // Done and Idle do not show msg.
-        assert!(watch.observe_program(Some(record(
+        assert!(watch.observe_program_root(Some(record(
             3,
             1,
             ProgramState::Done,
@@ -406,7 +681,7 @@ mod tests {
         ))));
         assert_eq!(watch.msg(), None);
 
-        assert!(!watch.observe_program(Some(record(
+        assert!(!watch.observe_program_root(Some(record(
             4,
             1,
             ProgramState::Idle,
@@ -416,7 +691,7 @@ mod tests {
         assert_eq!(watch.msg(), None);
 
         // Error shows msg, stripping control characters and collapsing whitespace.
-        assert!(watch.observe_program(Some(record(
+        assert!(watch.observe_program_root(Some(record(
             5,
             1,
             ProgramState::Error,
@@ -427,7 +702,7 @@ mod tests {
         assert_eq!(watch.msg(), Some("API[31m error: limit reached"));
 
         // Clearing the record clears msg.
-        assert!(watch.observe_program(None));
+        assert!(watch.observe_program_root(None));
         assert_eq!(watch.msg(), None);
     }
 
@@ -446,12 +721,12 @@ mod tests {
         news.borrow_mut().clear();
 
         // First turn completes and lands in Done.
-        assert!(watch.observe_program(Some(record(1, 1, ProgramState::Done, None, None))));
+        assert!(watch.observe_program_root(Some(record(1, 1, ProgramState::Done, None, None))));
         assert_eq!(news.borrow().len(), 1);
         news.borrow_mut().clear();
 
         // Another turn starts and finishes in Done between two observations (work increments).
-        assert!(watch.observe_program(Some(record(2, 2, ProgramState::Done, None, None))));
+        assert!(watch.observe_program_root(Some(record(2, 2, ProgramState::Done, None, None))));
         assert_eq!(
             news.borrow().as_slice(),
             &[AgentNews::Changed(watch.status())],

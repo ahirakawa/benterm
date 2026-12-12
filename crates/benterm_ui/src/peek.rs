@@ -485,9 +485,23 @@ impl BentermWindow {
         } else {
             crate::titlebar::window_drag_area(bar, |this: &mut Self| &mut this.window_drag, cx)
         };
-        // The terminal has the whole of the room under the bar, and is
-        // fitted to it as a pane is to its place.
-        let terminal = div().size_full().child(view);
+        // The terminal has the room under the bar, as far in from its
+        // edges as in a pane that has the pane area to itself, and is
+        // fitted to it as a pane is to its place: it has the size it has
+        // in such a pane.
+        let insets = crate::pane_grid::lone_pane_insets(&theme.panes);
+        let terminal = div()
+            .size_full()
+            .pt(insets.top)
+            .pr(insets.right)
+            .pb(insets.bottom)
+            .pl(insets.left)
+            .child(
+                div()
+                    .debug_selector(|| "peek-terminal".into())
+                    .size_full()
+                    .child(view),
+            );
         // What is under the peek takes no click and no scroll. The
         // panes take a press wherever it is in their place, so it is
         // stopped here, after the terminal of the peek had it.

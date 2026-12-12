@@ -181,6 +181,10 @@ impl Scanner {
         self.watch.synchronized_update
     }
 
+    pub(crate) fn screen_switches(&self) -> u64 {
+        self.watch.screen_switches
+    }
+
     /// Reads `bytes` up to the end of the first sequence that needs the
     /// caller, or all of them if there is none. Returns how many bytes were
     /// read and why the read stopped early.
@@ -231,6 +235,7 @@ struct Watch {
     /// counts them.
     depth: [usize; 2],
     alternate_screen: bool,
+    screen_switches: u64,
     /// Whether DEC private mode 2026 (synchronized update) is currently on.
     synchronized_update: bool,
     /// What a sequence asks for once its ST is whole. The parser hands
@@ -244,6 +249,13 @@ struct Watch {
 }
 
 impl Watch {
+    fn set_alternate_screen(&mut self, active: bool) {
+        if self.alternate_screen != active {
+            self.alternate_screen = active;
+            self.screen_switches += 1;
+        }
+    }
+
     fn depth(&mut self) -> &mut usize {
         &mut self.depth[usize::from(self.alternate_screen)]
     }
@@ -321,7 +333,7 @@ impl Perform for Watch {
                 let mut alt_changed = false;
                 for param in params.iter() {
                     if param[0] == 1049 {
-                        self.alternate_screen = set;
+                        self.set_alternate_screen(set);
                     }
                     if param[0] == 2026 {
                         self.synchronized_update = set;
@@ -366,7 +378,7 @@ impl Perform for Watch {
         // programs told of themselves.
         if byte == b'c' && intermediates.is_empty() {
             self.depth = [0, 0];
-            self.alternate_screen = false;
+            self.set_alternate_screen(false);
             self.synchronized_update = false;
             self.stop = Some(Stop::FullReset);
         }

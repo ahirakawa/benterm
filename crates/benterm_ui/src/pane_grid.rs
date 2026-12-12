@@ -11,22 +11,28 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use benterm_layout::{
-    Direction, LayoutError, PaneBorder, PaneId, PaneTree, Size as TabSize, SplitDirection,
-    TreeShape,
+    Direction, LayoutError, PaneBorder, PaneId, PanePlace, PaneTree, Size as TabSize,
+    SplitDirection, TreeShape,
 };
 use benterm_terminal::{Notification, WindowSize};
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyView, App, AppContext, AvailableSpace, BorderStyle, Bounds, ContentMask, Context,
-    CursorStyle, DispatchPhase, Element, ElementId, Entity, EventEmitter, FocusHandle,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, Style, Styled, Subscription, Window, actions, div, fill, outline, point,
-    px, relative, size,
+    AnyElement, AnyView, App, AppContext, AvailableSpace, BorderStyle, Bounds, ContentMask,
+    Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Edges, Element, ElementId, Entity,
+    EntityId, EventEmitter, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Style, Styled, Subscription, Window, actions, div,
+    fill, outline, point, px, relative, size,
 };
 
 use crate::browser::{BrowserError, BrowserEvent, BrowserView, OpenBrowser};
+use crate::design::{PANE_DROP_ALPHA, PANE_GAP};
+use crate::icons;
+use crate::program_icon::ProgramIcon;
 use crate::terminal_view::{StartedTerminal, TerminalEvent, TerminalView, hsla};
-use crate::theme::{PaneTheme, TerminalTheme, Theme};
+use crate::theme::{PaneTheme, RADIUS_CARD, RADIUS_CONTROL, TerminalTheme, Theme, small_text};
+use crate::tooltip::Tooltip;
 
 actions!(
     pane,
@@ -44,6 +50,8 @@ actions!(
         ResizeUp,
         ResizeDown,
         ToggleZoom,
+        /// Gives the panes of the tab equal sizes.
+        EqualizePanes,
     ]
 );
 
@@ -68,6 +76,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-up", ResizeUp, context),
         KeyBinding::new("ctrl-cmd-down", ResizeDown, context),
         KeyBinding::new("cmd-shift-enter", ToggleZoom, context),
+        KeyBinding::new("ctrl-cmd-=", EqualizePanes, context),
         // Not a key of Ghostty, which has no browser: the key that moves
         // to the address, with shift.
         KeyBinding::new("cmd-shift-l", OpenBrowser, context),
@@ -75,14 +84,18 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// No pane is made smaller than this, in pixels: a few cells inside the
-/// terminal's padding.
-const MIN_PANE: TabSize = TabSize::new(80, 48);
+/// terminal's padding, inside the frame and below the header.
+const MIN_PANE: TabSize = TabSize::new(88, 88);
 
 /// How thick the drawn lines are.
 const LINE: Pixels = px(1.);
 
-/// How far on each side of a border the mouse can grab it.
-pub(crate) const GRAB: Pixels = px(3.);
+/// How far on each side of a border the mouse can grab it: the whole gap
+/// between the frames of the panes beside it.
+pub(crate) const GRAB: Pixels = px(PANE_GAP / 2.);
+
+/// The corners of the frame of a pane.
+const RADIUS: Pixels = px(RADIUS_CARD);
 
 /// Starts the terminal of a new pane, given the id the pane has in its
 /// tree, so the program can be told which pane it runs in, the directory
@@ -283,15 +296,20 @@ pub(crate) enum SplitError {
 }
 
 /// What a grid tells the tab it is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PaneGridEvent {
     /// The focused pane, or its title, changed.
     TitleChanged,
     /// The program of a pane asked for a notification.
     Notified(PaneId, Notification),
     /// The last pane was closed, so the tab has nothing left to show. The
-    /// grid still holds that pane until the grid is dropped.
-    Emptied,
+    /// grid still holds that pane until the grid is dropped. `keep` is
+    /// whether the user closed it, so that it can be opened again.
+    Emptied { keep: bool },
+    /// The user closed a pane that was not the last, which was at the
+    /// place. The grid holds what it showed for
+    /// [`PaneGrid::take_closed`] to take, in the same update.
+    PaneClosed(PaneId, PanePlace),
     /// A right click on a pane asked for its menu at this point in the
     /// window.
     MenuRequested(PaneId, Point<Pixels>),
@@ -307,8 +325,91 @@ pub enum PaneGridEvent {
     StartupFailed(PaneId, crate::toast::StartupFailure),
 }
 
+/// What the header of a pane says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneHeader {
+    /// The program in front of the terminal, or `browser`.
+    pub name: String,
+    /// The directory of that program, with the home directory as `~`, or
+    /// the page of the browser.
+    pub detail: Option<String>,
+}
+
+/// Where the parts of a pane are drawn, in window coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PaneParts {
+    /// The rounded frame around the pane.
+    pub(crate) frame: Bounds<Pixels>,
+    /// The header row at the top of the frame, when panes have one.
+    pub(crate) header: Option<Bounds<Pixels>>,
+    /// Where the terminal or the browser of the pane is drawn.
+    pub(crate) content: Bounds<Pixels>,
+}
+
+/// Where the parts of a pane go in `place`, the place the tree gives it,
+/// with a header `header` high if panes have one.
+///
+/// The frame leaves half the gap to each side. The content is inside the
+/// frame's line, and as far from the frame's top and bottom as its
+/// corners are round: a terminal paints its background to the corners of
+/// its place, which would show outside a round corner. The grid paints
+/// the frame's background there instead. With a header, the header has
+/// the round corners at the top.
+pub(crate) fn pane_place(place: Bounds<Pixels>, header: Option<Pixels>) -> PaneParts {
+    let frame = Bounds::from_corners(
+        place.origin + point(GRAB, GRAB),
+        place.bottom_right() - point(GRAB, GRAB),
+    );
+    let header = header.map(|height| {
+        Bounds::new(
+            frame.origin,
+            size(frame.size.width, height.min(frame.size.height)),
+        )
+    });
+    let top = header.map_or(frame.top() + RADIUS, |header| header.bottom());
+    let bottom = (frame.bottom() - RADIUS).max(top);
+    let content = Bounds::from_corners(
+        point(frame.left() + LINE, top),
+        point((frame.right() - LINE).max(frame.left() + LINE), bottom),
+    );
+    PaneParts {
+        frame,
+        header,
+        content,
+    }
+}
+
+/// How high the header of a pane drawn with `theme` is, `None` when panes
+/// have no header.
+fn header_height(theme: &PaneTheme) -> Option<Pixels> {
+    theme
+        .header
+        .then(|| px(crate::design::pane_header_height(theme.font_size)))
+}
+
+/// `text` as the header of a pane shows it: each control character, such
+/// as a newline or an escape a directory or a page title may hold, as a
+/// space. The header has room for one line, and shows what is named on
+/// the terminal's side as text.
+pub(crate) fn header_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// What a directory is shown by in the header of a pane: the path, with
+/// the home directory `home` as `~`.
+fn header_directory(directory: &Path, home: Option<&Path>) -> String {
+    let shown = match home.and_then(|home| directory.strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => directory.display().to_string(),
+    };
+    header_text(&shown)
+}
+
 /// What a pane shows.
-enum Content {
+pub(crate) enum Content {
     Terminal(Entity<TerminalView>),
     Browser(Entity<BrowserView>),
 }
@@ -362,8 +463,12 @@ pub struct PaneGrid {
     bounds: Bounds<Pixels>,
     /// The border being dragged, named by the pane and side that move it.
     drag: Option<(PaneId, Direction)>,
+    /// Where the pane dragged by its header goes if it is let go now.
+    drop: Option<(PaneId, Direction)>,
     /// The panes that need the user, outlined in the attention color.
     marked: HashSet<PaneId>,
+    /// What the panes the user closed showed, until the window takes it.
+    closed: Vec<(PaneId, Content)>,
 }
 
 impl PaneGrid {
@@ -385,7 +490,9 @@ impl PaneGrid {
             theme,
             bounds: Bounds::default(),
             drag: None,
+            drop: None,
             marked: HashSet::new(),
+            closed: Vec::new(),
         };
         grid.add_pane(grid.tree.focused(), started, window, cx);
         grid
@@ -423,7 +530,9 @@ impl PaneGrid {
             theme,
             bounds: Bounds::default(),
             drag: None,
+            drop: None,
             marked: HashSet::new(),
+            closed: Vec::new(),
         }
     }
 
@@ -438,7 +547,20 @@ impl PaneGrid {
     }
 
     pub(crate) fn close_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(id, window, cx);
+        self.close(id, true, window, cx);
+    }
+
+    /// Takes what the pane `id`, which the user closed, showed. Dropped
+    /// in the update that takes it, it ends the pane's program.
+    pub(crate) fn take_closed(&mut self, id: PaneId) -> Option<Content> {
+        let at = self.closed.iter().position(|(pane, _)| *pane == id)?;
+        Some(self.closed.remove(at).1)
+    }
+
+    /// Closes a pane as [`close_pane`](Self::close_pane) does, for a
+    /// program that ends it, and does not keep it to open again.
+    pub(crate) fn end_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(id, false, window, cx);
     }
 
     /// A grid with the splits and the terminals of `panes`. `spawn`
@@ -459,7 +581,9 @@ impl PaneGrid {
             theme,
             bounds: Bounds::default(),
             drag: None,
+            drop: None,
             marked: HashSet::new(),
+            closed: Vec::new(),
         };
         for (id, started) in started {
             match started {
@@ -487,6 +611,12 @@ impl PaneGrid {
     /// The pane currently zoomed to fill the tab, if any.
     pub fn zoomed(&self) -> Option<PaneId> {
         self.tree.zoomed()
+    }
+
+    /// The pane and the side of it that a pane dragged by its header
+    /// goes to if it is let go now, shown on the screen.
+    pub fn drop_target(&self) -> Option<(PaneId, Direction)> {
+        self.drop
     }
 
     pub fn needs_attention(&self, id: PaneId) -> bool {
@@ -521,10 +651,83 @@ impl PaneGrid {
         self.panes.get(&id).and_then(Pane::browser)
     }
 
-    /// Where each pane was put in the last frame, in window coordinates, in
-    /// the order of [`panes`](Self::panes).
+    /// Where the terminal or the browser of each pane was put in the last
+    /// frame, in window coordinates, in the order of [`panes`](Self::panes):
+    /// inside its frame and below its header.
     pub fn pane_bounds(&self) -> Vec<(PaneId, Bounds<Pixels>)> {
-        pane_bounds(&self.tree, self.bounds)
+        self.places()
+            .into_iter()
+            .map(|(id, place)| (id, place.content))
+            .collect()
+    }
+
+    fn places(&self) -> Vec<(PaneId, PaneParts)> {
+        pane_places(&self.tree, self.bounds, header_height(&self.theme.panes))
+    }
+
+    /// Where the frame of each pane was drawn in the last frame, in window
+    /// coordinates, in the order of [`panes`](Self::panes). The frames
+    /// are [`PANE_GAP`](crate::design::PANE_GAP) apart.
+    pub fn pane_frames(&self) -> Vec<(PaneId, Bounds<Pixels>)> {
+        self.places()
+            .into_iter()
+            .map(|(id, place)| (id, place.frame))
+            .collect()
+    }
+
+    /// The panes drawn dimmed, in the order of [`panes`](Self::panes):
+    /// every pane on view but the focused one, when more than one is on
+    /// view and the theme dims at all. A pane the peek shows is not on
+    /// view here, and nor are the others while one is zoomed.
+    pub fn dimmed_panes(&self) -> Vec<PaneId> {
+        if self.theme.panes.unfocused_dim <= 0. {
+            return Vec::new();
+        }
+        let shown: Vec<_> = match self.tree.zoomed() {
+            Some(zoomed) => vec![zoomed],
+            None => self.tree.panes(),
+        }
+        .into_iter()
+        .filter(|id| Some(*id) != self.hidden)
+        .collect();
+        if shown.len() < 2 {
+            return Vec::new();
+        }
+        let focused = self.tree.focused();
+        shown.into_iter().filter(|id| *id != focused).collect()
+    }
+
+    /// The icon of the program in front of pane `id`; a browser has the
+    /// icon of any other program.
+    pub fn program_icon(&self, id: PaneId, cx: &App) -> Option<ProgramIcon> {
+        Some(match &self.panes.get(&id)?.content {
+            Content::Terminal(view) => {
+                let view = view.read(cx);
+                ProgramIcon::of(view.agent_status().agent, view.program_in_front())
+            }
+            Content::Browser(_) => ProgramIcon::Other,
+        })
+    }
+
+    /// What the header of pane `id` says, whether or not headers are shown.
+    /// A terminal whose program in front has not been read yet has none.
+    pub fn header(&self, id: PaneId, cx: &App) -> Option<PaneHeader> {
+        match &self.panes.get(&id)?.content {
+            Content::Terminal(view) => {
+                let view = view.read(cx);
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                Some(PaneHeader {
+                    name: view.program_in_front()?.to_owned(),
+                    detail: view
+                        .directory_in_front()
+                        .map(|directory| header_directory(directory, home.as_deref())),
+                })
+            }
+            Content::Browser(view) => Some(PaneHeader {
+                name: "browser".to_owned(),
+                detail: Some(header_text(&view.read(cx).title())),
+            }),
+        }
     }
 
     /// The theme the grid draws its lines with and starts new panes with.
@@ -611,7 +814,7 @@ impl PaneGrid {
             BrowserEvent::TitleChanged => {}
             // The page was clicked, which the window does not see.
             BrowserEvent::TookKeyboard => self.focus(id, window, cx),
-            BrowserEvent::CloseRequested => self.close(id, window, cx),
+            BrowserEvent::CloseRequested => self.close(id, true, window, cx),
         }
     }
 
@@ -639,7 +842,7 @@ impl PaneGrid {
                 if let Some(failure) = failure {
                     cx.emit(PaneGridEvent::StartupFailed(id, failure));
                 }
-                self.close(id, window, cx);
+                self.close(id, false, window, cx);
             }
             TerminalEvent::CommandFinished(_) | TerminalEvent::GaveWayToShell => {}
             TerminalEvent::OpenUrl(url) => cx.emit(PaneGridEvent::OpenUrl(id, url)),
@@ -714,7 +917,7 @@ impl PaneGrid {
     /// Closes the focused pane and ends its program. Closing the last pane
     /// empties the grid.
     pub fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close(self.tree.focused(), window, cx);
+        self.close(self.tree.focused(), true, window, cx);
     }
 
     /// Makes `id` the focused pane and gives it the keyboard.
@@ -891,6 +1094,32 @@ impl PaneGrid {
         cx.notify();
     }
 
+    /// Opens a pane where a closed one was, with what `start` starts in
+    /// it, and gives it the keyboard. `start` is given the id of the new
+    /// pane and what starts the grid's terminals.
+    pub(crate) fn reopen_pane(
+        &mut self,
+        place: &PanePlace,
+        start: impl FnOnce(PaneId, &SpawnTerminal, &TerminalTheme) -> io::Result<StartedPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, SplitError> {
+        self.go_by(crate::pane_area::pane_area(window, cx).unwrap_or_default());
+        let tab = self.tab_size();
+        let new = self.tree.reopen(place, tab).map_err(SplitError::Layout)?;
+        match start(new, &self.spawn, &self.theme.terminal) {
+            Ok(StartedPane::Terminal(started)) => self.add_pane(new, *started, window, cx),
+            Ok(StartedPane::Browser(url)) => self.add_browser(new, url.as_deref(), window, cx),
+            Err(error) => {
+                let _ = self.tree.close(new, tab);
+                return Err(SplitError::Spawn(error));
+            }
+        }
+        self.fit_panes(cx);
+        self.focus_terminal(window, cx);
+        Ok(new)
+    }
+
     /// Lays the grid out where the window shows its grids, `shown`, as of
     /// the last frame, before the grid changes its panes. Without a frame
     /// the grid keeps the place it has.
@@ -944,25 +1173,42 @@ impl PaneGrid {
         }
     }
 
+    /// Gives the panes equal sizes. While a pane is zoomed, the splits
+    /// it hides are evened for when it is unzoomed.
+    fn equalize(&mut self, cx: &mut Context<Self>) {
+        self.tree.equalize();
+        self.fit_panes(cx);
+        cx.notify();
+    }
+
     /// Closes a pane. The last pane is not taken out; the grid tells its
     /// tab that it is empty instead.
     ///
     /// The panes left are laid out as a split lays them out: where the
     /// window shows its grids now, and their terminals are told their new
     /// sizes, as no frame will for a grid that is not on view.
-    fn close(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// With `keep`, as when the user closes the pane, the grid tells its
+    /// tab what the pane was, to open it again.
+    fn close(&mut self, id: PaneId, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.tree.panes() == [id] {
-            cx.emit(PaneGridEvent::Emptied);
+            cx.emit(PaneGridEvent::Emptied { keep });
             return;
         }
         let was_focused = self.tree.focused() == id;
         // A grid in a tab that is not shown leaves the keyboard alone.
         let had_focus = self.has_focus(window, cx);
         self.go_by(crate::pane_area::pane_area(window, cx).unwrap_or_default());
-        if self.tree.close(id, self.tab_size()).is_err() {
+        let Ok(place) = self.tree.close_with_place(id, self.tab_size()) else {
             return;
+        };
+        let closed = self.panes.remove(&id);
+        if keep && let Some(closed) = closed {
+            // Not in the event: an entity in an event is let go only
+            // in the next update, and with it the program.
+            self.closed.push((id, closed.content));
+            cx.emit(PaneGridEvent::PaneClosed(id, place));
         }
-        self.panes.remove(&id);
         self.marked.remove(&id);
         self.fit_panes(cx);
         if self.drag.is_some_and(|(pane, _)| pane == id) {
@@ -1032,6 +1278,136 @@ impl PaneGrid {
         let first = ((pos / extent) * 100.).round().clamp(1., 99.) as u32;
         Some(format!("{first}% | {}%", 100 - first))
     }
+
+    /// Where pane `dragged` goes if it is let go at `position`, in window
+    /// coordinates: the pane whose frame is there, and the side of that
+    /// frame nearest to `position`. Nowhere over the dragged pane itself,
+    /// over a gap or outside the grid.
+    fn drop_target_at(
+        &self,
+        dragged: PaneId,
+        position: Point<Pixels>,
+    ) -> Option<(PaneId, Direction)> {
+        let (id, frame) = self
+            .pane_frames()
+            .into_iter()
+            .filter(|(id, _)| Some(*id) != self.hidden)
+            .find(|(_, frame)| frame.contains(&position))?;
+        (id != dragged).then(|| (id, drop_side(frame, position)))
+    }
+
+    /// Shows where the pane of `dragged` goes if it is let go at
+    /// `position`.
+    fn drag_pane_over(
+        &mut self,
+        dragged: &DraggedPane,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (dragged.grid == cx.entity_id())
+            .then(|| self.drop_target_at(dragged.pane, position))
+            .flatten();
+        if target != self.drop {
+            self.drop = target;
+            cx.notify();
+        }
+    }
+
+    /// Moves the pane of `dragged`, let go at `position`, to where it was
+    /// shown to go, and gives it the keyboard.
+    fn drop_pane(
+        &mut self,
+        dragged: &DraggedPane,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop = None;
+        cx.notify();
+        if dragged.grid != cx.entity_id() {
+            return;
+        }
+        let Some((target, side)) = self.drop_target_at(dragged.pane, position) else {
+            return;
+        };
+        let tab = self.tab_size();
+        if self.tree.move_pane(dragged.pane, target, side, tab).is_ok() {
+            self.fit_panes(cx);
+            self.focus_terminal(window, cx);
+        }
+    }
+}
+
+/// The side of `frame` nearest to `position`, measured as a share of the
+/// frame's width or height so that a long pane has sides as easy to hit
+/// as a wide one.
+fn drop_side(frame: Bounds<Pixels>, position: Point<Pixels>) -> Direction {
+    let share = |from: Pixels, length: Pixels| {
+        if length > px(0.) {
+            f32::from(from) / f32::from(length)
+        } else {
+            0.5
+        }
+    };
+    let x = share(position.x - frame.left(), frame.size.width);
+    let y = share(position.y - frame.top(), frame.size.height);
+    [
+        (x, Direction::Left),
+        (1. - x, Direction::Right),
+        (y, Direction::Up),
+        (1. - y, Direction::Down),
+    ]
+    .into_iter()
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .map_or(Direction::Left, |(_, side)| side)
+}
+
+/// The half of `frame` on `side`: where a pane dropped there goes.
+fn drop_half(frame: Bounds<Pixels>, side: Direction) -> Bounds<Pixels> {
+    let half = size(frame.size.width / 2., frame.size.height / 2.);
+    match side {
+        Direction::Left => Bounds::new(frame.origin, size(half.width, frame.size.height)),
+        Direction::Right => Bounds::new(
+            point(frame.left() + half.width, frame.top()),
+            size(frame.size.width - half.width, frame.size.height),
+        ),
+        Direction::Up => Bounds::new(frame.origin, size(frame.size.width, half.height)),
+        Direction::Down => Bounds::new(
+            point(frame.left(), frame.top() + half.height),
+            size(frame.size.width, frame.size.height - half.height),
+        ),
+    }
+}
+
+/// A pane being dragged by its header, and how it looks under the mouse:
+/// the name its header shows.
+#[derive(Clone)]
+struct DraggedPane {
+    /// The grid the pane is in. Only that grid takes it.
+    grid: EntityId,
+    pane: PaneId,
+    label: String,
+    theme: PaneTheme,
+}
+
+impl Render for DraggedPane {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        div()
+            .flex()
+            .items_center()
+            .h(px(crate::design::pane_header_height(theme.font_size)))
+            .px(px(10.))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(hsla(theme.header_background))
+            .border_1()
+            .border_color(hsla(theme.focus_outline))
+            .text_color(hsla(theme.header_text))
+            .font_family(theme.font_family.clone())
+            .text_size(px(small_text(theme.font_size)))
+            .opacity(0.9)
+            .child(self.label.clone())
+    }
 }
 
 /// Snaps a dragged border position to 33%, 50%, or 67% of `extent` when within 8px.
@@ -1056,7 +1432,9 @@ fn tab_size(bounds: Bounds<Pixels>) -> TabSize {
     TabSize::new(whole(bounds.size.width), whole(bounds.size.height))
 }
 
-fn pane_bounds(tree: &PaneTree, bounds: Bounds<Pixels>) -> Vec<(PaneId, Bounds<Pixels>)> {
+/// The place the tree gives each pane when the grid is laid out in
+/// `bounds`, in whole pixels.
+fn tree_places(tree: &PaneTree, bounds: Bounds<Pixels>) -> Vec<(PaneId, Bounds<Pixels>)> {
     tree.layout(tab_size(bounds))
         .into_iter()
         .map(|(id, rect)| {
@@ -1069,35 +1447,245 @@ fn pane_bounds(tree: &PaneTree, bounds: Bounds<Pixels>) -> Vec<(PaneId, Bounds<P
         .collect()
 }
 
-/// Where a grid with one pane puts it when the grid is laid out in
-/// `area`: the place of the first pane of a tab, and of a terminal that
-/// has the pane area to itself. The area goes through the tree as in a
-/// frame, which lays the panes out in whole pixels.
-pub(crate) fn lone_pane_bounds(area: Bounds<Pixels>) -> Bounds<Pixels> {
-    pane_bounds(&PaneTree::new(MIN_PANE), area)
-        .first()
-        .map_or(area, |(_, place)| *place)
+/// Where the parts of each pane go when the grid is laid out in `bounds`
+/// with headers `header` high.
+fn pane_places(
+    tree: &PaneTree,
+    bounds: Bounds<Pixels>,
+    header: Option<Pixels>,
+) -> Vec<(PaneId, PaneParts)> {
+    tree_places(tree, bounds)
+        .into_iter()
+        .map(|(id, place)| (id, pane_place(place, header)))
+        .collect()
 }
 
-/// The line a border is drawn as, and the area that grabs it.
-fn border_bounds(border: &PaneBorder, origin: Point<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
+/// Where a grid with one pane drawn with `theme` puts its terminal when
+/// the grid is laid out in `area`: the place of the terminal of the first
+/// pane of a tab, and of a terminal that has the pane area to itself. The
+/// area goes through the tree as in a frame, which lays the panes out in
+/// whole pixels.
+pub(crate) fn lone_pane_bounds(area: Bounds<Pixels>, theme: &PaneTheme) -> Bounds<Pixels> {
+    pane_places(&PaneTree::new(MIN_PANE), area, header_height(theme))
+        .first()
+        .map_or(area, |(_, place)| place.content)
+}
+
+/// How far the terminal of a pane that has the pane area to itself is
+/// from each edge of the area, with panes drawn with `theme`. The peek
+/// puts its terminal as far in, so that it has the size it has in such a
+/// pane.
+pub(crate) fn lone_pane_insets(theme: &PaneTheme) -> Edges<Pixels> {
+    let area = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(1000.)));
+    let content = lone_pane_bounds(area, theme);
+    Edges {
+        top: content.top() - area.top(),
+        right: area.right() - content.right(),
+        bottom: area.bottom() - content.bottom(),
+        left: content.left() - area.left(),
+    }
+}
+
+/// The area that grabs a border: the gap between the frames beside it.
+fn border_bounds(border: &PaneBorder, origin: Point<Pixels>) -> Bounds<Pixels> {
     let line = border.line;
     let start = origin + point(px(line.x as f32), px(line.y as f32));
     match border.side {
-        Direction::Right => (
-            Bounds::new(start, size(LINE, px(line.height as f32))),
-            Bounds::new(
-                start - point(GRAB, px(0.)),
-                size(GRAB * 2., px(line.height as f32)),
-            ),
+        Direction::Right => Bounds::new(
+            start - point(GRAB, px(0.)),
+            size(GRAB * 2., px(line.height as f32)),
         ),
-        _ => (
-            Bounds::new(start, size(px(line.width as f32), LINE)),
-            Bounds::new(
-                start - point(px(0.), GRAB),
-                size(px(line.width as f32), GRAB * 2.),
-            ),
+        _ => Bounds::new(
+            start - point(px(0.), GRAB),
+            size(px(line.width as f32), GRAB * 2.),
         ),
+    }
+}
+
+/// A button in the header of a pane.
+#[derive(Clone, Copy)]
+enum HeaderButton {
+    SplitRight,
+    SplitDown,
+    Zoom,
+    Close,
+}
+
+impl HeaderButton {
+    const ALL: [Self; 4] = [Self::SplitRight, Self::SplitDown, Self::Zoom, Self::Close];
+
+    /// The name of the button in its element id and debug selector.
+    fn name(self) -> &'static str {
+        match self {
+            Self::SplitRight => "pane-split-right",
+            Self::SplitDown => "pane-split-down",
+            Self::Zoom => "pane-zoom",
+            Self::Close => "pane-close",
+        }
+    }
+
+    /// What the tooltip of the button says, and the command whose key,
+    /// as it is bound now, does the same for the focused pane.
+    fn tooltip(self) -> (&'static str, Box<dyn gpui::Action>) {
+        match self {
+            Self::SplitRight => ("Split Right", Box::new(SplitRight)),
+            Self::SplitDown => ("Split Down", Box::new(SplitDown)),
+            Self::Zoom => ("Zoom", Box::new(ToggleZoom)),
+            Self::Close => ("Close Pane", Box::new(crate::tab_group::Close)),
+        }
+    }
+
+    fn icon(self, color: Hsla, side: f32) -> AnyElement {
+        match self {
+            Self::SplitRight => icons::split(false, color, side).into_any_element(),
+            Self::SplitDown => icons::split(true, color, side).into_any_element(),
+            Self::Zoom => icons::maximize(color, side).into_any_element(),
+            Self::Close => icons::close(color, side).into_any_element(),
+        }
+    }
+
+    /// Does what the button does to pane `id`. The press has given the
+    /// pane the focus already.
+    fn press(
+        self,
+        grid: &mut PaneGrid,
+        id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<PaneGrid>,
+    ) {
+        match self {
+            Self::SplitRight => grid.split_at(id, SplitDirection::Right, window, cx),
+            Self::SplitDown => grid.split_at(id, SplitDirection::Down, window, cx),
+            Self::Zoom => {
+                grid.focus(id, window, cx);
+                grid.toggle_zoom(cx);
+            }
+            // As Cmd-W does: Cmd-Shift-T opens the pane again.
+            Self::Close => grid.close(id, true, window, cx),
+        }
+    }
+}
+
+/// The space before the name in the header of a pane, in points.
+const HEADER_PADDING_LEFT: f32 = 10.;
+/// The space after the last button in the header of a pane, in points.
+const HEADER_PADDING_RIGHT: f32 = 3.;
+/// The space between the name and the buttons in the header of a pane.
+const HEADER_GAP: f32 = 8.;
+/// The space between two buttons in the header of a pane.
+const HEADER_BUTTON_GAP: f32 = 1.;
+
+/// How many of the buttons fit in a header `width` wide whose buttons
+/// are `side` square, with no room left for the name.
+fn header_buttons_that_fit(width: Pixels, side: f32) -> usize {
+    let room = f32::from(width) - HEADER_PADDING_LEFT - HEADER_PADDING_RIGHT - HEADER_GAP
+        + HEADER_BUTTON_GAP;
+    let fit = (room / (side + HEADER_BUTTON_GAP)).floor().max(0.) as usize;
+    fit.min(HeaderButton::ALL.len())
+}
+
+impl PaneGrid {
+    /// The header row of pane `id`: the program and its directory at the
+    /// left, the buttons at the right. The buttons are faint until the
+    /// mouse is over the header, so they are found without taking the eye
+    /// from the terminals.
+    ///
+    /// A header `width` wide that has no room for all the buttons shows
+    /// the last of them that fit, so the close button is the last to go.
+    fn header_element(&self, id: PaneId, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme.panes;
+        let header = self.header(id, cx);
+        let group = SharedString::from(format!("pane-header-{}", id.get()));
+        let button_side = crate::design::pane_header_button(theme.font_size);
+        let icon_side = (button_side - 6.).max(8.);
+        let zoomed = self.tree.zoomed() == Some(id);
+        let fit = header_buttons_that_fit(width, button_side);
+        let hidden = HeaderButton::ALL.len() - fit;
+        let buttons = HeaderButton::ALL.into_iter().skip(hidden).map(|button| {
+            let (text, command) = button.tooltip();
+            let key = crate::keymap::shortcut(command.as_ref(), cx).unwrap_or_default();
+            let name = button.name();
+            div()
+                .id((name, id.get()))
+                .debug_selector(move || format!("{name}-{}", id.get()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(button_side))
+                .rounded(px(RADIUS_CONTROL))
+                .cursor_pointer()
+                .opacity(0.45)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .hover(|style| style.bg(hsla(theme.button_hover_background)))
+                .when(zoomed && matches!(button, HeaderButton::Zoom), |zoom| {
+                    zoom.bg(hsla(theme.button_hover_background))
+                })
+                .tooltip(Tooltip::with_shortcut(text, key, self.theme.menu.clone()))
+                .on_click(
+                    cx.listener(move |grid, _, window, cx| button.press(grid, id, window, cx)),
+                )
+                .child(button.icon(hsla(theme.button_text), icon_side))
+        });
+        let (name, detail) =
+            header.map_or((None, None), |header| (Some(header.name), header.detail));
+        // The name and the directory are what is grabbed to move the
+        // pane, and the buttons are not, so that a press on a button
+        // stays a press however the hand shakes.
+        let dragged = DraggedPane {
+            grid: cx.entity_id(),
+            pane: id,
+            label: name.clone().unwrap_or_else(|| "pane".to_owned()),
+            theme: theme.clone(),
+        };
+        div()
+            .id(("pane-header", id.get()))
+            .debug_selector(move || format!("pane-header-{}", id.get()))
+            .group(group.clone())
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(HEADER_GAP))
+            .pl(px(HEADER_PADDING_LEFT))
+            .pr(px(HEADER_PADDING_RIGHT))
+            .font_family(theme.font_family.clone())
+            .text_size(px(small_text(theme.font_size)))
+            .text_color(hsla(theme.header_text))
+            .child(
+                div()
+                    .id(("pane-title", id.get()))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .children(self.program_icon(id, cx).map(|icon| {
+                        div()
+                            .debug_selector(move || {
+                                format!("pane-icon-{}-{}", id.get(), icon.name())
+                            })
+                            .flex_none()
+                            .child(icons::program(
+                                icon,
+                                hsla(theme.header_text),
+                                theme.font_size,
+                            ))
+                    }))
+                    .children(name.map(|name| div().flex_none().child(name)))
+                    .children(detail.map(|detail| div().min_w_0().truncate().child(detail))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(HEADER_BUTTON_GAP))
+                    .children(buttons),
+            )
+            .into_any_element()
     }
 }
 
@@ -1110,7 +1698,22 @@ impl Render for PaneGrid {
             // A pane the peek shows is drawn there, and not here too.
             .filter(|id| Some(*id) != self.hidden)
             .filter_map(|id| Some((id, self.panes.get(&id)?.view())))
-            .collect();
+            .collect::<Vec<_>>();
+        let headers = if self.theme.panes.header {
+            let places = self.places();
+            panes
+                .iter()
+                .map(|(id, _)| {
+                    let width = places
+                        .iter()
+                        .find(|(pane, _)| pane == id)
+                        .map_or(Pixels::ZERO, |(_, place)| place.frame.size.width);
+                    (*id, self.header_element(*id, width, cx))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ratio_badge = self.drag_ratio_label().map(|label| {
             let palette = &self.theme.command_palette;
             div()
@@ -1175,16 +1778,36 @@ impl Render for PaneGrid {
                 cx.listener(|this, _: &ResizeDown, _, cx| this.resize_focused(Direction::Down, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleZoom, _, cx| this.toggle_zoom(cx)))
+            .on_action(cx.listener(|this, _: &EqualizePanes, _, cx| this.equalize(cx)))
             .on_action(cx.listener(|this, _: &OpenBrowser, window, cx| {
                 this.open_browser_beside_focused(window, cx)
+            }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<DraggedPane>, _, cx| {
+                    let dragged = event.drag(cx).clone();
+                    this.drag_pane_over(&dragged, event.event.position, cx);
+                }),
+            )
+            .on_drop(cx.listener(|this, dragged: &DraggedPane, window, cx| {
+                this.drop_pane(dragged, window.mouse_position(), window, cx)
             }))
             .child(GridElement {
                 grid: cx.entity(),
                 tree: self.tree.clone(),
                 panes,
+                headers,
                 dragging: self.drag.map(|(_, side)| side),
+                // Shown only while a drag is on: a drag that ends outside
+                // the window may leave no up event to clear it.
+                drop: self.drop.filter(|_| cx.has_active_drag()),
                 marked: self.marked.clone(),
+                dimmed: self.dimmed_panes().into_iter().collect(),
+                dim: hsla(self.theme.terminal.background).opacity(self.theme.panes.unfocused_dim),
                 colors: self.theme.panes.clone(),
+                background: hsla(self.theme.terminal.background)
+                    .opacity(self.theme.terminal.background_alpha),
+                header_background: hsla(self.theme.panes.header_background)
+                    .opacity(self.theme.terminal.background_alpha),
             })
             .children(ratio_badge)
     }
@@ -1196,19 +1819,40 @@ struct GridElement {
     /// The tree as of this frame.
     tree: PaneTree,
     panes: Vec<(PaneId, AnyView)>,
+    /// The header row of each pane, when panes have one.
+    headers: Vec<(PaneId, AnyElement)>,
     /// The side of the border being dragged.
     dragging: Option<Direction>,
+    /// The pane and side a pane dragged by its header goes to.
+    drop: Option<(PaneId, Direction)>,
     /// The panes outlined in the attention color.
     marked: HashSet<PaneId>,
-    /// The colors of the borders and the focus outline in this frame.
+    /// The panes without the focus, painted over with `dim`.
+    dimmed: HashSet<PaneId>,
+    /// The terminal background, at the opacity of the theme's dim.
+    dim: Hsla,
+    /// The colors of the frames and the headers in this frame.
     colors: PaneTheme,
+    /// What the frame is filled with around the terminal: the terminal's
+    /// background.
+    background: Hsla,
+    header_background: Hsla,
+}
+
+/// A pane as laid out for this frame.
+struct PlacedPane {
+    id: PaneId,
+    place: PaneParts,
+    content: AnyElement,
+    header: Option<AnyElement>,
+    /// Tells whether a click is on the pane, frame and header included,
+    /// and not on what floats over it.
+    hitbox: Hitbox,
 }
 
 struct GridPrepaint {
-    /// Each pane with its bounds, its element and the hitbox that tells
-    /// whether a click is on it and not on what floats over it.
-    panes: Vec<(PaneId, Bounds<Pixels>, gpui::AnyElement, Hitbox)>,
-    borders: Vec<(PaneBorder, Bounds<Pixels>, Hitbox)>,
+    panes: Vec<PlacedPane>,
+    borders: Vec<(PaneBorder, Hitbox)>,
 }
 
 impl Element for GridElement {
@@ -1245,23 +1889,51 @@ impl Element for GridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> GridPrepaint {
-        self.grid.update(cx, |grid, _| grid.bounds = bounds);
+        // The headers were laid out for the bounds of the last frame: with
+        // other bounds, the buttons that fit may be others.
+        let moved = self.grid.update(cx, |grid, _| {
+            let moved = grid.bounds != bounds;
+            grid.bounds = bounds;
+            moved
+        });
+        if moved {
+            // After the frame: a view that asks to be drawn while the
+            // window is drawn gets no frame of its own. The next frame
+            // has the same bounds, so it asks no more.
+            let grid = self.grid.clone();
+            window.defer(cx, move |_, cx| grid.update(cx, |_, cx| cx.notify()));
+        }
         crate::pane_area::measured(bounds, window, cx);
-        let placed = pane_bounds(&self.tree, bounds);
+        let placed = pane_places(&self.tree, bounds, header_height(&self.colors));
+        let mut headers = std::mem::take(&mut self.headers);
         let mut panes = Vec::with_capacity(placed.len());
-        for (id, pane_bounds) in placed {
+        let definite = |bounds: Bounds<Pixels>| {
+            size(
+                AvailableSpace::Definite(bounds.size.width),
+                AvailableSpace::Definite(bounds.size.height),
+            )
+        };
+        for (id, place) in placed {
             let Some((_, view)) = self.panes.iter().find(|(pane, _)| *pane == id) else {
                 continue;
             };
             // Under the pane's own hitboxes, which do not block it.
-            let hitbox = window.insert_hitbox(pane_bounds, HitboxBehavior::Normal);
-            let mut element = view.clone().into_any_element();
-            let space = size(
-                AvailableSpace::Definite(pane_bounds.size.width),
-                AvailableSpace::Definite(pane_bounds.size.height),
-            );
-            element.prepaint_as_root(pane_bounds.origin, space, window, cx);
-            panes.push((id, pane_bounds, element, hitbox));
+            let hitbox = window.insert_hitbox(place.frame, HitboxBehavior::Normal);
+            let mut content = view.clone().into_any_element();
+            content.prepaint_as_root(place.content.origin, definite(place.content), window, cx);
+            let header = place.header.and_then(|bounds| {
+                let index = headers.iter().position(|(pane, _)| *pane == id)?;
+                let (_, mut header) = headers.swap_remove(index);
+                header.prepaint_as_root(bounds.origin, definite(bounds), window, cx);
+                Some(header)
+            });
+            panes.push(PlacedPane {
+                id,
+                place,
+                content,
+                header,
+                hitbox,
+            });
         }
         // After the panes, so that a border is grabbed before the pane
         // under it.
@@ -1270,9 +1942,9 @@ impl Element for GridElement {
             .borders(tab_size(bounds))
             .into_iter()
             .map(|border| {
-                let (line, grab) = border_bounds(&border, bounds.origin);
+                let grab = border_bounds(&border, bounds.origin);
                 let hitbox = window.insert_hitbox(grab, HitboxBehavior::Normal);
-                (border, line, hitbox)
+                (border, hitbox)
             })
             .collect();
         GridPrepaint { panes, borders }
@@ -1289,38 +1961,87 @@ impl Element for GridElement {
         cx: &mut App,
     ) {
         let focused = self.tree.focused();
+        let several = prepaint.panes.len() > 1;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (_, _, element, _) in &mut prepaint.panes {
-                element.paint(window, cx);
+            let top = Corners {
+                top_left: RADIUS,
+                top_right: RADIUS,
+                ..Corners::default()
+            };
+            let bottom = Corners {
+                bottom_left: RADIUS,
+                bottom_right: RADIUS,
+                ..Corners::default()
+            };
+            // The headers before the panes: GPUI looks the keys of the
+            // commands up in the contexts of what was painted last, which
+            // has to be a pane.
+            for pane in &mut prepaint.panes {
+                let PaneParts {
+                    frame,
+                    header,
+                    content,
+                } = pane.place;
+                // The frame's background above and below the content,
+                // which does not paint over it: a background seen through
+                // would be painted twice.
+                match header {
+                    Some(header) => {
+                        window.paint_quad(fill(header, self.header_background).corner_radii(top));
+                        let line = Bounds::new(
+                            point(header.left(), header.bottom() - LINE),
+                            size(header.size.width, LINE),
+                        );
+                        window.paint_quad(fill(line, hsla(self.colors.header_border)));
+                    }
+                    None => {
+                        let strip =
+                            Bounds::from_corners(frame.origin, point(frame.right(), content.top()));
+                        window.paint_quad(fill(strip, self.background).corner_radii(top));
+                    }
+                }
+                let strip = Bounds::from_corners(
+                    point(frame.left(), content.bottom()),
+                    frame.bottom_right(),
+                );
+                window.paint_quad(fill(strip, self.background).corner_radii(bottom));
+                if let Some(element) = pane.header.as_mut() {
+                    element.paint(window, cx);
+                }
             }
-            for (border, line, hitbox) in &prepaint.borders {
-                window.paint_quad(fill(*line, hsla(self.colors.divider)));
+            for pane in &mut prepaint.panes {
+                pane.content.paint(window, cx);
+                // Over the header and the content, under the outline. One
+                // quad, painted only for the panes that do not take the
+                // keys, so typing in the focused pane does no more work.
+                if self.dimmed.contains(&pane.id) {
+                    let frame = pane.place.frame;
+                    window.paint_quad(fill(frame, self.dim).corner_radii(RADIUS));
+                }
+                // A pane that needs the user says so even while it has
+                // the focus in a window in the back.
+                let color = if self.marked.contains(&pane.id) {
+                    self.colors.attention
+                } else if several && pane.id == focused {
+                    self.colors.focus_outline
+                } else {
+                    self.colors.divider
+                };
+                let ring =
+                    outline(pane.place.frame, hsla(color), BorderStyle::Solid).corner_radii(RADIUS);
+                window.paint_quad(ring.border_widths(LINE));
+            }
+            if let Some((target, side)) = self.drop
+                && let Some(pane) = prepaint.panes.iter().find(|pane| pane.id == target)
+            {
+                let half = drop_half(pane.place.frame, side);
+                let color = hsla(self.colors.focus_outline);
+                window.paint_quad(fill(half, color.opacity(PANE_DROP_ALPHA)).corner_radii(RADIUS));
+                let ring = outline(half, color, BorderStyle::Solid).corner_radii(RADIUS);
+                window.paint_quad(ring.border_widths(LINE));
+            }
+            for (border, hitbox) in &prepaint.borders {
                 window.set_cursor_style(resize_cursor(border.side), hitbox);
-            }
-            if prepaint.panes.len() > 1
-                && let Some((_, pane_bounds, _, _)) =
-                    prepaint.panes.iter().find(|(id, _, _, _)| *id == focused)
-            {
-                let ring = outline(
-                    *pane_bounds,
-                    hsla(self.colors.focus_outline),
-                    BorderStyle::Solid,
-                );
-                window.paint_quad(ring.border_widths(LINE));
-            }
-            // Over the focus outline: a pane that needs the user says so
-            // even while it has the focus in a window in the back.
-            for (_, pane_bounds, _, _) in prepaint
-                .panes
-                .iter()
-                .filter(|(id, _, _, _)| self.marked.contains(id))
-            {
-                let ring = outline(
-                    *pane_bounds,
-                    hsla(self.colors.attention),
-                    BorderStyle::Solid,
-                );
-                window.paint_quad(ring.border_widths(LINE));
             }
         });
         if let Some(side) = self.dragging {
@@ -1330,12 +2051,12 @@ impl Element for GridElement {
         let grabs: Vec<_> = prepaint
             .borders
             .iter()
-            .map(|(border, _, hitbox)| (border.pane, border.side, hitbox.clone()))
+            .map(|(border, hitbox)| (border.pane, border.side, hitbox.clone()))
             .collect();
         let panes: Vec<_> = prepaint
             .panes
             .iter()
-            .map(|(id, _, _, hitbox)| (*id, hitbox.clone()))
+            .map(|pane| (pane.id, pane.hitbox.clone()))
             .collect();
         let grid = self.grid.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -1376,10 +2097,11 @@ impl Element for GridElement {
         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
             if phase == DispatchPhase::Bubble
                 && event.button == MouseButton::Left
-                && grid.read(cx).drag.is_some()
+                && (grid.read(cx).drag.is_some() || grid.read(cx).drop.is_some())
             {
                 grid.update(cx, |grid, cx| {
                     grid.drag = None;
+                    grid.drop = None;
                     cx.notify();
                 });
             }
@@ -1404,5 +2126,113 @@ mod snap_tests {
         assert_eq!(snap_position(505., 1000.), 500.);
         assert!((snap_position(330., 1000.) - 1000. / 3.).abs() < 0.01);
         assert_eq!(snap_position(420., 1000.), 420.);
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use benterm_layout::{PaneTree, Size as TabSize, SplitDirection};
+    use gpui::{Bounds, point, px, size};
+
+    use super::{
+        GRAB, MIN_PANE, border_bounds, header_directory, header_text, pane_place, tree_places,
+    };
+    use crate::design::PANE_GAP;
+
+    fn grid_area() -> Bounds<gpui::Pixels> {
+        Bounds::new(point(px(240.), px(40.)), size(px(800.), px(600.)))
+    }
+
+    /// The frame leaves half the gap to each side, the header is at the
+    /// top of the frame, and the terminal is inside the frame's line and
+    /// below the header.
+    #[test]
+    fn a_pane_has_a_frame_with_its_header_above_its_content() {
+        let place = Bounds::new(point(px(240.), px(40.)), size(px(400.), px(300.)));
+        let parts = pane_place(place, Some(px(26.)));
+        let half = px(PANE_GAP / 2.);
+        assert_eq!(parts.frame.origin, place.origin + point(half, half));
+        assert_eq!(
+            parts.frame.size,
+            size(place.size.width - half * 2., place.size.height - half * 2.)
+        );
+        let header = parts.header.expect("the pane has a header");
+        assert_eq!(header.origin, parts.frame.origin);
+        assert_eq!(header.size, size(parts.frame.size.width, px(26.)));
+        assert_eq!(parts.content.top(), header.bottom());
+        assert!(parts.content.left() > parts.frame.left());
+        assert!(parts.content.right() < parts.frame.right());
+        assert!(parts.content.bottom() < parts.frame.bottom());
+
+        let bare = pane_place(place, None);
+        assert_eq!(bare.frame, parts.frame);
+        assert_eq!(bare.header, None);
+        assert!(bare.content.top() > bare.frame.top());
+        assert!(bare.content.top() < parts.content.top());
+        assert_eq!(bare.content.bottom(), parts.content.bottom());
+    }
+
+    /// The border between two panes is grabbed in the whole gap between
+    /// their frames, which is as wide as the grab was before panes had
+    /// frames.
+    #[test]
+    fn the_gap_between_two_frames_is_where_their_border_is_grabbed() {
+        assert_eq!(GRAB * 2., px(PANE_GAP));
+        let mut tree = PaneTree::new(MIN_PANE);
+        let tab = TabSize::new(800, 600);
+        tree.split(tree.focused(), SplitDirection::Right, tab)
+            .expect("the tab has room");
+        let area = grid_area();
+        let frames: Vec<_> = tree_places(&tree, area)
+            .into_iter()
+            .map(|(_, place)| pane_place(place, Some(px(26.))).frame)
+            .collect();
+        let [left, right] = frames[..] else {
+            panic!("two panes");
+        };
+        assert_eq!(right.left() - left.right(), px(PANE_GAP));
+        let [border] = tree.borders(tab)[..] else {
+            panic!("one border");
+        };
+        let grab = border_bounds(&border, area.origin);
+        assert_eq!(grab.left(), left.right());
+        assert_eq!(grab.right(), right.left());
+    }
+
+    #[test]
+    fn the_header_shows_no_control_characters() {
+        let shown = header_text("page\n\u{1b}]0;title\u{7}\r\u{9b}end");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(
+            shown.starts_with("page") && shown.ends_with("end"),
+            "{shown:?}"
+        );
+        assert_eq!(header_text("~/src/アプリ"), "~/src/アプリ");
+    }
+
+    #[test]
+    fn the_header_shows_a_directory_below_home_from_the_tilde() {
+        use std::path::Path;
+        let home = Some(Path::new("/home/u/me"));
+        assert_eq!(header_directory(Path::new("/home/u/me"), home), "~");
+        assert_eq!(
+            header_directory(Path::new("/home/u/me/src/app"), home),
+            "~/src/app"
+        );
+        assert_eq!(header_directory(Path::new("/tmp/x"), home), "/tmp/x");
+        assert_eq!(header_directory(Path::new("/tmp/x"), None), "/tmp/x");
+        // What the terminal's side names cannot break the header's line
+        // or send it escapes.
+        let shown = header_directory(Path::new("/tmp/a\nb\x1b[31mc\t"), home);
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(
+            shown.starts_with("/tmp/a") && shown.contains("[31mc"),
+            "{shown:?}"
+        );
+        // A directory beside home that starts with its name is not in it.
+        assert_eq!(
+            header_directory(Path::new("/home/u/me2"), home),
+            "/home/u/me2"
+        );
     }
 }

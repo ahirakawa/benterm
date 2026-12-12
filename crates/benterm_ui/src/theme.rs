@@ -331,15 +331,32 @@ impl TabTheme {
     }
 }
 
-/// The lines the pane grid draws over its panes.
+/// The frames, headers and outlines the pane grid draws around its panes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneTheme {
-    /// The line between panes.
+    /// The frame of a pane that neither has the focus nor needs the user.
     pub divider: Rgb,
-    /// The outline of the focused pane when there is more than one.
+    /// The frame of the focused pane when there is more than one.
     pub focus_outline: Rgb,
-    /// The outline of a pane that needs the user.
+    /// The frame of a pane that needs the user.
     pub attention: Rgb,
+    /// Whether each pane has a header row.
+    pub header: bool,
+    pub header_background: Rgb,
+    /// The program and directory in the header, and its buttons while
+    /// the mouse is not over the header.
+    pub header_text: Rgb,
+    /// The line under the header.
+    pub header_border: Rgb,
+    /// The buttons of the header while the mouse is over the header.
+    pub button_text: Rgb,
+    /// The opacity of the terminal background painted over a pane without
+    /// the focus when there are several; 0 paints nothing.
+    pub unfocused_dim: f32,
+    /// A button of the header under the mouse.
+    pub button_hover_background: Rgb,
+    pub font_family: String,
+    pub font_size: f32,
 }
 
 impl PaneTheme {
@@ -349,6 +366,18 @@ impl PaneTheme {
             divider: rgb(c.divider),
             focus_outline: rgb(c.focus_outline),
             attention: rgb(c.attention),
+            header: config.ui.pane_header,
+            header_background: rgb(c.header_background),
+            header_text: rgb(c.header_text),
+            header_border: rgb(c.header_border),
+            // The config has no pane colors for them, so they take the
+            // palette colors the buttons of the tab bar take.
+            button_text: rgb(config.palette.text),
+            button_hover_background: rgb(config.palette.elevated),
+            unfocused_dim: config.ui.unfocused_pane_dim,
+            // The config never gives an empty list.
+            font_family: config.ui.font.family[0].clone(),
+            font_size: config.ui.font.size,
         }
     }
 }

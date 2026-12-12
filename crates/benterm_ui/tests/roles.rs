@@ -78,12 +78,14 @@ fn open(cx: &mut TestAppContext, roles: &[(&str, &str)]) -> App {
     let args = root.join("args");
     std::fs::create_dir_all(&args).unwrap();
     std::fs::create_dir(&fake).unwrap();
+    // It waits as itself: it stays the agent in front, as Claude Code
+    // does, when a test reports its first hook.
     executable(
         &fake.join("claude"),
         &format!(
             "#!/bin/sh\nf={}/$BENTERM_PANE_ID\nenv > $f.env\n\
              printf '%s\\0' \"$@\" > $f.part && mv $f.part $f\n\
-             echo started\nexec sleep 100\n",
+             echo started\nsleep 100\n",
             args.display()
         ),
     );

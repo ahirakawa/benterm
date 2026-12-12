@@ -26,6 +26,9 @@ use gpui::{
     WindowHandle, px, size,
 };
 
+/// The space between the frames of two panes.
+const GAP: Pixels = px(6.);
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prints the size of its terminal in brackets when it starts and again
@@ -219,6 +222,32 @@ impl Api {
         })
     }
 
+    /// Where the frame of the one pane of the shown grid is: the space
+    /// the panes of a grid share, less half the gap at each side.
+    fn frame_area(&mut self) -> Bounds<Pixels> {
+        let grid = self.shown_grid();
+        grid.read_with(&self.cx, |grid, _| {
+            grid.pane_frames()
+                .into_iter()
+                .map(|(_, bounds)| bounds)
+                .reduce(|all, bounds| all.union(&bounds))
+                .expect("the grid has a pane")
+        })
+    }
+
+    /// Where the grid of a pane draws its frame, whether the grid is shown
+    /// or not.
+    fn frame_of(&mut self, pane: PaneId) -> Bounds<Pixels> {
+        let (grid, pane) = self.find(pane.get());
+        grid.read_with(&self.cx, |grid, _| {
+            grid.pane_frames()
+                .into_iter()
+                .find(|(id, _)| *id == pane)
+                .expect("the pane is in its grid")
+                .1
+        })
+    }
+
     /// Where the grid of a pane puts it, whether the grid is shown or not.
     fn bounds_of(&mut self, pane: PaneId) -> Bounds<Pixels> {
         let (grid, pane) = self.find(pane.get());
@@ -370,6 +399,7 @@ fn splitting_a_pane_that_is_not_shown_gives_every_pty_the_size_of_its_pane(
 ) {
     let mut api = open(cx);
     let area = api.pane_area();
+    let frame = api.frame_area();
     let whole = api.fitting(area);
     let (_, first) = api.create_workspace();
     // A program is split once it has said its size, so that it does not
@@ -378,18 +408,28 @@ fn splitting_a_pane_that_is_not_shown_gives_every_pty_the_size_of_its_pane(
 
     let second = api.split(first, SplitDirection::Right);
     let right = api.bounds_of(second);
+    let right_frame = api.frame_of(second);
     let halved = api.fitting(right);
     assert_eq!(api.reports(second), [halved]);
     let third = api.split(second, SplitDirection::Down);
 
-    // The panes share the area as the splits say: halves, then quarters.
+    // The frames share the area as the splits say, halves and then
+    // quarters, with a gap between them.
     let [left, top, bottom] = [first, second, third].map(|pane| api.bounds_of(pane));
-    assert_eq!(left.size.height, area.size.height);
-    assert_eq!(left.size.width + right.size.width, area.size.width);
-    assert!((left.size.width - right.size.width).abs() <= px(1.));
-    assert_eq!(right.size.height, area.size.height);
-    assert_eq!(top.size.height + bottom.size.height, area.size.height);
-    assert!((top.size.height - bottom.size.height).abs() <= px(1.));
+    let [left_frame, top_frame, bottom_frame] =
+        [first, second, third].map(|pane| api.frame_of(pane));
+    assert_eq!(left_frame.size.height, frame.size.height);
+    assert_eq!(
+        left_frame.size.width + GAP + right_frame.size.width,
+        frame.size.width
+    );
+    assert!((left_frame.size.width - right_frame.size.width).abs() <= px(1.));
+    assert_eq!(right_frame.size.height, frame.size.height);
+    assert_eq!(
+        top_frame.size.height + GAP + bottom_frame.size.height,
+        frame.size.height
+    );
+    assert!((top_frame.size.height - bottom_frame.size.height).abs() <= px(1.));
     assert_eq!(
         (top.size.width, bottom.size.width),
         (right.size.width, right.size.width)
@@ -482,12 +522,17 @@ fn a_split_of_a_pane_that_is_not_shown_goes_by_the_size_the_window_has_now(
     let started = api.reports(first);
     api.resize(900., 600.);
     let area = api.pane_area();
+    let frame = api.frame_area();
 
     let second = api.split(first, SplitDirection::Down);
 
     let [top, bottom] = [first, second].map(|pane| api.bounds_of(pane));
     assert_eq!(top.size.width, area.size.width);
-    assert_eq!(top.size.height + bottom.size.height, area.size.height);
+    let [top_frame, bottom_frame] = [first, second].map(|pane| api.frame_of(pane));
+    assert_eq!(
+        top_frame.size.height + GAP + bottom_frame.size.height,
+        frame.size.height
+    );
     let [top, bottom] = [top, bottom].map(|bounds| api.fitting(bounds));
     assert_eq!(api.reports(first), [started[0], top]);
     assert_eq!(api.reports(second), [bottom]);
@@ -676,11 +721,14 @@ fn the_panes_behind_of_a_restored_session_are_fitted_with_the_first_frame(cx: &m
     };
     // The split of the tab behind shares the area as the session says.
     let [left_place, right_place] = [left, right].map(|pane| api.bounds_of(pane));
+    let frame = api.frame_area();
+    let [left_frame, right_frame] = [left, right].map(|pane| api.frame_of(pane));
     assert_eq!(
-        left_place.size.width + right_place.size.width,
-        area.size.width
+        left_frame.size.width + GAP + right_frame.size.width,
+        frame.size.width
     );
-    assert!((left_place.size.width - area.size.width * 0.25).abs() <= px(1.));
+    // The tree gives each pane its frame and half the gap at each side.
+    assert!((left_frame.size.width + GAP - (frame.size.width + GAP) * 0.25).abs() <= px(1.));
     assert_eq!(left_place.size.height, area.size.height);
     for (pane, place) in [(left, left_place), (right, right_place), (behind, area)] {
         let fitted = api.fitting(place);

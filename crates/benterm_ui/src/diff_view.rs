@@ -9,6 +9,7 @@
 //! does.
 
 use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -16,7 +17,7 @@ use std::time::Duration;
 
 use benterm_task::{Diff, FileDiff, FileStatus, Git, LineKind, NEW_FILE_LIMIT, Task, TaskError};
 use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::channel::oneshot;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -25,7 +26,7 @@ use gpui::{
     Render, ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
     Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecursiveMode, Watcher};
 
 use benterm_core::Rgb;
 
@@ -314,39 +315,67 @@ pub fn rows_of(file: &FileDiff) -> Vec<DiffRow> {
 
 /// Calls back after each change in a worktree, once it has settled.
 /// Dropping it stops the watching.
+///
+/// Setting up and stopping a watch of the system takes about a second,
+/// and several under load, so both are done on a thread of its own and
+/// never on the UI thread.
 struct WorktreeWatcher {
-    _watcher: RecommendedWatcher,
+    /// Dropped to stop the watching.
+    _stop: mpsc::Sender<()>,
 }
 
 impl WorktreeWatcher {
-    fn start(worktree: &Path) -> notify::Result<(Self, UnboundedReceiver<()>)> {
-        let (raw_sender, raw) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(raw_sender)?;
-        watcher.watch(worktree, RecursiveMode::Recursive)?;
+    /// Starts watching `worktree`. The receiver it gives is told once the
+    /// watch is set up, and closed without a word if it cannot be.
+    fn start(worktree: &Path) -> io::Result<(Self, mpsc::Receiver<()>, UnboundedReceiver<()>)> {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (ready, watched) = mpsc::channel();
         let (sender, changes) = unbounded();
-        // Ends when the watcher is dropped, which drops the sender of
-        // `raw`.
+        let worktree = worktree.to_owned();
         std::thread::Builder::new()
-            .name("benterm-diff-watch".into())
+            .name("benterm-diff-watch-setup".into())
             .spawn(move || {
-                while let Ok(event) = raw.recv() {
-                    if !changes_the_diff(&event) {
-                        continue;
-                    }
-                    loop {
-                        match raw.recv_timeout(SETTLE) {
-                            Ok(_) => continue,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
-                    if sender.unbounded_send(()).is_err() {
-                        return;
-                    }
+                let (raw_sender, raw) = mpsc::channel();
+                let Ok(mut watcher) = notify::recommended_watcher(raw_sender) else {
+                    return;
+                };
+                if watcher.watch(&worktree, RecursiveMode::Recursive).is_err() {
+                    return;
                 }
-            })
-            .map_err(notify::Error::io)?;
-        Ok((Self { _watcher: watcher }, changes))
+                let settled = std::thread::Builder::new()
+                    .name("benterm-diff-watch".into())
+                    .spawn(move || settle(&raw, &sender));
+                if settled.is_err() {
+                    return;
+                }
+                let _ = ready.send(());
+                // Until the WorktreeWatcher is dropped; the watcher is
+                // dropped here, which ends the thread that settles.
+                let _ = stopped.recv();
+                drop(watcher);
+            })?;
+        Ok((Self { _stop: stop }, watched, changes))
+    }
+}
+
+/// Tells `sender` of each change in `raw` that can change the diff, once
+/// changes have settled. Ends when the watcher is dropped, which drops
+/// the sender of `raw`.
+fn settle(raw: &mpsc::Receiver<notify::Result<notify::Event>>, sender: &UnboundedSender<()>) {
+    while let Ok(event) = raw.recv() {
+        if !changes_the_diff(&event) {
+            continue;
+        }
+        loop {
+            match raw.recv_timeout(SETTLE) {
+                Ok(_) => continue,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        if sender.unbounded_send(()).is_err() {
+            return;
+        }
     }
 }
 
@@ -370,6 +399,9 @@ fn changes_the_diff(event: &notify::Result<notify::Event>) -> bool {
 /// The watching of a worktree while the diff is shown.
 struct Watching {
     _watcher: WorktreeWatcher,
+    /// Told once the worktree is watched. The first read waits for it,
+    /// on its own thread, so that no change before the watch is missed.
+    watched: Option<mpsc::Receiver<()>>,
     _reads: gpui::Task<()>,
 }
 
@@ -1169,10 +1201,10 @@ impl DiffView {
         let Some(source) = self.source.as_ref().filter(|_| self.shown) else {
             return;
         };
-        // Watched before it is read, so no change in between is missed.
-        // A worktree that cannot be watched, as one that is gone, says
-        // why when it is read.
-        if let Ok((watcher, mut changes)) = WorktreeWatcher::start(&source.worktree) {
+        // Watched before it is read, so no change in between is missed:
+        // the first read waits for the watch. A worktree that cannot be
+        // watched, as one that is gone, says why when it is read.
+        if let Ok((watcher, watched, mut changes)) = WorktreeWatcher::start(&source.worktree) {
             let reads = cx.spawn(async move |this, cx| {
                 while changes.next().await.is_some() {
                     if this.update(cx, |this, cx| this.read(cx)).is_err() {
@@ -1182,6 +1214,7 @@ impl DiffView {
             });
             self.watching = Some(Watching {
                 _watcher: watcher,
+                watched: Some(watched),
                 _reads: reads,
             });
         }
@@ -1206,10 +1239,17 @@ impl DiffView {
         let read = self.reads;
         let git = self.git.clone();
         let worktree = source.worktree.clone();
+        let watched = self
+            .watching
+            .as_mut()
+            .and_then(|watching| watching.watched.take());
         let (sender, receiver) = oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("benterm-diff-read".into())
             .spawn(move || {
+                if let Some(watched) = watched {
+                    let _ = watched.recv();
+                }
                 // An agent works in the worktree and can put another
                 // `.git` there, so it is looked at before every read.
                 let diff = git
@@ -1902,7 +1942,10 @@ mod tests {
 
     use super::*;
 
-    const TIMEOUT: Duration = Duration::from_secs(10);
+    /// A read waits for the watch of its worktree, and the watches of a
+    /// process are set up one after another, about a second each: with
+    /// the tests running at once, the last ones wait several seconds.
+    const TIMEOUT: Duration = Duration::from_secs(30);
 
     #[test]
     fn word_diff_ranges_isolates_changed_middle_span() {
@@ -1941,7 +1984,7 @@ mod tests {
         Git {
             path: Some(format!("{}:/usr/bin:/bin", bin.display()).into()),
             restrict_programs: false,
-            timeout: Duration::from_secs(5),
+            timeout: TIMEOUT,
             ..Git::default()
         }
     }
@@ -2006,7 +2049,7 @@ mod tests {
              if mkdir \"{first_dir}\" 2>/dev/null; then\n\
                : > \"{first_started}\"\n\
                i=0\n\
-               while [ ! -f \"{release_first}\" ] && [ \"$i\" -lt 500 ]; do\n\
+               while [ ! -f \"{release_first}\" ] && [ \"$i\" -lt 3000 ]; do\n\
                  sleep 0.01\n\
                  i=$((i + 1))\n\
                done\n\
@@ -2055,6 +2098,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn showing_a_task_does_not_wait_for_its_watch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let worktree_a = dir.path().join("worktree-a");
+        let worktree_b = dir.path().join("worktree-b");
+        std::fs::create_dir_all(&worktree_a).unwrap();
+        std::fs::create_dir_all(&worktree_b).unwrap();
+        let git = fake_git(dir.path(), "bin", "#!/bin/sh\nexit 0\n");
+        let src_a = source(1, worktree_a);
+        let src_b = source(2, worktree_b);
+        let view = cx.new(|cx| DiffView::new(Theme::default(), git, cx));
+
+        // Setting up a watch of the system, or stopping one, takes from
+        // half a second to several under load: it must not hold the UI
+        // thread.
+        let started = Instant::now();
+        view.update(cx, |view, cx| {
+            view.set_shown(true, cx);
+            view.set_source(Some(src_a), cx);
+        });
+        view.update(cx, |view, cx| view.set_source(Some(src_b), cx));
+        view.update(cx, |view, cx| view.set_source(None, cx));
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "showing a task waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[gpui::test]
     fn reads_for_different_tasks_run_concurrently(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
@@ -2079,7 +2152,7 @@ mod tests {
                *\"worktree-a\"*)\n\
                  : > \"{entered_a}\"\n\
                  i=0\n\
-                 while [ ! -f \"{entered_b}\" ] && [ \"$i\" -lt 500 ]; do\n\
+                 while [ ! -f \"{entered_b}\" ] && [ \"$i\" -lt 3000 ]; do\n\
                    sleep 0.01\n\
                    i=$((i + 1))\n\
                  done\n\
@@ -2089,7 +2162,7 @@ mod tests {
                *\"worktree-b\"*)\n\
                  : > \"{entered_b}\"\n\
                  i=0\n\
-                 while [ ! -f \"{entered_a}\" ] && [ \"$i\" -lt 500 ]; do\n\
+                 while [ ! -f \"{entered_a}\" ] && [ \"$i\" -lt 3000 ]; do\n\
                    sleep 0.01\n\
                    i=$((i + 1))\n\
                  done\n\
@@ -2145,7 +2218,7 @@ mod tests {
                *\"worktree-a\"*)\n\
                  : > \"{started_a}\"\n\
                  i=0\n\
-                 while [ ! -f \"{release_a}\" ] && [ \"$i\" -lt 500 ]; do\n\
+                 while [ ! -f \"{release_a}\" ] && [ \"$i\" -lt 3000 ]; do\n\
                    sleep 0.01\n\
                    i=$((i + 1))\n\
                  done\n\
@@ -2212,7 +2285,7 @@ mod tests {
                  if mkdir \"{first_a}\" 2>/dev/null; then\n\
                    : > \"{started_a}\"\n\
                    i=0\n\
-                   while [ ! -f \"{release_a}\" ] && [ \"$i\" -lt 500 ]; do\n\
+                   while [ ! -f \"{release_a}\" ] && [ \"$i\" -lt 3000 ]; do\n\
                      sleep 0.01\n\
                      i=$((i + 1))\n\
                    done\n\

@@ -16,9 +16,9 @@ pub mod history;
 mod store;
 
 pub use crate::format::{
-    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, Refused, RestrictedPane,
-    Session, SessionOrder, Split, Tab, Terminal, Unusable, VERSION, Workspace, is_page_url,
-    new_scrollback_key,
+    Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, PaneAgent, Refused,
+    RestrictedPane, Session, SessionOrder, Split, Tab, Terminal, Unusable, VERSION, Workspace,
+    is_agent_name, is_page_url, new_scrollback_key,
 };
 pub use crate::store::{
     MAX_SCROLLBACK_BYTES, Opened, SessionStore, Ticket, open, session_path, session_path_from,

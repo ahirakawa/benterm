@@ -121,6 +121,50 @@ fn a_part_of_the_program_does_not_change_what_the_program_itself_told() {
 }
 
 #[test]
+fn the_parts_of_the_program_are_kept_beside_it_and_dropped_with_it() {
+    let mut h = sh(&reports(
+        &[
+            "state=working:progress=10",
+            "state=working:id=test:progress=40",
+            "state=done:id=build",
+        ],
+        "",
+    ));
+    h.wait_for("ok");
+    let mut parts: Vec<(String, Option<u8>)> = h
+        .terminal
+        .program_records(u64::MAX)
+        .1
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|part| (part.id, part.progress))
+        .collect();
+    parts.sort_unstable();
+    assert_eq!(parts, [("build".into(), None), ("test".into(), Some(40))]);
+    assert_eq!(
+        h.terminal.program_status().unwrap().status.progress,
+        Some(10)
+    );
+
+    let mut h = sh(&reports(
+        &["state=working:id=test", "state=done:id=build"],
+        r"printf '\033]133;A\007';",
+    ));
+    h.wait_for("ok");
+    let ids: Vec<String> = h
+        .terminal
+        .program_records(u64::MAX)
+        .1
+        .unwrap()
+        .parts
+        .into_iter()
+        .map(|part| part.id)
+        .collect();
+    assert_eq!(ids, ["build"]);
+}
+
+#[test]
 fn the_start_of_a_prompt_drops_working_and_blocked_and_keeps_the_rest() {
     for (state, kept) in [
         ("working", false),

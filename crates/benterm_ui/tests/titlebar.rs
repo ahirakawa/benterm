@@ -12,7 +12,7 @@ use benterm_ui::titlebar::TitlebarCalls;
 use benterm_ui::{BentermWindow, MainView, bind_keys, open_terminal_window};
 use gpui::{
     Bounds, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext,
-    VisualTestContext, WindowHandle, point, px,
+    VisualTestContext, WindowHandle, point, px, size,
 };
 
 /// A window with the app's key bindings, and the calls the top row makes
@@ -349,10 +349,15 @@ fn a_full_screen_window_is_not_moved_from_its_top_row(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_tab_dragged_over_the_empty_parts_of_the_bar_does_not_move_the_window(cx: &mut TestAppContext) {
     let mut benterm = open(cx);
+    // Wide enough for three tabs, each with the icon of its program, to
+    // leave an empty end of the bar.
+    benterm.cx.simulate_resize(size(px(1200.), px(700.)));
     benterm.keys("cmd-t cmd-t");
     let ids = benterm.tabs();
     let from = benterm.bounds("tab-0").center();
-    let end = benterm.bounds("tab-bar-end").center();
+    let end = benterm.bounds("tab-bar-end");
+    assert!(end.size.width > px(20.), "{end:?}");
+    let end = end.center();
     let none = Modifiers::none();
     let cx = &mut benterm.cx;
     cx.simulate_mouse_down(from, MouseButton::Left, none);

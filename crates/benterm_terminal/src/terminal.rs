@@ -1,4 +1,4 @@
-use crate::program_records::{ProgramRecord, ProgramRecords};
+use crate::program_records::{ProgramParts, ProgramRecord, ProgramRecords};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
@@ -459,6 +459,11 @@ impl Terminal {
         self.state().generation
     }
 
+    /// Number of primary/alternate screen switches the worker has applied.
+    pub fn screen_switches(&self) -> u64 {
+        self.state().core.screen_switches()
+    }
+
     /// Queues `bytes` as input for the program. Returns at once
     /// even if the program is not reading.
     ///
@@ -539,6 +544,7 @@ impl Terminal {
         screen.size = size;
         screen.cursor = state.core.cursor();
         screen.modes = state.core.modes();
+        screen.screen_switches = state.core.screen_switches();
         screen.scrollback_len = state.core.scrollback_len();
         screen.scrollback_evicted = state.core.scrollback_evicted();
         if screen.title != state.title {
@@ -603,6 +609,24 @@ impl Terminal {
     /// change.
     pub fn program_status(&self) -> Option<ProgramRecord> {
         self.state().programs.root().cloned()
+    }
+
+    /// What the program in the terminal told of itself last with OSC
+    /// 7501, as [`program_status`](Self::program_status) has it, and what
+    /// its parts told, each under an id of its own, in no order: `None`
+    /// for the parts while they are as they were after `parts_seen`
+    /// changes ([`ProgramParts::changes`]). The parts are dropped as the
+    /// program's own record is. Both are read under one lock, which a
+    /// wake takes once for them.
+    pub fn program_records(
+        &self,
+        parts_seen: u64,
+    ) -> (Option<ProgramRecord>, Option<ProgramParts>) {
+        let state = self.state();
+        (
+            state.programs.root().cloned(),
+            state.programs.parts_since(parts_seen),
+        )
     }
 
     /// Rows above the screen, oldest first, like

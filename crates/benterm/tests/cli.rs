@@ -337,3 +337,65 @@ fn subcommand_does_not_raise_or_log_nofile_limit() {
         "CLI subcommand should not log RLIMIT_NOFILE: {stderr}"
     );
 }
+
+fn theme_import(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_benterm"))
+        .args(["theme", "import"])
+        .args(args)
+        .current_dir(dir)
+        // No app: a theme is turned into settings without it.
+        .env(SOCKET_ENV, dir.join("no-app.sock"))
+        .env_remove(PANE_ID_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn theme_import_prints_the_settings_of_a_theme_and_names_what_it_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("made-up"),
+        "background = #202020\nforeground = #e0e0e0\nbold-color = #ffffff\n",
+    )
+    .unwrap();
+
+    let output = theme_import(dir.path(), &["made-up"]);
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[colors.terminal]"), "{stdout}");
+    assert!(stdout.contains("background = \"#202020\""), "{stdout}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "benterm: theme import: made-up: line 3: bold-color: the settings have no such color\n"
+    );
+}
+
+#[test]
+fn theme_import_fails_on_a_file_it_cannot_read_or_that_has_no_color() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty"), "").unwrap();
+
+    let missing = theme_import(dir.path(), &["missing"]);
+    let empty = theme_import(dir.path(), &["empty"]);
+    let no_file = theme_import(dir.path(), &[]);
+
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty());
+    assert_eq!(empty.status.code(), Some(1), "{empty:?}");
+    assert!(empty.stdout.is_empty());
+    assert_eq!(no_file.status.code(), Some(2), "{no_file:?}");
+}
+
+#[test]
+fn theme_import_is_in_the_help() {
+    let output = Command::new(env!("CARGO_BIN_EXE_benterm"))
+        .arg("--help")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("theme import FILE"), "{help}");
+}

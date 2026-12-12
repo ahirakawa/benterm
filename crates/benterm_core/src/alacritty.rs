@@ -66,6 +66,12 @@ pub struct AlacrittyCore {
 }
 
 impl AlacrittyCore {
+    /// Number of switches between the primary and alternate screens,
+    /// including when the program switched back within a single feed.
+    pub fn screen_switches(&self) -> u64 {
+        self.scanner.screen_switches()
+    }
+
     /// The colors last given with
     /// [`set_reported_colors`](TerminalCore::set_reported_colors), which
     /// are the colors the screen is drawn in.

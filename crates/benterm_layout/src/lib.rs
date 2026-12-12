@@ -4,12 +4,14 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod closed;
 mod history;
 mod shape;
 mod tabs;
 pub mod titlebar;
 mod workspaces;
 
+pub use crate::closed::{ClosedList, KEEP_CLOSED, KEEP_CLOSED_FOR, PanePlace};
 pub use crate::history::PaneHistory;
 pub use crate::shape::TreeShape;
 pub use crate::tabs::{TabError, TabId, TabList};
@@ -222,6 +224,16 @@ impl PaneTree {
         self.zoomed
     }
 
+    /// Gives the panes equal sizes: the panes side by side get the same
+    /// width, and the panes one above the other the same height. A
+    /// split shares its space by how many panes each side has in a row
+    /// along it, so a pane beside a column of panes is as wide as the
+    /// column, and a pane beside two panes side by side half as wide
+    /// as the two. The focus and the zoom stay.
+    pub fn equalize(&mut self) {
+        self.root.equalize();
+    }
+
     /// Exits zoom if a pane is currently zoomed.
     pub fn unzoom(&mut self) {
         self.zoomed = None;
@@ -336,6 +348,59 @@ impl PaneTree {
         self.focused = new;
         self.zoomed = None;
         Ok(new)
+    }
+
+    /// Moves pane `id` to the `side` of pane `target` in a tab of size
+    /// `tab`. The pane next to `id` in the tree takes its space, as when
+    /// it is closed, and `id` then takes half of the place of `target`
+    /// on that side. The other panes keep their place on the screen.
+    /// The moved pane gets the focus, and a zoom ends. Moving a pane
+    /// onto itself leaves the tree as it is. Fails if the tab would then
+    /// be smaller than [`PaneTree::min_size`].
+    pub fn move_pane(
+        &mut self,
+        id: PaneId,
+        target: PaneId,
+        side: Direction,
+        tab: Size,
+    ) -> Result<(), LayoutError> {
+        self.check_known(id)?;
+        self.check_known(target)?;
+        if id == target {
+            return Ok(());
+        }
+        let mut root = self.root.clone();
+        root.fix_ratios(Rect::new(0, 0, tab.width, tab.height), self.min_pane);
+        root.remove(id)
+            .expect("a pane other than the target is not the root");
+        let place = root
+            .find_mut(target)
+            .expect("the target was checked to exist");
+        let (axis, moved_first) = match side {
+            Direction::Left => (Axis::Horizontal, true),
+            Direction::Right => (Axis::Horizontal, false),
+            Direction::Up => (Axis::Vertical, true),
+            Direction::Down => (Axis::Vertical, false),
+        };
+        let (first, second) = if moved_first {
+            (Node::Leaf(id), Node::Leaf(target))
+        } else {
+            (Node::Leaf(target), Node::Leaf(id))
+        };
+        *place = Node::Split {
+            axis,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let min = min_size_of(&root, self.min_pane);
+        if min.width > tab.width || min.height > tab.height {
+            return Err(LayoutError::TooSmall);
+        }
+        self.root = root;
+        self.focused = id;
+        self.zoomed = None;
+        Ok(())
     }
 
     /// Closes a pane. The pane next to it in the tree takes its space, and
@@ -636,6 +701,27 @@ impl Node {
             *ratio = moved as f64 / f64::from(total);
         }
         Border::Moved
+    }
+
+    /// Sets every ratio so that the panes in a row along a split get the
+    /// same share of it.
+    fn equalize(&mut self) {
+        if let Node::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        {
+            // The most panes in a row along `axis` is the smallest
+            // length that gives each a length of one.
+            let one = Size::new(1, 1);
+            let a = first.min_extent(*axis, one);
+            let b = second.min_extent(*axis, one);
+            *ratio = f64::from(a) / (f64::from(a) + f64::from(b));
+            first.equalize();
+            second.equalize();
+        }
     }
 
     /// Sets every ratio to the share its first child has in `rect` now, so

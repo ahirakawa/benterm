@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use benterm_agent::{AgentState, Plan, PlanItem, PlanStatus, WaitReason, builtin};
@@ -63,6 +64,12 @@ pub struct SessionEntry {
     pub stalled: bool,
     /// What the program told of itself with OSC 7501 (`msg`), if any.
     pub msg: Option<String>,
+    /// How far the program's work is, in percent, as it told with OSC
+    /// 7501 (`progress`), if it told it.
+    pub progress: Option<u8>,
+    /// The parts of the program that told of themselves with OSC 7501
+    /// under an id, in the order of their ids.
+    pub parts: Arc<[ProgramPart]>,
     /// When the window last heard that the state of the terminal's
     /// agent changed, if it heard it.
     pub changed: Option<SystemTime>,
@@ -167,7 +174,27 @@ pub struct SessionRow {
     /// line without control characters. Never set for a row whose state
     /// is neither waiting nor an error.
     pub msg: Option<String>,
+    /// How far the program's work is, in percent. Never set for a row
+    /// that is not at work.
+    pub progress: Option<u8>,
+    /// The parts of the program, each on a line under the row.
+    pub parts: Arc<[ProgramPart]>,
 }
+
+/// A part of a program that told of itself with OSC 7501 under an id of
+/// its own, as a line under the program's row says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramPart {
+    /// The part's `title` on one line, or else its id.
+    pub title: String,
+    /// How far the part's work is, in percent, if it told it.
+    pub progress: Option<u8>,
+    /// How many parts are above this one: 0 for an id of one segment.
+    pub depth: usize,
+}
+
+/// The most parts of a program a row shows.
+pub const PART_LINES: usize = 5;
 
 /// The line of a row that opens the agent's checked report.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +443,13 @@ impl SessionRow {
         })
     }
 
+    /// The parts of the program the row shows, the first
+    /// [`PART_LINES`] of them, and how many come after those.
+    pub fn shown_parts(&self) -> (&[ProgramPart], usize) {
+        let shown = self.parts.len().min(PART_LINES);
+        (&self.parts[..shown], self.parts.len() - shown)
+    }
+
     /// Whether the agent's terminal is behind the window.
     pub fn is_background(&self) -> bool {
         self.place == SessionPlace::Background
@@ -643,5 +677,7 @@ fn row_of(entry: SessionEntry, state: SessionState, depth: usize) -> SessionRow 
         unseen: entry.unseen,
         stalled: entry.stalled && state == SessionState::Working,
         msg,
+        progress: entry.progress.filter(|_| state == SessionState::Working),
+        parts: entry.parts,
     }
 }

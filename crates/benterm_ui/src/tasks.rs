@@ -225,9 +225,8 @@ impl Tasks {
             .take(selected)
             .filter(|workspace| closed(workspace.task))
             .count();
-        session
-            .workspaces
-            .retain(|workspace| !closed(workspace.task));
+        // The agents of the panes that stay keep their parents.
+        session.retain_workspaces(|workspace| !closed(workspace.task));
         let left = session.workspaces.len();
         if left == 0 {
             return (None, true);
@@ -595,7 +594,7 @@ impl BentermWindow {
         let worktree = task.worktree.clone();
         let theme = self.settings.theme().clone();
         // Not on view yet, so no frame will fit its terminal.
-        let size = crate::pane_area::terminal_size(window, &theme.terminal, cx);
+        let size = crate::pane_area::terminal_size(window, &theme, cx);
         // Later panes of the workspace are shells in the worktree.
         let shell = shells.spawn_in(Some(worktree.clone()));
         let agent = launch.as_ref().map(|launch| {

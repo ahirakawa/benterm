@@ -249,6 +249,28 @@ impl SearchState {
         self.matches.get(next)
     }
 
+    /// Makes current the last match that starts at or before column `col`
+    /// of `line`, or the last match if none does.
+    pub(crate) fn select_last_at_or_before(
+        &mut self,
+        line: usize,
+        col: u16,
+    ) -> Option<&SearchMatch> {
+        let last = self.matches.len().checked_sub(1)?;
+        let index = self
+            .matches
+            .iter()
+            .rposition(|found| {
+                found
+                    .spans
+                    .first()
+                    .is_some_and(|(start, cols)| (*start, cols.start) <= (line, col))
+            })
+            .unwrap_or(last);
+        self.current = Some(index);
+        self.matches.get(index)
+    }
+
     /// Moves to the previous match, wrapping around to the last.
     pub(crate) fn previous(&mut self) -> Option<&SearchMatch> {
         if self.matches.is_empty() {

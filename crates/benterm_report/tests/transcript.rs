@@ -2,7 +2,9 @@
 
 mod common;
 
-use benterm_report::{Rules, collect_facts, needs_report, parse_transcript, turn_start};
+use benterm_report::{
+    Kind, Rules, collect_facts, load_transcript_tail, needs_report, parse_transcript, turn_start,
+};
 use common::{Claude, Codex, touch};
 
 #[test]
@@ -238,4 +240,26 @@ fn lines_that_are_not_json_are_skipped() {
         Claude::default().prompt("p", "x").text()
     );
     assert_eq!(parse_transcript(&text).len(), 1);
+}
+
+#[test]
+fn the_tail_of_a_transcript_holds_the_recent_entries_and_no_cut_line() {
+    let dir = common::folder();
+    let path = dir.path().join("t.jsonl");
+    let old = Claude::default().says(&"old answer ".repeat(50)).text();
+    let recent = Claude::default().says("recent answer").text();
+    std::fs::write(&path, format!("{old}{recent}")).unwrap();
+
+    // The part read starts in the middle of the old answer's line.
+    let tail = recent.len() as u64 + 20;
+    let entries = load_transcript_tail(&path, tail).unwrap();
+    let texts: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.kind, entry.text.as_str()))
+        .collect();
+    assert_eq!(texts, [(Kind::Assistant, "recent answer")]);
+
+    // A file shorter than the bound is read whole.
+    let entries = load_transcript_tail(&path, 1 << 20).unwrap();
+    assert_eq!(entries.len(), 2);
 }

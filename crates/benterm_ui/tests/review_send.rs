@@ -29,7 +29,10 @@ use benterm_ui::theme::Theme;
 use benterm_ui::{BentermWindow, StartedTerminal, bind_keys, ipc};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+/// A diff is read once its worktree is watched, and the watches of a
+/// process are set up one after another, about a second each: with the
+/// tests running at once, the last ones wait many seconds for theirs.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the other panes run: prints `> ` before every line it reads and
 /// does not echo, so a line sent there shows on its screen.

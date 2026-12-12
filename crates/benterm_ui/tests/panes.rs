@@ -175,41 +175,70 @@ fn a_click_focuses_the_pane_under_the_mouse(cx: &mut TestAppContext) {
     assert!(is_focused(&grid, left, &mut cx));
 }
 
+fn frame_of(grid: &PaneGrid, id: PaneId) -> Bounds<Pixels> {
+    grid.pane_frames()
+        .into_iter()
+        .find(|(pane, _)| *pane == id)
+        .expect("the pane is on the screen")
+        .1
+}
+
+/// The space between the frames of two panes, where the border between
+/// them is grabbed.
+const GAP: Pixels = px(6.);
+
 #[gpui::test]
-fn dragging_the_border_resizes_the_panes_beside_it(cx: &mut TestAppContext) {
+fn dragging_the_gap_resizes_the_panes_beside_it(cx: &mut TestAppContext) {
     let (window, mut cx) = open("sleep 100", cx);
     cx.simulate_keystrokes("cmd-d");
     let grid = grid(window, &mut cx);
     let [left, right] = grid.read_with(&cx, |grid, _| grid.panes())[..] else {
         panic!("expected two panes");
     };
-    let (before, before_right) = grid.read_with(&cx, |grid, _| {
-        (bounds_of(grid, left), bounds_of(grid, right))
-    });
-    let border = point(before.right(), before.center().y);
+    let (before, before_right) =
+        grid.read_with(&cx, |grid, _| (frame_of(grid, left), frame_of(grid, right)));
+    assert_eq!(before_right.left() - before.right(), GAP);
+    // The tree gives each pane its frame and half the gap on each side.
+    let start = before.left() - GAP / 2.;
+    let width = before_right.right() + GAP / 2. - start;
 
     // Aim just beside the one-third snap point.
-    let width = before.size.width + before_right.size.width;
     let snapped_width = px((f32::from(width) / 3.).round());
     assert!(snapped_width < before.size.width);
-    let target = point(before.left() + snapped_width + px(4.), border.y);
+    let target = point(start + snapped_width + px(4.), before.center().y);
+    // Anywhere in the gap grabs the border: here, at its edge by the left
+    // frame.
+    let border = point(before.right(), before.center().y);
     cx.simulate_mouse_down(border, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
 
-    let (after_left, after_right) = grid.read_with(&cx, |grid, _| {
-        (bounds_of(grid, left), bounds_of(grid, right))
-    });
-    assert_eq!(after_left.size.width, snapped_width);
-    assert_eq!(after_right.size.width, width - snapped_width);
-    assert_eq!(after_right.origin.x, after_left.right());
+    let (after_left, after_right) =
+        grid.read_with(&cx, |grid, _| (frame_of(grid, left), frame_of(grid, right)));
+    assert_eq!(after_left.size.width, snapped_width - GAP);
+    assert_eq!(after_right.size.width, width - snapped_width - GAP);
+    assert_eq!(after_right.left() - after_left.right(), GAP);
 
     // Moving the mouse after the button is up changes nothing.
     cx.simulate_mouse_move(border, None, Modifiers::none());
     assert_eq!(
-        grid.read_with(&cx, |grid, _| bounds_of(grid, left)),
+        grid.read_with(&cx, |grid, _| frame_of(grid, left)),
         after_left
+    );
+
+    // The other edge of the gap grabs it too.
+    let border = point(after_right.left() - px(0.5), after_right.center().y);
+    let target = point(border.x + px(60.), border.y);
+    cx.simulate_mouse_down(border, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        grid.read_with(&cx, |grid, _| frame_of(grid, left))
+            .size
+            .width
+            > after_left.size.width
     );
 }
 
@@ -275,8 +304,9 @@ fn resizing_the_window_gives_every_pty_the_size_of_its_pane(cx: &mut TestAppCont
                 })
             },
         );
-        // The panes fill the framed panel below the tab bar. The panel has
-        // a 1 px border and 8 px of padding outside it on the right and bottom.
+        // The panes fill the panel below the tab bar. The panel has a 1 px
+        // border, drawn only around the other views, and 8 px of padding
+        // outside it on the right and bottom.
         let bar = cx.debug_bounds("tab-bar").expect("the tab bar is drawn");
         let sidebar = cx.debug_bounds("sidebar").expect("the sidebar is drawn");
         assert_eq!(bar.left(), sidebar.right() + px(1.));
@@ -292,13 +322,17 @@ fn resizing_the_window_gives_every_pty_the_size_of_its_pane(cx: &mut TestAppCont
         let total: f32 = grid.read_with(&cx, |grid, _| {
             let panes = grid.pane_bounds();
             assert_eq!(panes.len(), 3);
-            panes
+            for (id, content) in &panes {
+                let frame = frame_of(grid, *id);
+                assert!(frame.left() >= area.left() && frame.right() <= area.right());
+                assert!(frame.top() >= area.top() && frame.bottom() <= area.bottom());
+                assert!(content.left() > frame.left() && content.right() < frame.right());
+                assert!(content.top() > frame.top() && content.bottom() < frame.bottom());
+            }
+            // Each frame with half the gap around it.
+            grid.pane_frames()
                 .iter()
-                .map(|(_, b)| {
-                    assert!(b.left() >= area.left() && b.right() <= area.right());
-                    assert!(b.top() >= area.top() && b.bottom() <= area.bottom());
-                    f32::from(b.size.width) * f32::from(b.size.height)
-                })
+                .map(|(_, b)| f32::from(b.size.width + GAP) * f32::from(b.size.height + GAP))
                 .sum()
         });
         let pane_area = f32::from(area.size.width) * f32::from(area.size.height);
@@ -451,4 +485,75 @@ fn cmd_shift_enter_toggles_zoom_and_focus_move_unzooms(cx: &mut TestAppContext) 
     assert_eq!(grid.read_with(&cx, |grid, _| grid.focused()), left);
     assert!(is_focused(&grid, left, &mut cx));
     assert_eq!(grid.read_with(&cx, |grid, _| grid.pane_bounds()), before);
+}
+
+#[gpui::test]
+fn the_panes_without_the_focus_are_dimmed_when_there_are_several(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    let grid = grid(window, &mut cx);
+    // One pane is never dimmed.
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.dimmed_panes()), vec![]);
+
+    cx.simulate_keystrokes("cmd-d");
+    cx.run_until_parked();
+    let [left, right] = grid.read_with(&cx, |grid, _| grid.panes())[..] else {
+        panic!("expected two panes");
+    };
+    assert_eq!(
+        grid.read_with(&cx, |grid, _| grid.dimmed_panes()),
+        vec![left]
+    );
+
+    // The dim follows the focus.
+    cx.simulate_keystrokes("cmd-alt-left");
+    cx.run_until_parked();
+    assert_eq!(
+        grid.read_with(&cx, |grid, _| grid.dimmed_panes()),
+        vec![right]
+    );
+
+    // A zoomed pane is alone on view.
+    cx.simulate_keystrokes("cmd-shift-enter");
+    cx.run_until_parked();
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.dimmed_panes()), vec![]);
+    cx.simulate_keystrokes("cmd-shift-enter");
+    cx.run_until_parked();
+
+    // A dim of 0 turns it off.
+    let config = benterm_config::parse("[ui]\nunfocused_pane_dim = 0").unwrap();
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.apply_config(benterm_config::ConfigEvent::Applied(config), cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.dimmed_panes()), vec![]);
+}
+
+#[gpui::test]
+fn ctrl_cmd_equals_gives_the_panes_equal_sizes(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-d");
+    let grid = grid(window, &mut cx);
+    let [left, right] = grid.read_with(&cx, |grid, _| grid.panes())[..] else {
+        panic!("expected two panes");
+    };
+    let even = grid.read_with(&cx, |grid, _| grid.pane_bounds());
+    cx.simulate_keystrokes("ctrl-cmd-right ctrl-cmd-right");
+    cx.run_until_parked();
+    assert!(
+        grid.read_with(&cx, |grid, _| bounds_of(grid, left))
+            .size
+            .width
+            > grid
+                .read_with(&cx, |grid, _| bounds_of(grid, right))
+                .size
+                .width
+    );
+
+    cx.simulate_keystrokes("ctrl-cmd-=");
+    cx.run_until_parked();
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.pane_bounds()), even);
+    // The focus stays where it was.
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.focused()), right);
 }
