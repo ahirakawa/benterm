@@ -315,6 +315,21 @@ fn the_screen_tells_codex_too(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_screen_tells_antigravity_too(cx: &mut TestAppContext) {
+    let mut app = open_as(cx, Some("agy"));
+
+    app.show("antigravity-start");
+    app.wait_for_state(Some("antigravity"), AgentActivity::Done);
+    app.show("antigravity-working");
+    app.wait_for_state(Some("antigravity"), AgentActivity::Working);
+    app.show("antigravity-permission");
+    app.wait_for_state(Some("antigravity"), AgentActivity::Waiting);
+    assert_eq!(app.state().2, Some(WaitingFor::Permission));
+    app.show("antigravity-interrupted");
+    app.wait_until("the error", |app| app.status().state == AgentState::Error);
+}
+
+#[gpui::test]
 fn hooks_alone_tell_the_agent_and_its_state_at_once(cx: &mut TestAppContext) {
     let mut app = open(cx);
 

@@ -68,6 +68,19 @@ fn agent_lines(icon: AgentIcon) -> &'static [(&'static [(f32, f32)], bool)] {
             (&[(6., 6.2), (7.8, 8.), (6., 9.8)], false),
             (&[(8.8, 10.), (10.6, 10.)], false),
         ],
+        // An arch.
+        AgentIcon::Antigravity => &[(
+            &[
+                (2.2, 13.5),
+                (4.6, 9.8),
+                (6.2, 4.6),
+                (8., 2.6),
+                (9.8, 4.6),
+                (11.4, 9.8),
+                (13.8, 13.5),
+            ],
+            false,
+        )],
         // A diamond.
         AgentIcon::Agent => &[(&[(8., 2.), (14., 8.), (8., 14.), (2., 8.)], true)],
         // A window with a prompt in it.

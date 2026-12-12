@@ -219,7 +219,8 @@ impl HookRule {
 /// The fields are those of the hook's JSON input that decide the state,
 /// `hook_event_name`, `tool_name` and, for Claude Code's `Notification`,
 /// `notification_type`, and those that tell who sent the event,
-/// `session_id` and `agent_id`.
+/// `session_id` and `agent_id`. For Antigravity's `Stop`, the notification
+/// type is the reason the turn ended for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEvent {
     /// The [`AgentDefinition::id`] of the agent that sent the event.

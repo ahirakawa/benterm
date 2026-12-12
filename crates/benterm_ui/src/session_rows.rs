@@ -245,6 +245,7 @@ pub struct PlanView {
 pub enum AgentIcon {
     ClaudeCode,
     Codex,
+    Antigravity,
     /// An agent of a kind that is not built in.
     Agent,
     /// A program that is no agent and tells its state itself.
@@ -322,6 +323,7 @@ impl SessionRow {
         match self.agent {
             Some("claude") => AgentIcon::ClaudeCode,
             Some("codex") => AgentIcon::Codex,
+            Some("antigravity") => AgentIcon::Antigravity,
             Some(_) => AgentIcon::Agent,
             None if self.name.is_some() => AgentIcon::Agent,
             None => AgentIcon::Program,

@@ -1,14 +1,15 @@
 //! The definitions of the agents Benterm knows.
 //!
-//! The screen rules were written against Claude Code 2.1.330 and Codex
-//! 0.169.0; `tests/fixtures` holds made-up screens with the same footers
+//! The screen rules were written against Claude Code 2.1.330, Codex
+//! 0.169.0 and Antigravity CLI 1.5.29; `tests/fixtures` holds made-up screens with the same footers
 //! and dialogs, which they are checked against. The rules key on the footer
 //! each agent draws under its prompt or dialog, so they look only at the
 //! last few lines.
 //!
 //! The hook rules follow the events the same versions sent while the
 //! agents were recorded. The hook command passes `hook_event_name`,
-//! `tool_name` and `notification_type` from its JSON input.
+//! `tool_name` and `notification_type` from its JSON input, and gives
+//! what Antigravity calls by other names under these.
 
 use crate::definition::{AgentDefinition, HookRule, Matcher, Region, ScreenRule};
 use crate::state::{AgentState, WaitReason};
@@ -27,7 +28,7 @@ const GONE: AgentState = AgentState::Unknown;
 
 /// Every built-in definition.
 pub fn builtin() -> Vec<AgentDefinition> {
-    vec![claude_code(), codex()]
+    vec![claude_code(), codex(), antigravity()]
 }
 
 fn rule(state: AgentState, last_lines: usize, matcher: Matcher) -> ScreenRule {
@@ -165,6 +166,74 @@ pub fn codex() -> AgentDefinition {
             // A refused approval and a turn the user interrupted.
             HookRule::new("Interrupt", ERROR),
             HookRule::new("SessionEnd", GONE),
+        ],
+        session_start: Some("SessionStart"),
+    }
+}
+
+/// The CLI of Antigravity, `agy`.
+pub fn antigravity() -> AgentDefinition {
+    AgentDefinition {
+        id: "antigravity",
+        name: "Antigravity",
+        commands: &["agy"],
+        banner: Contains("Antigravity CLI"),
+        screen_rules: vec![
+            // Trusting the working directory at start-up:
+            // "↑/↓ Navigate · enter Confirm" at the bottom.
+            rule(
+                TRUST,
+                12,
+                All(vec![
+                    Contains("Do you trust the contents of this project?"),
+                    Contains("enter Confirm"),
+                ]),
+            ),
+            // ask_question: "↑/↓ Navigate · enter Select · esc Skip" above
+            // the footer. Its last option takes text of the user's own, so
+            // it is no question of choices.
+            rule(QUESTION, 2, Contains("esc Skip")),
+            // Approval of a command or of access to a file: the options
+            // "1. Yes, run command" or "1. Yes, allow access", then
+            // "↑/↓ Navigate" and the footer.
+            rule(
+                PERMISSION,
+                12,
+                All(vec![
+                    Contains("1. Yes, "),
+                    Contains("↑/↓ Navigate"),
+                    Contains("esc to cancel"),
+                ]),
+            ),
+            // The footer under the prompt box while a turn runs. While
+            // only a command it left running goes on, the footer is that
+            // of the prompt, and OSC 7501 tells that it works.
+            rule(WORKING, 2, LineStartsWith("esc to cancel")),
+            // The end of a turn that the user interrupted or refused, or
+            // that an error ended, right above the prompt box. No hook
+            // tells of the first two.
+            rule(
+                ERROR,
+                5,
+                Any(vec![
+                    LineStartsWith("⎿  Interrupted ·"),
+                    LineStartsWith("Error ID: "),
+                ]),
+            ),
+            // The prompt box and its footer.
+            rule(
+                DONE,
+                4,
+                Any(vec![LineStartsWith(">"), Contains("? for shortcuts")]),
+            ),
+        ],
+        hook_rules: vec![
+            // Before every call of the model, the first one of a turn too.
+            HookRule::new("PreInvocation", WORKING),
+            // The type is the reason the turn ended for.
+            HookRule::new("Stop", ERROR).notification_type("ERROR"),
+            HookRule::new("Stop", ERROR).notification_type("USER_CANCELED"),
+            HookRule::new("Stop", DONE),
         ],
         session_start: Some("SessionStart"),
     }

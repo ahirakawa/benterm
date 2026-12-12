@@ -8,7 +8,7 @@ mod detector;
 mod plan;
 mod state;
 
-pub use crate::agents::{builtin, claude_code, codex};
+pub use crate::agents::{antigravity, builtin, claude_code, codex};
 pub use crate::definition::{AgentDefinition, HookEvent, HookRule, Matcher, Region, ScreenRule};
 pub use crate::detector::Detector;
 pub use crate::plan::{Plan, PlanCounts, PlanItem, PlanStatus, PlanTracker, PlanUpdate};

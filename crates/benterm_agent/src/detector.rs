@@ -26,9 +26,10 @@ use crate::state::{AgentState, WaitReason};
 /// the user interrupts Claude Code, does not leave the state stuck, and a
 /// wrong one is put right.
 ///
-/// Only a hook event tells that a turn failed. The prompt the agent shows
-/// afterwards is the same as after a turn that went well, so it leaves the
-/// error as it is; the next turn ends it, by a hook event or on the screen.
+/// A hook event tells that a turn failed, and so does the screen of an
+/// agent whose rules tell it. The prompt the agent shows afterwards is
+/// the same as after a turn that went well, so it leaves the error as it
+/// is; the next turn ends it, by a hook event or on the screen.
 ///
 /// Every program started in the pane inherits the pane's id, so hook
 /// events also arrive from agents that are not the one in front: a
@@ -38,7 +39,10 @@ use crate::state::{AgentState, WaitReason};
 /// (working or waiting), and it never ends the session. Between turns any
 /// session may take over, so an agent started after the previous one died
 /// is not locked out; if that one died in the middle of a turn, the screen
-/// ends the turn first.
+/// ends the turn first. A turn only OSC 7501 has told the start of is
+/// nobody's yet: the first hook that tells a state in it says whose it
+/// is. An agent that goes on to another conversation, as Antigravity does
+/// after `/clear`, tells that it works before the first hook of it.
 ///
 /// The program in front of the pane's terminal, when the caller tells
 /// it with [`observe_front`](Self::observe_front), decides whether the
@@ -181,6 +185,9 @@ pub struct Detector {
     /// told that the turn is over or waits for the user. `None` once a
     /// hook told that the agent works, and for another run.
     rested_at_work: Option<u64>,
+    /// The program told that it began to work from rest, and no hook has
+    /// told a state since: any session of the agent may own the turn.
+    turn_unclaimed: bool,
 }
 
 /// What a program told of itself.
@@ -288,6 +295,7 @@ impl Detector {
             told_since_front: false,
             state_by_program: false,
             rested_at_work: None,
+            turn_unclaimed: false,
         }
     }
 
@@ -512,7 +520,7 @@ impl Detector {
         let other_agent = self.agent.is_some_and(|agent| agent != index);
         let other_session = self.owner.is_some() && event.session != self.owner;
         let in_a_turn = matches!(self.state, AgentState::Working | AgentState::Waiting(_));
-        if in_a_turn && (other_agent || other_session) {
+        if in_a_turn && (other_agent || (other_session && !self.turn_unclaimed)) {
             return;
         }
         let Some(state) = reported else {
@@ -551,6 +559,7 @@ impl Detector {
         self.named_by_screen = false;
         self.state = state;
         self.state_by_program = false;
+        self.turn_unclaimed = false;
         self.pending = None;
         // The work the program began before this hook is over, or waits
         // for the user.
@@ -584,6 +593,10 @@ impl Detector {
         let work_began = record.work != self.program_work;
         self.program_work = record.work;
         self.work_begun += u64::from(work_began);
+        if work_began {
+            self.turn_unclaimed =
+                !matches!(state_before, AgentState::Working | AgentState::Waiting(_));
+        }
         let told = Told {
             state: AgentState::of_program(&record.status),
             question: record.status.kind == Some(BlockKind::Question),
@@ -643,6 +656,7 @@ impl Detector {
             self.program_runs_ended += 1;
         }
         self.rested_at_work = None;
+        self.turn_unclaimed = false;
     }
 
     /// How many times the run of the program in front ended and what it

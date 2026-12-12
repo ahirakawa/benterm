@@ -226,6 +226,8 @@ pub(crate) fn resume_program(
             command.extend(role.launch_options());
             command.extend(["--".to_owned(), id.to_owned()]);
         }
+        // No role starts it.
+        benterm_session::Agent::Antigravity => return None,
     }
     let request = role_request(shells, role, role.name.clone(), command);
     crate::agents::program(&request, &shells.pty, shells.login_env.path()).ok()

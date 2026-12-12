@@ -296,6 +296,7 @@ pub struct RestrictedPane {
 pub enum Agent {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Agent {
@@ -304,6 +305,16 @@ impl Agent {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// The command that starts the agent.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "agy",
         }
     }
 
@@ -312,6 +323,7 @@ impl Agent {
         match id {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
     }
@@ -327,7 +339,7 @@ pub struct Conversation {
     id: String,
 }
 
-/// The longest id a conversation has. Both agents use UUIDs, of 36.
+/// The longest id a conversation has. The agents use UUIDs, of 36.
 const MAX_ID: usize = 128;
 
 impl Conversation {
@@ -348,7 +360,7 @@ impl Conversation {
     /// typed into a shell in the pane's directory.
     pub fn resume_command(&self) -> String {
         let [resume, id] = self.resume_args();
-        format!("{} {resume} {id}", self.agent.id())
+        format!("{} {resume} {id}", self.agent.command())
     }
 
     /// The arguments that select this conversation.
@@ -356,6 +368,7 @@ impl Conversation {
         let resume = match self.agent {
             Agent::Claude => "--resume",
             Agent::Codex => "resume",
+            Agent::Antigravity => "--conversation",
         };
         [resume, &self.id]
     }

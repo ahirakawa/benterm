@@ -1,0 +1,63 @@
+# Antigravity 1.5.29, put together from several sessions. It asks with
+# the query before it reports. Only the hooks Benterm installs are here,
+# and a Stop with work left running behind it is left out, as `benterm
+# hook` does not pass it on.
+osc state=blocked:kind=auth:app=antigravity
+is question
+osc state=blocked:kind=permission:app=antigravity
+is permission
+osc state=idle:app=antigravity
+is done
+
+# A prompt it answers with one word. The session starts with it.
+osc state=working:app=antigravity
+is working
+hook SessionStart
+hook PreInvocation
+osc state=working:app=antigravity
+hook Stop type=NO_TOOL_CALL
+is done
+osc state=done:app=antigravity
+is done
+work 1
+
+# A prompt to run a command, which it asks leave for and is refused. It
+# sends no Stop.
+osc state=idle:app=antigravity
+osc state=working:app=antigravity
+hook PreInvocation
+osc state=blocked:kind=permission:app=antigravity
+is permission
+osc state=idle:app=antigravity
+is done
+work 2
+
+# A question, which is answered.
+osc state=working:app=antigravity
+hook PreInvocation
+osc state=blocked:kind=question:app=antigravity
+is question
+osc state=working:app=antigravity
+hook PreInvocation
+is working
+hook Stop type=NO_TOOL_CALL
+osc state=done:app=antigravity
+is done
+work 4
+
+# A prompt it answers after the user cleared the conversation. It reports
+# `working` before the first hook of the new one.
+osc state=idle:app=antigravity
+osc state=working:app=antigravity
+hook SessionStart session=other
+hook PreInvocation session=other
+osc state=working:app=antigravity
+hook Stop type=NO_TOOL_CALL session=other
+is done
+osc state=done:app=antigravity
+is done
+
+# A prompt with no connection: no hook runs.
+osc state=error:app=antigravity
+is error
+work 5

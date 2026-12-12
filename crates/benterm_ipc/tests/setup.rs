@@ -1,12 +1,14 @@
 //! `benterm setup`: the hooks, the link on the PATH and the skill, in a
-//! home directory made for each test. The real `~/.claude` and `~/.codex`
-//! are never read or written.
+//! home directory made for each test. The real `~/.claude`, `~/.codex` and
+//! `~/.gemini` are never read or written.
 
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use benterm_ipc::setup::{self, CLAUDE_HOOK_EVENTS, CODEX_HOOK_EVENTS, SetupEnv};
+use benterm_ipc::setup::{
+    self, ANTIGRAVITY_HOOK_EVENTS, CLAUDE_HOOK_EVENTS, CODEX_HOOK_EVENTS, SetupEnv,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -81,6 +83,10 @@ impl Home {
 
     fn codex_hooks(&self) -> PathBuf {
         self.path(".codex/hooks.json")
+    }
+
+    fn antigravity_hooks(&self) -> PathBuf {
+        self.path(".gemini/config/hooks.json")
     }
 
     fn write(&self, relative: &str, text: &str) {
@@ -196,6 +202,53 @@ fn install_adds_the_hook_to_every_event_of_settings_without_hooks() {
             entries(event, &home.hook("codex"), &home.check("codex"))
         );
     }
+}
+
+#[test]
+fn install_adds_a_set_of_hooks_for_antigravity_and_uninstall_takes_it_out() {
+    let home = Home::new();
+    let own = json!({"guard": {"enabled": true, "Stop": [{"command": "say done"}]}});
+    home.write(".gemini/config/hooks.json", &own.to_string());
+
+    let ran = home.run(&["install"], "y\n");
+
+    assert_eq!(ran.code, 0, "{}{}", ran.stdout, ran.stderr);
+    let hooks = home.json(&home.antigravity_hooks());
+    assert_eq!(event_names(&hooks), ["guard", "benterm"]);
+    assert_eq!(hooks["guard"], own["guard"]);
+    assert_eq!(event_names(&hooks["benterm"]), ANTIGRAVITY_HOOK_EVENTS);
+    for event in ANTIGRAVITY_HOOK_EVENTS {
+        assert_eq!(
+            hooks["benterm"][event],
+            json!([{"type": "command", "command": home.hook("antigravity")}])
+        );
+    }
+    let again = home.run(&["install"], "");
+    assert!(
+        again.stdout.contains("Nothing to change."),
+        "{}",
+        again.stdout
+    );
+
+    home.run(&["uninstall"], "y\n");
+    assert_eq!(home.json(&home.antigravity_hooks()), own);
+}
+
+#[test]
+fn install_rewrites_a_hook_of_antigravity_that_names_only_benterm() {
+    let home = Home::new();
+    home.write(
+        ".gemini/config/hooks.json",
+        r#"{"benterm": {"Stop": [{"command": "benterm hook --agent antigravity", "timeout": 5}]}}"#,
+    );
+
+    home.run(&["install"], "y\n");
+
+    let hooks = home.json(&home.antigravity_hooks());
+    assert_eq!(
+        hooks["benterm"]["Stop"],
+        json!([{"command": home.hook("antigravity"), "timeout": 5}])
+    );
 }
 
 #[test]

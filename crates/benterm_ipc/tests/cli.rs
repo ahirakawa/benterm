@@ -540,6 +540,52 @@ fn hook_reports_the_event_of_the_callers_pane_with_what_the_agent_passed() {
     );
 }
 
+/// The input of a hook of Antigravity, which has names of its own.
+fn antigravity_input(event: &str, conversation: &str, idle: bool) -> String {
+    format!(
+        r#"{{"hookEventName":"{event}","conversationId":"{conversation}","rootConversationId":"c1","cwd":"/x","lastUserInput":"tea","terminationReason":"ERROR","fullyIdle":{idle}}}"#
+    )
+}
+
+const ANTIGRAVITY_HOOK: [&str; 3] = ["hook", "--agent", "antigravity"];
+
+#[test]
+fn hook_reads_the_input_of_antigravity() {
+    for (conversation, subagent) in [("c1", None), ("c2", Some("c2"))] {
+        let server = start_server();
+        let input = antigravity_input("Stop", conversation, true);
+        let run = run_with(&pane_env(&server), &input, &ANTIGRAVITY_HOOK);
+
+        assert_quiet(&run);
+        assert_eq!(run.stderr, "");
+        assert_eq!(
+            reported(&server),
+            ReportHook {
+                pane: PaneId::new(3),
+                agent: "antigravity".into(),
+                event: "Stop".into(),
+                tool_name: None,
+                notification_type: Some("ERROR".into()),
+                session_id: Some(conversation.into()),
+                agent_id: subagent.map(Into::into),
+                tool_input: None,
+                tool_response: None,
+            }
+        );
+    }
+}
+
+#[test]
+fn hook_keeps_a_stop_of_antigravity_with_work_left_running_to_itself() {
+    let server = start_server();
+    let input = antigravity_input("Stop", "c1", false);
+    let run = run_with(&pane_env(&server), &input, &ANTIGRAVITY_HOOK);
+
+    assert_quiet(&run);
+    assert_eq!(run.stderr, "");
+    assert!(server.app.requests().is_empty());
+}
+
 #[test]
 fn hook_passes_the_tool_the_notification_type_and_the_subagent() {
     let server = start_server();
