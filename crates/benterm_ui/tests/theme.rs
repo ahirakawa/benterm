@@ -4,7 +4,8 @@
 use benterm_config::{Config, parse};
 use benterm_core::{Color, Rgb};
 use benterm_layout::WorkspaceColor;
-use benterm_ui::theme::Theme;
+use benterm_ui::program_icon::ProgramIcon;
+use benterm_ui::theme::{ProgramColors, Theme};
 
 fn from_toml(text: &str) -> Theme {
     Theme::from_config(&parse(text).unwrap().config)
@@ -596,4 +597,65 @@ fn the_reported_colors_say_whether_the_pane_background_is_see_through() {
             .reported_colors()
             .background_is_translucent
     );
+}
+
+#[test]
+fn each_kind_of_program_has_a_square_of_its_own_color() {
+    let theme = Theme::default();
+    let kinds = [
+        ProgramIcon::ClaudeCode,
+        ProgramIcon::Codex,
+        ProgramIcon::Antigravity,
+        ProgramIcon::Shell,
+        ProgramIcon::Other,
+    ];
+    assert_eq!(
+        kinds.map(|kind| theme.tabs.program_colors.of(kind)),
+        [
+            Rgb(0xd9, 0x77, 0x57),
+            Rgb(0x2f, 0x9e, 0x8f),
+            Rgb(0x4c, 0x8d, 0xf6),
+            Rgb(0x6b, 0x72, 0x80),
+            Rgb(0x8b, 0x6f, 0xd6),
+        ]
+    );
+    // The header of a pane and its tab show the same icon.
+    assert_eq!(theme.panes.program_colors, theme.tabs.program_colors);
+}
+
+#[test]
+fn the_squares_of_the_programs_take_the_colors_of_the_config() {
+    let theme = from_toml("[colors.program]\ncodex = \"#010203\"\n");
+    assert_eq!(
+        theme.tabs.program_colors.of(ProgramIcon::Codex),
+        Rgb(1, 2, 3)
+    );
+    assert_eq!(
+        theme.panes.program_colors.of(ProgramIcon::Codex),
+        Rgb(1, 2, 3)
+    );
+    // The others keep their defaults.
+    assert_eq!(
+        theme.tabs.program_colors.of(ProgramIcon::Shell),
+        Theme::default().tabs.program_colors.shell
+    );
+}
+
+#[test]
+fn the_mark_of_a_program_is_white_unless_its_square_is_light() {
+    let white = Rgb(0xff, 0xff, 0xff);
+    let defaults = Theme::default().tabs.program_colors;
+    for square in [
+        defaults.claude,
+        defaults.codex,
+        defaults.antigravity,
+        defaults.shell,
+        defaults.other,
+        Rgb(0, 0, 0),
+    ] {
+        assert_eq!(ProgramColors::mark_on(square), white, "{square:?}");
+    }
+    for square in [white, Rgb(0xf0, 0xe6, 0x8c), Rgb(0xd4, 0xd6, 0xdb)] {
+        assert_eq!(ProgramColors::mark_on(square), Rgb(0, 0, 0), "{square:?}");
+    }
 }

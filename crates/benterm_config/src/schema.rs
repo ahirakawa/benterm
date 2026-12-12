@@ -144,6 +144,18 @@ color_group! {
 }
 
 color_group! {
+    /// The icons of the programs in front of the panes, in the tabs and
+    /// in the headers of the panes: the square behind each kind's mark.
+    ProgramColors from Palette {
+        claude = |_| hex(0xd97757),
+        codex = |_| hex(0x2f9e8f),
+        antigravity = |_| hex(0x4c8df6),
+        shell = |_| hex(0x6b7280),
+        other = |_| hex(0x8b6fd6),
+    }
+}
+
+color_group! {
     TabColors from Palette {
         bar_background = |p| p.panel,
         text = |p| p.text_muted,
@@ -277,6 +289,7 @@ pub struct Colors {
     pub titlebar: TitlebarColors,
     pub sidebar: SidebarColors,
     pub workspace: WorkspaceColors,
+    pub program: ProgramColors,
     pub tab: TabColors,
     pub pane: PaneColors,
     pub diff: DiffColors,
@@ -295,6 +308,7 @@ impl Colors {
         ("titlebar", TitlebarColors::KEYS),
         ("sidebar", SidebarColors::KEYS),
         ("workspace", WorkspaceColors::KEYS),
+        ("program", ProgramColors::KEYS),
         ("tab", TabColors::KEYS),
         ("pane", PaneColors::KEYS),
         ("diff", DiffColors::KEYS),
@@ -313,6 +327,7 @@ impl Colors {
             titlebar: TitlebarColors::derive(p),
             sidebar: SidebarColors::derive(p),
             workspace: WorkspaceColors::derive(p),
+            program: ProgramColors::derive(p),
             tab: TabColors::derive(p),
             pane: PaneColors::derive(p),
             diff: DiffColors::derive(p),
@@ -344,6 +359,7 @@ impl Colors {
             titlebar: sub!(TitlebarColors, "titlebar"),
             sidebar: sub!(SidebarColors, "sidebar"),
             workspace: sub!(WorkspaceColors, "workspace"),
+            program: sub!(ProgramColors, "program"),
             tab: sub!(TabColors, "tab"),
             pane: sub!(PaneColors, "pane"),
             diff: sub!(DiffColors, "diff"),

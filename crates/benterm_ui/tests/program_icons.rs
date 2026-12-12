@@ -119,7 +119,7 @@ fn a_tab_shows_its_icon_then_its_name_then_its_progress(cx: &mut TestAppContext)
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     let progress = wait_for(&mut cx, "tab-progress-0");
     let name = bounds(&mut cx, "tab-0-label".to_owned()).expect("the name is drawn");
-    let icon = ["shell", "program", "claude-code", "codex"]
+    let icon = ["shell", "program", "claude-code", "codex", "antigravity"]
         .into_iter()
         .find_map(|kind| bounds(&mut cx, format!("tab-0-icon-{kind}")))
         .expect("the icon is drawn");

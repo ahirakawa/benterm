@@ -31,7 +31,9 @@ use crate::design::{PANE_DROP_ALPHA, PANE_GAP};
 use crate::icons;
 use crate::program_icon::ProgramIcon;
 use crate::terminal_view::{StartedTerminal, TerminalEvent, TerminalView, hsla};
-use crate::theme::{PaneTheme, RADIUS_CARD, RADIUS_CONTROL, TerminalTheme, Theme, small_text};
+use crate::theme::{
+    PaneTheme, ProgramColors, RADIUS_CARD, RADIUS_CONTROL, TerminalTheme, Theme, small_text,
+};
 use crate::tooltip::Tooltip;
 
 actions!(
@@ -1668,11 +1670,15 @@ impl PaneGrid {
                                 format!("pane-icon-{}-{}", id.get(), icon.name())
                             })
                             .flex_none()
-                            .child(icons::program(
-                                icon,
-                                hsla(theme.header_text),
-                                theme.font_size,
-                            ))
+                            .child({
+                                let square = theme.program_colors.of(icon);
+                                icons::program(
+                                    icon,
+                                    hsla(square),
+                                    hsla(ProgramColors::mark_on(square)),
+                                    theme.font_size,
+                                )
+                            })
                     }))
                     .children(name.map(|name| div().flex_none().child(name)))
                     .children(detail.map(|detail| div().min_w_0().truncate().child(detail))),

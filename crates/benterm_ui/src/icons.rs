@@ -2,9 +2,13 @@
 //! as paths of our own: the kinds of the agents, the eye that opens a
 //! peek, the programs in front of the panes, and the buttons that split
 //! and zoom a pane. Each is drawn in one
-//! color of the theme, so the shapes are what tells them apart.
+//! color of the theme, so the shapes are what tells them apart; the
+//! programs alone have a mark on a square of their own color.
 
-use gpui::{Bounds, Hsla, IntoElement, PathBuilder, Pixels, Styled, Window, canvas, point, px};
+use gpui::{
+    Bounds, Hsla, IntoElement, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, StrokeOptions,
+    Styled, Window, canvas, fill, point, px,
+};
 
 use crate::program_icon::ProgramIcon;
 use crate::session_rows::AgentIcon;
@@ -275,55 +279,87 @@ pub(crate) fn maximize(color: Hsla, side: f32) -> impl IntoElement {
     .size(px(side))
 }
 
+/// Strokes a line of a mark on the square of a program's icon, with
+/// round ends and corners. `build` draws the line with `at`, which
+/// places a point given in sixteenths of the icon's side.
+fn mark(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    build: impl FnOnce(&mut PathBuilder, &dyn Fn(f32, f32) -> gpui::Point<Pixels>),
+) {
+    let side = f32::from(bounds.size.width);
+    let at = |x: f32, y: f32| bounds.origin + point(px(x / 16. * side), px(y / 16. * side));
+    let mut line = PathBuilder::stroke(px(STROKE)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: STROKE,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+    build(&mut line, &at);
+    if let Ok(path) = line.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Strokes the line through `points` as [`mark`] does.
+fn mark_line(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, points: &[(f32, f32)]) {
+    let Some(((x, y), rest)) = points.split_first() else {
+        return;
+    };
+    mark(window, bounds, color, |line, at| {
+        line.move_to(at(*x, *y));
+        for (x, y) in rest {
+            line.line_to(at(*x, *y));
+        }
+    });
+}
+
+/// The share of the icon's side the corners of its square are rounded by.
+const PROGRAM_CORNER: f32 = 3.6 / 16.;
+
 /// The icon of the program in front of a pane, `side` points wide and
-/// high. The agents have the icons of the sidebar. A shell is a prompt,
-/// and any other program a ring around a dot.
-pub(crate) fn program(icon: ProgramIcon, color: Hsla, side: f32) -> impl IntoElement {
+/// high: a rounded square of color `square` with a mark of color `on` on
+/// it. Claude Code is a star of three strokes, Codex and a shell a
+/// prompt, Antigravity an arch, and any other program a dot. The colors
+/// of the squares tell the two prompts apart.
+pub(crate) fn program(icon: ProgramIcon, square: Hsla, on: Hsla, side: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| match icon {
-            ProgramIcon::ClaudeCode | ProgramIcon::Codex => {
-                let agent = if icon == ProgramIcon::ClaudeCode {
-                    AgentIcon::ClaudeCode
-                } else {
-                    AgentIcon::Codex
-                };
-                for (points, closed) in agent_lines(agent) {
-                    stroke(window, bounds, color, points, *closed);
+        move |bounds, (), window, _| {
+            window.paint_quad(fill(bounds, square).corner_radii(px(side * PROGRAM_CORNER)));
+            match icon {
+                ProgramIcon::ClaudeCode => {
+                    mark_line(window, bounds, on, &[(8., 3.2), (8., 12.8)]);
+                    mark_line(window, bounds, on, &[(3.8, 5.6), (12.2, 10.4)]);
+                    mark_line(window, bounds, on, &[(3.8, 10.4), (12.2, 5.6)]);
                 }
-            }
-            ProgramIcon::Shell => {
-                stroke(
-                    window,
-                    bounds,
-                    color,
-                    &[(2.5, 4.), (7., 8.), (2.5, 12.)],
-                    false,
-                );
-                stroke(window, bounds, color, &[(8.5, 12.5), (14., 12.5)], false);
-            }
-            ProgramIcon::Other => {
-                let scale = f32::from(bounds.size.width) / 16.;
-                let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
-                let mut ring = PathBuilder::stroke(px(STROKE));
-                ring.move_to(at(8., 2.));
-                ring.curve_to(at(14., 8.), at(14., 2.));
-                ring.curve_to(at(8., 14.), at(14., 14.));
-                ring.curve_to(at(2., 8.), at(2., 14.));
-                ring.curve_to(at(8., 2.), at(2., 2.));
-                ring.close();
-                if let Ok(path) = ring.build() {
-                    window.paint_path(path, color);
+                ProgramIcon::Codex => {
+                    mark_line(window, bounds, on, &[(4.4, 5.2), (7.4, 8.), (4.4, 10.8)]);
+                    mark_line(window, bounds, on, &[(8.6, 11.), (11.8, 11.)]);
                 }
-                let mut dot = PathBuilder::fill();
-                dot.move_to(at(8., 6.));
-                dot.curve_to(at(10., 8.), at(10., 6.));
-                dot.curve_to(at(8., 10.), at(10., 10.));
-                dot.curve_to(at(6., 8.), at(6., 10.));
-                dot.curve_to(at(8., 6.), at(6., 6.));
-                dot.close();
-                if let Ok(path) = dot.build() {
-                    window.paint_path(path, color);
+                ProgramIcon::Antigravity => mark(window, bounds, on, |line, at| {
+                    line.move_to(at(4.2, 12.4));
+                    line.cubic_bezier_to(at(8., 3.8), at(6.4, 10.6), at(6.7, 3.8));
+                    line.cubic_bezier_to(at(11.8, 12.4), at(9.3, 3.8), at(9.6, 10.6));
+                }),
+                ProgramIcon::Shell => {
+                    mark_line(window, bounds, on, &[(4., 4.6), (7.6, 8.), (4., 11.4)]);
+                    mark_line(window, bounds, on, &[(8.6, 11.6), (12.2, 11.6)]);
+                }
+                ProgramIcon::Other => {
+                    let scale = f32::from(bounds.size.width) / 16.;
+                    let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+                    let mut dot = PathBuilder::fill();
+                    dot.move_to(at(8., 5.6));
+                    dot.curve_to(at(10.4, 8.), at(10.4, 5.6));
+                    dot.curve_to(at(8., 10.4), at(10.4, 10.4));
+                    dot.curve_to(at(5.6, 8.), at(5.6, 10.4));
+                    dot.curve_to(at(8., 5.6), at(5.6, 5.6));
+                    dot.close();
+                    if let Ok(path) = dot.build() {
+                        window.paint_path(path, on);
+                    }
                 }
             }
         },
