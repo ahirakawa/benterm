@@ -124,6 +124,15 @@ icon_5 = "#5fc4d0"
 icon_6 = "#e07fa8"
 icon_text = "#1e1f22"  # palette.background
 
+# The icons of the programs in front of the panes, in the tabs and in the
+# headers of the panes: the square behind each kind's mark.
+[colors.program]
+claude = "#d97757"
+codex = "#2f9e8f"
+antigravity = "#4c8df6"
+shell = "#6b7280"
+other = "#8b6fd6"
+
 [colors.tab]
 bar_background = "#25262a"  # palette.panel
 text = "#8b8f98"  # palette.text_muted

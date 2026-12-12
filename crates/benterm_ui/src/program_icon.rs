@@ -1,6 +1,10 @@
 //! Which icon stands for the program in front of a pane, in its tab and
 //! in its header.
 
+/// The name of the command of Antigravity. Benterm follows no state of
+/// it, so it is known by the program in front alone.
+const ANTIGRAVITY: &str = "agy";
+
 /// The names the shells are called by.
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
@@ -11,6 +15,7 @@ const SHELLS: &[&str] = &[
 pub enum ProgramIcon {
     ClaudeCode,
     Codex,
+    Antigravity,
     Shell,
     /// Any other program, and a browser.
     Other,
@@ -28,6 +33,7 @@ impl ProgramIcon {
             // Not read yet: the pane runs the shell it started with.
             (None, None) => Self::Shell,
             (None, Some(name)) if SHELLS.contains(&name) => Self::Shell,
+            (None, Some(ANTIGRAVITY)) => Self::Antigravity,
             (None, Some(_)) => Self::Other,
         }
     }
@@ -37,6 +43,7 @@ impl ProgramIcon {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::Shell => "shell",
             Self::Other => "program",
         }
@@ -82,6 +89,7 @@ mod tests {
                 "{other}"
             );
         }
+        assert_eq!(ProgramIcon::of(None, Some("agy")), ProgramIcon::Antigravity);
         // An agent of a kind that is not built in.
         assert_eq!(
             ProgramIcon::of(Some("aider"), Some("zsh")),

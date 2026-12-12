@@ -47,6 +47,7 @@ fn setting_keys_cover_every_section() {
         "colors.workspace.icon_1",
         "colors.workspace.icon_6",
         "colors.workspace.icon_text",
+        "colors.program.antigravity",
         "colors.diff.removed_background",
         "colors.menu.selected_background",
         "terminal.font_family",

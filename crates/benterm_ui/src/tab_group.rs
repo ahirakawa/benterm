@@ -23,7 +23,7 @@ use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::pane_grid::{FirstPane, PaneGrid, PaneGridEvent, RestoredPanes, SpawnTerminal};
 use crate::tab_panes::PaneListHover;
 use crate::terminal_view::hsla;
-use crate::theme::{TabTheme, Theme};
+use crate::theme::{ProgramColors, TabTheme, Theme};
 
 actions!(
     tab,
@@ -101,6 +101,8 @@ const ATTENTION_MARK: f32 = 6.;
 /// The width of the field for a tab's name, which takes the place of the
 /// label while the name is typed.
 const NAME_FIELD_WIDTH: f32 = 140.;
+/// The opacity of the icon of a tab that is not the selected one.
+const UNSELECTED_ICON: f32 = 0.5;
 
 /// The label a tab shows while the program in its focused pane has set no
 /// title.
@@ -799,15 +801,17 @@ impl TabGroup {
                     )
                 })
                 .children(icon.map(|icon| {
-                    let color = if active {
-                        theme.active_text
-                    } else {
-                        theme.text
-                    };
+                    let square = theme.program_colors.of(icon);
                     div()
                         .debug_selector(move || format!("tab-{position}-icon-{}", icon.name()))
                         .flex_none()
-                        .child(crate::icons::program(icon, hsla(color), theme.font_size))
+                        .when(!active, |icon| icon.opacity(UNSELECTED_ICON))
+                        .child(crate::icons::program(
+                            icon,
+                            hsla(square),
+                            hsla(ProgramColors::mark_on(square)),
+                            theme.font_size,
+                        ))
                 }))
                 .map(|tab| match field {
                     // A press in the field stays there, and does not

@@ -8,6 +8,7 @@ use benterm_core::{Color, ReportedColors, Rgb};
 use benterm_layout::WorkspaceColor;
 
 use crate::input::KeyOptions;
+use crate::program_icon::ProgramIcon;
 
 /// The monospace font every macOS has, used when none of the configured
 /// families is installed.
@@ -297,6 +298,8 @@ pub struct TabTheme {
     pub active_text: Rgb,
     /// The line under the selected tab.
     pub active_indicator: Rgb,
+    /// The icons of the programs in front of the tabs' panes.
+    pub program_colors: ProgramColors,
     /// The lines between tabs and under the bar.
     pub separator: Rgb,
     /// The mark of a tab with a pane that needs the user.
@@ -319,6 +322,7 @@ impl TabTheme {
             active_background: rgb(c.active_background),
             active_text: rgb(c.active_text),
             active_indicator: rgb(c.active_indicator),
+            program_colors: ProgramColors::from_config(config),
             separator: rgb(c.separator),
             attention: rgb(c.attention),
             // The config has no tab color for it, so it takes the palette
@@ -348,6 +352,8 @@ pub struct PaneTheme {
     pub header_text: Rgb,
     /// The line under the header.
     pub header_border: Rgb,
+    /// The icon of the program in front, at the left of the header.
+    pub program_colors: ProgramColors,
     /// The buttons of the header while the mouse is over the header.
     pub button_text: Rgb,
     /// The opacity of the terminal background painted over a pane without
@@ -370,6 +376,7 @@ impl PaneTheme {
             header_background: rgb(c.header_background),
             header_text: rgb(c.header_text),
             header_border: rgb(c.header_border),
+            program_colors: ProgramColors::from_config(config),
             // The config has no pane colors for them, so they take the
             // palette colors the buttons of the tab bar take.
             button_text: rgb(config.palette.text),
@@ -378,6 +385,61 @@ impl PaneTheme {
             // The config never gives an empty list.
             font_family: config.ui.font.family[0].clone(),
             font_size: config.ui.font.size,
+        }
+    }
+}
+
+/// The squares behind the marks of the icons of the programs in front
+/// of the panes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgramColors {
+    pub claude: Rgb,
+    pub codex: Rgb,
+    pub antigravity: Rgb,
+    pub shell: Rgb,
+    pub other: Rgb,
+}
+
+impl ProgramColors {
+    fn from_config(config: &Config) -> Self {
+        let c = &config.colors.program;
+        Self {
+            claude: rgb(c.claude),
+            codex: rgb(c.codex),
+            antigravity: rgb(c.antigravity),
+            shell: rgb(c.shell),
+            other: rgb(c.other),
+        }
+    }
+
+    /// The square of the icon of `icon`.
+    pub fn of(&self, icon: ProgramIcon) -> Rgb {
+        match icon {
+            ProgramIcon::ClaudeCode => self.claude,
+            ProgramIcon::Codex => self.codex,
+            ProgramIcon::Antigravity => self.antigravity,
+            ProgramIcon::Shell => self.shell,
+            ProgramIcon::Other => self.other,
+        }
+    }
+
+    /// The color of a mark on a square of color `square`: white, or
+    /// black on a square too light for white to be read on.
+    pub fn mark_on(square: Rgb) -> Rgb {
+        let linear = |channel: u8| {
+            let c = f32::from(channel) / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let Rgb(r, g, b) = square;
+        let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+        if luminance > 0.5 {
+            Rgb(0, 0, 0)
+        } else {
+            Rgb(0xff, 0xff, 0xff)
         }
     }
 }
