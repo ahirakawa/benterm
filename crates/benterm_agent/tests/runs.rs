@@ -12,6 +12,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use benterm_agent::{AgentState, Detector, HookEvent};
+use benterm_core::{ProgramRecord, ProgramState, ProgramStatus};
 use common::{definitions, screen_of};
 use proptest::prelude::*;
 
@@ -226,6 +227,48 @@ fn with_an_agent_in_front_the_start_of_another_session_changes_nothing() {
         assert_eq!(detector.state(), AgentState::Done, "{name}");
         assert_eq!(detector.owner(), Some("outer"), "{name}");
     }
+}
+
+/// A report of the program that it is in `state`, with the count of work
+/// it has begun.
+fn told(state: ProgramState, serial: u64, work: u64) -> ProgramRecord {
+    ProgramRecord {
+        status: ProgramStatus {
+            state,
+            id: None,
+            kind: None,
+            progress: None,
+            app: None,
+            title: None,
+            msg: None,
+        },
+        serial,
+        work,
+    }
+}
+
+#[test]
+fn the_first_hook_of_a_turn_only_the_program_told_says_whose_it_is() {
+    // The process stays, and goes on to another conversation.
+    let agy = |session: &str, name: &str| HookEvent::new("antigravity", name).with_session(session);
+    let mut detector = Detector::new(definitions());
+    let t = Instant::now();
+    detector.observe_front_process(100, &args(&["agy"]));
+    detector.observe_program(Some(&told(ProgramState::Working, 1, 1)));
+    detector.observe_hook(&agy("a", "PreInvocation"), t);
+    assert_eq!(detector.owner(), Some("a"));
+    // The user interrupts the turn, for which no hook comes.
+    detector.observe_program(Some(&told(ProgramState::Idle, 2, 1)));
+    detector.observe_program(Some(&told(ProgramState::Working, 3, 2)));
+    detector.observe_hook(&agy("b", "PreInvocation"), t);
+    assert_eq!(detector.owner(), Some("b"));
+    // From then on the turn has its owner, also when it goes on after a
+    // wait for the user.
+    detector.observe_hook(&agy("nested", "PreInvocation"), t);
+    detector.observe_program(Some(&told(ProgramState::Blocked, 4, 2)));
+    detector.observe_program(Some(&told(ProgramState::Working, 5, 3)));
+    detector.observe_hook(&agy("nested", "PreInvocation"), t);
+    assert_eq!(detector.owner(), Some("b"));
 }
 
 #[test]

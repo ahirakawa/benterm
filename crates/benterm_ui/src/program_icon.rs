@@ -1,8 +1,8 @@
 //! Which icon stands for the program in front of a pane, in its tab and
 //! in its header.
 
-/// The name of the command of Antigravity. Benterm follows no state of
-/// it, so it is known by the program in front alone.
+/// The name of the command of Antigravity, which tells its icon also
+/// before the agent is recognised.
 const ANTIGRAVITY: &str = "agy";
 
 /// The names the shells are called by.
@@ -29,6 +29,7 @@ impl ProgramIcon {
         match (agent, front) {
             (Some("claude"), _) => Self::ClaudeCode,
             (Some("codex"), _) => Self::Codex,
+            (Some("antigravity"), _) => Self::Antigravity,
             (Some(_), _) => Self::Other,
             // Not read yet: the pane runs the shell it started with.
             (None, None) => Self::Shell,
@@ -68,6 +69,12 @@ mod tests {
             ProgramIcon::of(Some("codex"), Some("codex")),
             ProgramIcon::Codex
         );
+        for front in [Some("agy"), Some("sh"), None] {
+            assert_eq!(
+                ProgramIcon::of(Some("antigravity"), front),
+                ProgramIcon::Antigravity
+            );
+        }
     }
 
     #[test]

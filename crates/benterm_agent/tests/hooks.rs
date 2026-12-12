@@ -92,6 +92,24 @@ fn codex_hook_events_give_their_states() {
 }
 
 #[test]
+fn antigravity_hook_events_give_their_states() {
+    let event = |name| HookEvent::new("antigravity", name);
+    let stop = |reason| event("Stop").with_notification_type(reason);
+    follow(
+        "antigravity",
+        &[
+            (event("SessionStart"), AgentState::Unknown),
+            (event("PreInvocation"), WORKING),
+            (stop("NO_TOOL_CALL"), DONE),
+            (event("PreInvocation"), WORKING),
+            (stop("ERROR"), ERROR),
+            (event("PreInvocation"), WORKING),
+            (stop("USER_CANCELED"), ERROR),
+        ],
+    );
+}
+
+#[test]
 fn hook_rules_can_match_the_tool_and_the_notification_type() {
     let rule = HookRule::new("PreToolUse", AgentState::Working);
     let question = HookRule::new("PreToolUse", AgentState::Waiting(WaitReason::Question))

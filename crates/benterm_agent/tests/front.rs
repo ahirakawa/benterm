@@ -36,6 +36,7 @@ fn an_agent_in_front_is_named_by_how_it_was_started() {
         (&["claude", "--model", "opus"], Some("claude")),
         (&["/opt/tools/bin/claude"], Some("claude")),
         (&["codex", "-s", "workspace-write"], Some("codex")),
+        (&["agy", "--conversation", "x"], Some("antigravity")),
         // A script run by its interpreter, as npm installs them.
         (
             &["node", "/opt/homebrew/bin/claude", "--resume"],

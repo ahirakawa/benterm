@@ -319,7 +319,8 @@ pub struct PaneList {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportHook {
     pub pane: PaneId,
-    /// Which agent the hook belongs to: `claude` or `codex`.
+    /// Which agent the hook belongs to: `claude`, `codex` or
+    /// `antigravity`.
     pub agent: String,
     /// The name of the hook event, such as `Stop`.
     pub event: String,

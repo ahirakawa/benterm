@@ -1,4 +1,4 @@
-//! The built-in definitions against made-up Claude Code and Codex screens.
+//! The built-in definitions against made-up screens of the agents.
 //!
 //! The logs in `tests/fixtures` are written from the scenes in
 //! `tests/scenes`, which say how each screen is put together and which
@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use benterm_agent::{AgentState, Detector, WaitReason, builtin, claude_code, codex};
+use benterm_agent::{AgentState, Detector, WaitReason, antigravity, builtin, claude_code, codex};
 use benterm_log::screen_text;
 use common::{final_screen, fixture_path, screens};
 
@@ -48,6 +48,38 @@ const CODEX: &[(&str, AgentState)] = &[
     ("codex/question", AgentState::Waiting(WaitReason::Question)),
 ];
 
+const ANTIGRAVITY: &[(&str, AgentState)] = &[
+    ("antigravity/trust", AgentState::Waiting(WaitReason::Trust)),
+    ("antigravity/idle", AgentState::Done),
+    // A draft takes the hint out of the footer.
+    ("antigravity/draft", AgentState::Done),
+    ("antigravity/working", AgentState::Working),
+    ("antigravity/background", AgentState::Working),
+    ("antigravity/left-running", AgentState::Done),
+    ("antigravity/done", AgentState::Done),
+    (
+        "antigravity/permission",
+        AgentState::Waiting(WaitReason::Permission),
+    ),
+    (
+        "antigravity/access",
+        AgentState::Waiting(WaitReason::Permission),
+    ),
+    // ask_question may take an answer of its own as well as a choice.
+    (
+        "antigravity/question",
+        AgentState::Waiting(WaitReason::Question),
+    ),
+    ("antigravity/interrupted", AgentState::Error),
+    ("antigravity/error", AgentState::Error),
+    ("antigravity/after-error", AgentState::Done),
+];
+
+/// The screens of every agent.
+fn all_screens() -> impl Iterator<Item = &'static (&'static str, AgentState)> {
+    CLAUDE.iter().chain(CODEX).chain(ANTIGRAVITY)
+}
+
 #[test]
 fn claude_code_screens_give_their_states() {
     let definition = claude_code();
@@ -73,12 +105,25 @@ fn codex_screens_give_their_states() {
 }
 
 #[test]
-fn the_other_agent_does_not_claim_a_screen() {
-    for (name, _) in CLAUDE {
-        assert!(!codex().shows_banner(&final_screen(name)), "{name}");
+fn antigravity_screens_give_their_states() {
+    let definition = antigravity();
+    for (name, expected) in ANTIGRAVITY {
+        assert_eq!(
+            definition.screen_state(&final_screen(name)),
+            Some(*expected),
+            "{name}"
+        );
     }
-    for (name, _) in CODEX {
-        assert!(!claude_code().shows_banner(&final_screen(name)), "{name}");
+}
+
+#[test]
+fn the_other_agents_do_not_claim_a_screen() {
+    for (name, _) in all_screens() {
+        for definition in builtin() {
+            if !name.starts_with(&format!("{}/", definition.id)) {
+                assert!(!definition.shows_banner(&final_screen(name)), "{name}");
+            }
+        }
     }
 }
 
@@ -88,6 +133,8 @@ fn each_agent_is_recognised_by_its_start_screen() {
         ("claude/idle", "claude"),
         ("claude/trust", "claude"),
         ("codex/idle", "codex"),
+        ("antigravity/idle", "antigravity"),
+        ("antigravity/trust", "antigravity"),
     ] {
         let mut detector = Detector::new(builtin());
         detector.observe_screen(&final_screen(name), Instant::now());
@@ -99,7 +146,7 @@ fn each_agent_is_recognised_by_its_start_screen() {
 /// would while the agent draws, and checks the state it settles on.
 #[test]
 fn a_detector_following_a_whole_recording_settles_on_the_final_state() {
-    for (name, expected) in CLAUDE.iter().chain(CODEX) {
+    for (name, expected) in all_screens() {
         let mut detector = Detector::new(builtin());
         let start = Instant::now();
         let mut now = start;
@@ -149,13 +196,13 @@ fn each_fixture_is_the_log_of_its_scene() {
 #[test]
 fn every_expected_state_has_a_scene() {
     let mut names: Vec<&str> = scenes::all().iter().map(|scene| scene.name).collect();
-    let mut expected: Vec<&str> = CLAUDE.iter().chain(CODEX).map(|(name, _)| *name).collect();
+    let mut expected: Vec<&str> = all_screens().map(|(name, _)| *name).collect();
     names.sort();
     expected.sort();
     assert_eq!(names, expected);
 }
 
-/// Text that appears in real Claude Code and Codex recordings but never in
+/// Text that appears in real recordings of the agents but never in
 /// the made-up screens. The fixtures must stay made up, because a real
 /// recording can carry personal details such as the plan name of the
 /// account.
@@ -168,6 +215,7 @@ const REAL_RECORDING_TRACES: &[&str] = &[
     // The start screens print the version next to the name.
     "Claude Code v",
     "OpenAI Codex (v",
+    "Antigravity CLI 1",
     // Plan names shown on the start screens.
     "Claude Pro",
     "Claude Max",
@@ -179,12 +227,16 @@ const REAL_RECORDING_TRACES: &[&str] = &[
     "ChatGPT Team",
     "ChatGPT Business",
     "ChatGPT Enterprise",
+    "Google AI",
+    // The address of the account, which Antigravity shows.
+    "@",
 ];
 
 /// Whether `c` belongs to an agent's start-up logo: Claude Code draws its
-/// logo with quadrant blocks and Codex with braille dots.
+/// logo with quadrant blocks, Codex with braille dots and Antigravity with
+/// half blocks.
 fn is_logo_char(c: char) -> bool {
-    matches!(c, '\u{2596}'..='\u{259F}' | '\u{2800}'..='\u{28FF}')
+    matches!(c, '\u{2580}' | '\u{2584}' | '\u{2596}'..='\u{259F}' | '\u{2800}'..='\u{28FF}')
 }
 
 /// The traces of a real recording found in `text`.
@@ -253,6 +305,9 @@ fn the_trace_check_catches_what_it_looks_for() {
         "Opus · Claude Max",
         "/private/tmp/benterm-agent-claude",
         "Claude Code v2.1.0",
+        "Antigravity CLI 1.5.29",
+        "▄▀▀▄",
+        "someone@example.com",
     ] {
         assert!(!traces_in(text).is_empty(), "{text}");
     }

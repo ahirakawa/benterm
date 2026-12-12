@@ -42,6 +42,12 @@ pub const CODEX_HOOK_EVENTS: [&str; 8] = [
     "SessionEnd",
 ];
 
+/// The Antigravity events `benterm hook --agent antigravity` is run for,
+/// in the order of the README. Its events about tools are left out: the
+/// calls of the model around them tell the same, and it waits for each
+/// hook.
+pub const ANTIGRAVITY_HOOK_EVENTS: [&str; 3] = ["SessionStart", "PreInvocation", "Stop"];
+
 const USAGE: &str = "\
 usage: benterm setup install [--yes] [--bin-dir DIR]
        benterm setup status [--bin-dir DIR]
@@ -49,12 +55,14 @@ usage: benterm setup install [--yes] [--bin-dir DIR]
 
 install adds the hooks that run benterm hook, and benterm report-check
 for the Stop and after a tool call, to ~/.claude/settings.json and
-~/.codex/hooks.json, links DIR/benterm to this benterm, and links
-the benterm skill into ~/.claude/skills and ~/.codex/skills. DIR is
-~/.local/bin unless --bin-dir names another. Hooks and settings already
-there are kept as they are. What changes is shown first and written only
-after y is answered, or right away with --yes. A settings file is copied
-beside itself, with the date and time in its name, before it is changed.
+~/.codex/hooks.json, adds the hooks that run benterm hook alone to
+~/.gemini/config/hooks.json for Antigravity, links DIR/benterm to this
+benterm, and links the benterm skill into ~/.claude/skills and
+~/.codex/skills. DIR is ~/.local/bin unless --bin-dir names another.
+Hooks and settings already there are kept as they are. What changes is
+shown first and written only after y is answered, or right away with
+--yes. A settings file is copied beside itself, with the date and time
+in its name, before it is changed.
 
 status shows what of this is in place, and changes nothing.
 
@@ -239,20 +247,43 @@ struct HookFile {
     /// The agent, as `benterm hook --agent` takes it.
     agent: &'static str,
     events: &'static [&'static str],
+    /// The key of the file that holds the events.
+    key: &'static str,
+    /// Whether the list of an event holds groups of hooks, or else the
+    /// hooks themselves.
+    grouped: bool,
+    /// Whether the report of a turn is checked.
+    checks_report: bool,
 }
 
-const HOOK_FILES: [HookFile; 2] = [
+const HOOK_FILES: [HookFile; 3] = [
     HookFile {
         agent_name: "Claude Code",
         relative: ".claude/settings.json",
         agent: "claude",
         events: &CLAUDE_HOOK_EVENTS,
+        key: "hooks",
+        grouped: true,
+        checks_report: true,
     },
     HookFile {
         agent_name: "Codex",
         relative: ".codex/hooks.json",
         agent: "codex",
         events: &CODEX_HOOK_EVENTS,
+        key: "hooks",
+        grouped: true,
+        checks_report: true,
+    },
+    // Each key of this file is the name of a set of hooks.
+    HookFile {
+        agent_name: "Antigravity",
+        relative: ".gemini/config/hooks.json",
+        agent: "antigravity",
+        events: &ANTIGRAVITY_HOOK_EVENTS,
+        key: "benterm",
+        grouped: false,
+        checks_report: false,
     },
 ];
 
@@ -270,6 +301,7 @@ fn wanted(file: &HookFile) -> Vec<(&'static str, &'static str)> {
     let mut wanted = Vec::new();
     for event in file.events.iter().copied() {
         match event {
+            _ if !file.checks_report => wanted.push((event, HOOK)),
             "Stop" => wanted.push((event, REPORT_CHECK)),
             "PostToolUse" => wanted.extend([(event, HOOK), (event, REPORT_CHECK)]),
             _ => wanted.push((event, HOOK)),
@@ -345,17 +377,42 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
 }
 
 /// The entry of an event's list that install adds.
-fn hook_entry(program: &Path, subcommand: &str, agent: &str) -> Value {
-    command_entry(hook_command(program, subcommand, agent))
+fn hook_entry(program: &Path, subcommand: &str, file: &HookFile) -> Value {
+    command_entry(hook_command(program, subcommand, file.agent), file)
 }
 
 /// The entry install added before it named the link by its path.
-fn earlier_hook_entry(subcommand: &str, agent: &str) -> Value {
-    command_entry(earlier_hook_command(subcommand, agent))
+fn earlier_hook_entry(subcommand: &str, file: &HookFile) -> Value {
+    command_entry(earlier_hook_command(subcommand, file.agent), file)
 }
 
-fn command_entry(command: String) -> Value {
-    json!({"hooks": [{"type": "command", "command": command}]})
+fn command_entry(command: String, file: &HookFile) -> Value {
+    let hook = json!({"type": "command", "command": command});
+    if file.grouped {
+        json!({"hooks": [hook]})
+    } else {
+        hook
+    }
+}
+
+/// The hooks of an entry of an event's list.
+fn hooks_of<'a>(entry: &'a Value, file: &HookFile) -> &'a [Value] {
+    if file.grouped {
+        let hooks = entry.get("hooks").and_then(Value::as_array);
+        hooks.map_or(&[], Vec::as_slice)
+    } else {
+        std::slice::from_ref(entry)
+    }
+}
+
+/// Like [`hooks_of`], to change them.
+fn hooks_of_mut<'a>(entry: &'a mut Value, file: &HookFile) -> &'a mut [Value] {
+    if file.grouped {
+        let hooks = entry.get_mut("hooks").and_then(Value::as_array_mut);
+        hooks.map_or(&mut [], Vec::as_mut_slice)
+    } else {
+        std::slice::from_mut(entry)
+    }
 }
 
 /// The program of `command` when it runs `benterm SUBCOMMAND` for
@@ -395,18 +452,13 @@ fn looked_up_hook(command: &str, subcommand: &str, agent: &str) -> bool {
 }
 
 /// Whether an entry of an event's list runs `benterm SUBCOMMAND` for
-/// `agent`.
-fn entry_runs_hook(entry: &Value, subcommand: &str, agent: &str) -> bool {
-    entry
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|hook| {
-                hook.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| runs_hook(command, subcommand, agent))
-            })
-        })
+/// the agent of `file`.
+fn entry_runs_hook(entry: &Value, subcommand: &str, file: &HookFile) -> bool {
+    hooks_of(entry, file).iter().any(|hook| {
+        hook.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| runs_hook(command, subcommand, file.agent))
+    })
 }
 
 /// A command an event misses, as status names it.
@@ -450,20 +502,21 @@ impl Settings {
                 "{shown} is not a JSON object, so it is left as it is"
             ));
         };
-        match value.get("hooks") {
+        let key = file.key;
+        match value.get(key) {
             None => {}
             Some(Value::Object(hooks)) => {
                 for event in file.events {
                     if hooks.get(*event).is_some_and(|list| !list.is_array()) {
                         return Err(format!(
-                            "{shown}: hooks.{event} is not a list, so the file is left as it is"
+                            "{shown}: {key}.{event} is not a list, so the file is left as it is"
                         ));
                     }
                 }
             }
             Some(_) => {
                 return Err(format!(
-                    "{shown}: hooks is not an object, so the file is left as it is"
+                    "{shown}: {key} is not an object, so the file is left as it is"
                 ));
             }
         }
@@ -479,7 +532,7 @@ impl Settings {
         let hooks = self
             .value
             .as_ref()
-            .and_then(|value| value.get("hooks"))
+            .and_then(|value| value.get(file.key))
             .and_then(Value::as_object);
         wanted(file)
             .into_iter()
@@ -489,7 +542,7 @@ impl Settings {
                     .and_then(Value::as_array)
                     .is_some_and(|list| {
                         list.iter()
-                            .any(|entry| entry_runs_hook(entry, subcommand, file.agent))
+                            .any(|entry| entry_runs_hook(entry, subcommand, file))
                     })
             })
             .collect()
@@ -498,15 +551,14 @@ impl Settings {
     /// Whether the Stop still runs `benterm hook` in some form: beside
     /// the check, it tells the app of a Stop the check may yet block.
     fn stop_runs_hook(&self, file: &HookFile) -> bool {
-        self.value
-            .as_ref()
-            .and_then(|value| value.get("hooks"))
-            .and_then(|hooks| hooks.get("Stop"))
-            .and_then(Value::as_array)
-            .is_some_and(|list| {
-                list.iter()
-                    .any(|entry| entry_runs_hook(entry, HOOK, file.agent))
-            })
+        file.checks_report
+            && self
+                .value
+                .as_ref()
+                .and_then(|value| value.get(file.key))
+                .and_then(|hooks| hooks.get("Stop"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|entry| entry_runs_hook(entry, HOOK, file)))
     }
 
     /// How many hooks of `file` run `benterm` without its whole path, and
@@ -515,14 +567,13 @@ impl Settings {
         let hooks = self
             .value
             .as_ref()
-            .and_then(|value| value.get("hooks"))
+            .and_then(|value| value.get(file.key))
             .and_then(Value::as_object);
         file.events
             .iter()
             .filter_map(|event| hooks?.get(*event)?.as_array())
             .flatten()
-            .filter_map(|entry| entry.get("hooks")?.as_array())
-            .flatten()
+            .flat_map(|entry| hooks_of(entry, file))
             .filter_map(|hook| hook.get("command")?.as_str())
             .filter(|command| looks_up_benterm(command, file.agent))
             .count()
@@ -535,25 +586,27 @@ impl Settings {
     /// install wrote there goes.
     fn installed(&self, file: &HookFile, program: &Path) -> Option<Map<String, Value>> {
         let missing = self.missing(file);
-        let earlier = earlier_hook_entry(HOOK, file.agent);
-        let has_earlier_stop = self
-            .value
-            .as_ref()
-            .and_then(|value| value.get("hooks"))
-            .and_then(|hooks| hooks.get("Stop"))
-            .and_then(Value::as_array)
-            .is_some_and(|list| list.contains(&earlier));
+        let earlier = earlier_hook_entry(HOOK, file);
+        let has_earlier_stop = file.checks_report
+            && self
+                .value
+                .as_ref()
+                .and_then(|value| value.get(file.key))
+                .and_then(|hooks| hooks.get("Stop"))
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.contains(&earlier));
         if missing.is_empty() && !has_earlier_stop && self.looked_up(file) == 0 {
             return None;
         }
         let mut value = self.value.clone().unwrap_or_default();
         let hooks = value
-            .entry("hooks")
+            .entry(file.key)
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()?;
         // The hook an earlier install wrote for the Stop goes: only the
         // entry exactly as install wrote it, which is install's own.
-        if let Some(list) = hooks.get_mut("Stop").and_then(Value::as_array_mut) {
+        if has_earlier_stop && let Some(list) = hooks.get_mut("Stop").and_then(Value::as_array_mut)
+        {
             list.retain(|item| *item != earlier);
         }
         // A hook that names `benterm` without its whole path is given the
@@ -563,8 +616,7 @@ impl Settings {
             let commands = entries
                 .into_iter()
                 .flatten()
-                .filter_map(|entry| entry.get_mut("hooks")?.as_array_mut())
-                .flatten()
+                .flat_map(|entry| hooks_of_mut(entry, file))
                 .filter_map(|hook| hook.get_mut("command"));
             for command in commands {
                 let with_path = [HOOK, REPORT_CHECK].into_iter().find(|subcommand| {
@@ -582,7 +634,7 @@ impl Settings {
                 .entry(event)
                 .or_insert_with(|| Value::Array(Vec::new()))
                 .as_array_mut()?
-                .push(hook_entry(program, subcommand, file.agent));
+                .push(hook_entry(program, subcommand, file));
         }
         Some(value)
     }
@@ -594,12 +646,12 @@ impl Settings {
     fn uninstalled(&self, file: &HookFile, program: &Path) -> Option<Map<String, Value>> {
         let mut value = self.value.clone()?;
         let entries = [
-            hook_entry(program, HOOK, file.agent),
-            hook_entry(program, REPORT_CHECK, file.agent),
-            earlier_hook_entry(HOOK, file.agent),
-            earlier_hook_entry(REPORT_CHECK, file.agent),
+            hook_entry(program, HOOK, file),
+            hook_entry(program, REPORT_CHECK, file),
+            earlier_hook_entry(HOOK, file),
+            earlier_hook_entry(REPORT_CHECK, file),
         ];
-        let hooks = value.get_mut("hooks")?.as_object_mut()?;
+        let hooks = value.get_mut(file.key)?.as_object_mut()?;
         let mut removed = false;
         for event in file.events {
             let Some(list) = hooks.get_mut(*event).and_then(Value::as_array_mut) else {
@@ -618,7 +670,7 @@ impl Settings {
             return None;
         }
         if hooks.is_empty() {
-            value.shift_remove("hooks");
+            value.shift_remove(file.key);
         }
         Some(value)
     }

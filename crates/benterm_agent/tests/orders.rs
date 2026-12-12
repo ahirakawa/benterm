@@ -1,4 +1,4 @@
-//! The order in which Claude Code and Codex send their OSC 7501 reports
+//! The order in which Claude Code, Codex and Antigravity send their OSC 7501 reports
 //! and their hooks, as recorded from the real agents.
 //!
 //! Each `.order` file in `tests/fixtures` is one session, recorded on a
@@ -30,7 +30,11 @@ use benterm_core::{
     AlacrittyCore, GridSize, ProgramRecord, ProgramState, TerminalCore, TerminalEvent,
 };
 
-const SESSIONS: &[(&str, &str)] = &[("claude", "session"), ("codex", "session")];
+const SESSIONS: &[(&str, &str)] = &[
+    ("claude", "session"),
+    ("codex", "session"),
+    ("antigravity", "session"),
+];
 
 fn path(agent: &str, name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -76,6 +80,7 @@ fn state_named(name: &str) -> AgentState {
     match name {
         "working" => AgentState::Working,
         "done" => AgentState::Done,
+        "error" => AgentState::Error,
         "permission" => AgentState::Waiting(WaitReason::Permission),
         "question" => AgentState::Waiting(WaitReason::Question),
         other => panic!("unknown state {other}"),
@@ -97,6 +102,14 @@ fn hook(agent: &str, words: &str) -> HookEvent {
     event.with_session(session)
 }
 
+/// The command that starts the agent whose id is `agent`.
+fn command_of(agent: &str) -> String {
+    let definition = builtin()
+        .into_iter()
+        .find(|definition| definition.id == agent);
+    definition.unwrap().commands[0].to_owned()
+}
+
 /// Plays a session to a detector with the agent in front and checks
 /// every `is` and `work` line. With `look_at_once`, the detector is shown each report as
 /// it comes; without, only when a hook comes or the state is asked, as
@@ -106,7 +119,8 @@ fn play(agent: &str, name: &str, look_at_once: bool) {
     let mut core = AlacrittyCore::new(GridSize::new(4, 20), 0);
     let mut records = Records::default();
     let mut detector = Detector::new(builtin());
-    detector.observe_front_process(100, &[agent.to_owned()]);
+    let command = command_of(agent);
+    detector.observe_front_process(100, &[command]);
     let now = Instant::now();
     let mut last = "";
     for (number, line) in text.lines().enumerate() {
@@ -164,7 +178,7 @@ fn each_recorded_order_gives_the_same_states_when_reports_are_seen_late() {
 #[test]
 fn every_order_in_the_fixtures_is_played() {
     let mut found = Vec::new();
-    for agent in ["claude", "codex"] {
+    for agent in ["claude", "codex", "antigravity"] {
         for entry in fs::read_dir(path(agent, "x").parent().unwrap()).unwrap() {
             let file = entry.unwrap().path();
             if file.extension().is_some_and(|ext| ext == "order") {

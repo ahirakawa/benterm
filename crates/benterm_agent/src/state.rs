@@ -9,9 +9,10 @@ pub enum AgentState {
     /// Not working and not asking anything: a turn has finished, or no turn
     /// has started yet, and the agent waits at its prompt.
     Done,
-    /// The last turn did not finish: the agent's hooks said that it
-    /// failed, or that it was interrupted or refused. The agent waits at
-    /// its prompt, as when it is done.
+    /// The last turn did not finish: the agent's hooks, or the screen of
+    /// an agent that shows it there, said that it failed, or that it was
+    /// interrupted or refused. The agent waits at its prompt, as when it
+    /// is done.
     Error,
     /// No agent is recognised, or nothing has shown its state yet.
     Unknown,

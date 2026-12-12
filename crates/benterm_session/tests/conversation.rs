@@ -108,6 +108,14 @@ fn a_codex_conversation_is_read_back_as_one() {
 }
 
 #[test]
+fn an_antigravity_conversation_is_read_back_as_one() {
+    let session = in_conversation(Agent::Antigravity, ID);
+    let text = session.to_json().unwrap();
+    assert!(text.contains(r#""agent": "antigravity""#), "{text}");
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
 fn a_file_of_the_second_version_is_read_with_no_conversation_and_written_as_the_third() {
     let second = second_version();
     assert!(!second.contains("conversation"), "{second}");
@@ -178,6 +186,7 @@ fn a_conversation_of_an_agent_this_build_does_not_know_is_dropped() {
 fn an_agent_is_named_by_the_id_of_its_definition() {
     assert_eq!(Agent::from_id("claude"), Some(Agent::Claude));
     assert_eq!(Agent::from_id("codex"), Some(Agent::Codex));
+    assert_eq!(Agent::from_id("antigravity"), Some(Agent::Antigravity));
     assert_eq!(Agent::from_id("gemini"), None);
 }
 
@@ -188,4 +197,9 @@ fn the_command_that_takes_a_conversation_up_again() {
     let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
     let codex = Conversation::new(Agent::Codex, id).unwrap();
     assert_eq!(codex.resume_command(), format!("codex resume {id}"));
+    let antigravity = Conversation::new(Agent::Antigravity, id).unwrap();
+    assert_eq!(
+        antigravity.resume_command(),
+        format!("agy --conversation {id}")
+    );
 }

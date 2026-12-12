@@ -5,7 +5,7 @@
 Claude Code と Codex を並べて動かすための、個人用の macOS のターミナルです。
 
 - ペイン、タブ、ワークスペースを使えます。再起動しても元に戻ります。
-- 各ペインに、エージェントが作業中か、入力待ちか、終わったかを表示します。サイドバーには全エージェントの一覧が出ます。
+- 各ペインに、エージェント（Claude Code、Codex、Antigravity）が作業中か、入力待ちか、終わったかを表示します。サイドバーには全エージェントの一覧が出ます。
 - 進み具合を知らせるプログラム（OSC 7501 の `progress`）は、サイドバーの行とタブに何パーセントかを表示します。id を付けて知らせた部分は、行の下に並べます。
 - エージェントは `benterm` コマンドで別のエージェントを起動し、作業を任せられます。再起動すると、タブに出していた子は元の親の子に戻ります。親には、再起動で止まった子が知らされます。
 - タスクごとに、git のブランチ、worktree、ワークスペースを作れます。
@@ -41,7 +41,7 @@ open /Applications/Benterm.app
 /Applications/Benterm.app/Contents/MacOS/benterm setup install
 ```
 
-`setup install` は、`~/.claude/settings.json` と `~/.codex/hooks.json` に hook を書き足します。hook があると、Benterm はエージェントの状態を早く知れます。あわせて、`~/.local/bin/benterm` からアプリへのリンクと、Claude Code と Codex 用の `benterm` スキルへのリンクを作ります。書く前に変更点を見せて確認を取り、変えるファイルの写しも残します。Codex は、`/hooks` で確認するまで新しい hook を動かしません。`benterm setup status` で設定を確かめられ、`benterm setup uninstall` で取り除けます。
+`setup install` は、`~/.claude/settings.json` と `~/.codex/hooks.json`、Antigravity（`agy`）用の `~/.gemini/config/hooks.json` に hook を書き足します。hook があると、Benterm はエージェントの状態を早く知れます。あわせて、`~/.local/bin/benterm` からアプリへのリンクと、Claude Code と Codex 用の `benterm` スキルへのリンクを作ります。書く前に変更点を見せて確認を取り、変えるファイルの写しも残します。Codex は、`/hooks` で確認するまで新しい hook を動かしません。`benterm setup status` で設定を確かめられ、`benterm setup uninstall` で取り除けます。
 
 ## 更新
 

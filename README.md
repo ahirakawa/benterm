@@ -5,7 +5,7 @@
 A personal macOS terminal for running Claude Code and Codex side by side.
 
 - Panes, tabs and workspaces, saved and restored across restarts.
-- Each pane shows whether its agent is working, waiting for you, or done, and the sidebar lists every agent.
+- Each pane shows whether its agent (Claude Code, Codex or Antigravity) is working, waiting for you, or done, and the sidebar lists every agent.
 - A program that tells how far its work is (OSC 7501 `progress`) has the percent on its row in the sidebar and on its tab, and the parts it reports under their own ids listed under its row.
 - An agent can start other agents and hand them work with the `benterm` command. After a restart, a child shown in a tab is the child of its parent again, and the parent is told which children the restart stopped.
 - A task gets its own git branch, worktree and workspace.
@@ -41,7 +41,7 @@ open /Applications/Benterm.app
 /Applications/Benterm.app/Contents/MacOS/benterm setup install
 ```
 
-`setup install` adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json` so that Benterm learns the agents' states sooner, links `~/.local/bin/benterm` to the app, and links the `benterm` skill for Claude Code and Codex. It shows the changes and asks before writing, and keeps a copy of each file it changes. Codex runs the new hooks only after you review them with `/hooks`. `benterm setup status` checks the setup, and `benterm setup uninstall` takes it out again.
+`setup install` adds hooks to `~/.claude/settings.json`, `~/.codex/hooks.json` and, for Antigravity (`agy`), `~/.gemini/config/hooks.json` so that Benterm learns the agents' states sooner, links `~/.local/bin/benterm` to the app, and links the `benterm` skill for Claude Code and Codex. It shows the changes and asks before writing, and keeps a copy of each file it changes. Codex runs the new hooks only after you review them with `/hooks`. `benterm setup status` checks the setup, and `benterm setup uninstall` takes it out again.
 
 ## Update
 

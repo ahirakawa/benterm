@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::client::{Client, ClientError};
 use crate::protocol::{
@@ -87,12 +87,13 @@ commands:
       agent that starts after the command and closes before that look-up,
       or whose first event is its close, prints nothing. It runs until it
       is stopped, or fails with exit status 1 when the app goes away.
-  hook [EVENT] --agent claude|codex
+  hook [EVENT] --agent claude|codex|antigravity
       Report a hook event of the agent in this pane; made to be the command
-      of a Claude Code or Codex hook. The hook's JSON is read from standard
-      input, and EVENT is taken from it when left out. It always exits 0
-      and prints nothing on standard output, and outside a Benterm pane it
-      does nothing at all, so it never stands in the agent's way.
+      of a Claude Code, Codex or Antigravity hook. The hook's JSON is read
+      from standard input, and EVENT is taken from it when left out. It
+      always exits 0 and prints nothing on standard output, and outside a
+      Benterm pane it does nothing at all, so it never stands in the
+      agent's way.
   report-check --agent claude|codex
       Check the report of the turn that ends; made to be the command of a
       Stop hook and a PostToolUse hook of Claude Code or Codex, beside
@@ -215,8 +216,8 @@ commands:
   setup install [--yes] [--bin-dir DIR]
   setup status [--bin-dir DIR]
   setup uninstall [--yes] [--bin-dir DIR]
-      Put in, show or take out what Benterm needs from Claude Code and
-      Codex: the hooks that run benterm hook and benterm
+      Put in, show or take out what Benterm needs from Claude Code, Codex
+      and Antigravity: the hooks that run benterm hook and benterm
       report-check, benterm on the PATH
       (a link in DIR, ~/.local/bin by default) and the benterm skill.
       setup goes first and does not need the app; benterm setup --help
@@ -605,7 +606,7 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
     let agent = arguments
         .agent
         .clone()
-        .ok_or_else(|| usage("hook needs --agent claude or --agent codex"))?;
+        .ok_or_else(|| usage("hook needs --agent claude, --agent codex or --agent antigravity"))?;
     let pane = callers_pane(env)?;
     let socket = socket_path(arguments.socket.as_deref(), env)?;
     let token = env.token().map(str::to_owned);
@@ -614,7 +615,10 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
     // input or the app answering, happens on a thread this one gives up on.
     let (done, outcome) = mpsc::channel();
     let report = move || {
-        let input = hook_input(stdin);
+        let mut input = hook_input(stdin);
+        if agent == "antigravity" {
+            input = input.map(|input| antigravity_input(&input));
+        }
         let field = |name: &str| {
             input
                 .as_ref()
@@ -623,6 +627,16 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
                 .map(str::to_owned)
         };
         let event = event.or_else(|| field("hook_event_name"));
+        if event.as_deref() == Some("Stop")
+            && input
+                .as_ref()
+                .is_some_and(|input| input["fully_idle"] == false)
+        {
+            // Antigravity works on by itself once what it left running is
+            // over, and sends another Stop then.
+            let _ = done.send(Ok(()));
+            return;
+        }
         let (tool_input, tool_response) = input
             .as_ref()
             .zip(event.as_deref())
@@ -667,6 +681,22 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
         // the screen tells the state too.
         Err(_) => Ok(()),
     }
+}
+
+/// The input of a hook of Antigravity under the names the other agents
+/// use. Each subagent has a conversation of its own, below the root one.
+fn antigravity_input(input: &Value) -> Value {
+    let conversation = &input["conversationId"];
+    let root = &input["rootConversationId"];
+    let is_subagent = root.as_str().is_some_and(|root| !root.is_empty()) && root != conversation;
+    json!({
+        "hook_event_name": input["hookEventName"],
+        "session_id": conversation,
+        "agent_id": is_subagent.then_some(conversation),
+        "tool_name": input["toolCall"]["name"],
+        "notification_type": input["terminationReason"],
+        "fully_idle": input["fullyIdle"],
+    })
 }
 
 /// What a tool the agent keeps its plan with was given and what it

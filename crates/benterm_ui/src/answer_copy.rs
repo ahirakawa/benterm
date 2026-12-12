@@ -73,6 +73,8 @@ impl TranscriptRoots {
         match conversation.agent {
             Agent::Claude => claude_transcript(self.claude.as_deref()?, conversation.id()),
             Agent::Codex => codex_transcript(self.codex.as_deref()?, conversation.id()),
+            // Its answers are copied as the screen shows them.
+            Agent::Antigravity => None,
         }
     }
 }
