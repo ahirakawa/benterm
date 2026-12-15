@@ -21,7 +21,7 @@ use gpui::{App, Context};
 use crate::BentermWindow;
 use crate::graph::{Message, MessageKind, Messages, Node};
 use crate::session_rows::{SessionEntry, SessionPlace};
-use crate::timeline::BandState;
+use crate::work_state::WorkState;
 
 /// How long a closed node is kept.
 const KEPT_MS: u64 = 30 * 60 * 1000;
@@ -46,13 +46,13 @@ fn now_ms() -> u64 {
 }
 
 /// The state a node shows for the state of an agent.
-fn band(agent: Option<&str>, state: AgentState) -> Option<BandState> {
+fn band(agent: Option<&str>, state: AgentState) -> Option<WorkState> {
     agent?;
     match state {
-        AgentState::Working => Some(BandState::Working),
-        AgentState::Waiting(_) => Some(BandState::Waiting),
-        AgentState::Done => Some(BandState::Done),
-        AgentState::Error => Some(BandState::Error),
+        AgentState::Working => Some(WorkState::Working),
+        AgentState::Waiting(_) => Some(WorkState::Waiting),
+        AgentState::Done => Some(WorkState::AwaitingReview),
+        AgentState::Error => Some(WorkState::Error),
         AgentState::Unknown => None,
     }
 }

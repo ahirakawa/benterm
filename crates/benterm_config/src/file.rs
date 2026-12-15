@@ -59,3 +59,13 @@ pub(crate) fn decode(read: io::Result<Vec<u8>>) -> Result<Option<String>, Warnin
         Err(e) => Err(unreadable(e.to_string())),
     }
 }
+
+/// `path` as an absolute path. A relative one, or one that starts with
+/// `~/`, is below `home`; `None` when that is not known.
+pub(crate) fn below_home(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return Some(path.to_owned());
+    }
+    let home = home.filter(|home| home.is_absolute())?;
+    Some(home.join(path.strip_prefix("~").unwrap_or(path)))
+}

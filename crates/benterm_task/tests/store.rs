@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use benterm_task::{Closed, Recorded, TaskStore, Worktree, folder_name};
+use benterm_task::{Closed, IssueOrigin, IssueSource, Recorded, TaskStore, Worktree, folder_name};
 
 fn recorded(name: &str) -> Recorded {
     Recorded {
@@ -14,6 +14,7 @@ fn recorded(name: &str) -> Recorded {
         branch: name.to_owned(),
         worktree: PathBuf::from("/w/benterm").join(name),
         role: Some("reviewer".to_owned()),
+        issue: None,
     }
 }
 
@@ -161,4 +162,62 @@ fn a_linked_pull_request_survives_reopening_the_store() {
         ..link.clone()
     };
     assert_eq!(reopened.link_pull_request(task.id, other).unwrap(), link);
+}
+
+#[test]
+fn the_issue_a_task_was_made_from_survives_reopening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.json");
+    let store = TaskStore::open(Some(&path));
+    let origins = [
+        Some(IssueOrigin {
+            source: IssueSource::Github,
+            number: 3,
+        }),
+        Some(IssueOrigin {
+            source: IssueSource::Local,
+            number: 3,
+        }),
+        None,
+    ];
+    for issue in origins {
+        let made = Recorded {
+            issue,
+            ..recorded("a")
+        };
+        store.add(made).unwrap();
+    }
+    let reopened = TaskStore::open(Some(&path)).tasks().unwrap();
+    assert_eq!(
+        reopened.iter().map(|t| t.issue).collect::<Vec<_>>(),
+        origins
+    );
+
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let issue = |at: usize| file["tasks"][at].get("issue").cloned();
+    assert_eq!(
+        issue(0),
+        Some(serde_json::json!({"source": "github", "number": 3}))
+    );
+    assert_eq!(
+        issue(1),
+        Some(serde_json::json!({"source": "local", "number": 3}))
+    );
+    assert_eq!(issue(2), None);
+}
+
+#[test]
+fn the_panes_of_a_closed_task_survive_reopening_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.json");
+    let store = TaskStore::open(Some(&path));
+    let task = store.add(recorded("a")).unwrap();
+    assert!(task.panes.is_empty());
+    let panes = vec!["k1".to_owned(), "k2".to_owned()];
+    store.set_panes(task.id, panes.clone()).unwrap();
+    store
+        .set_closed(task.id, Closed::new(100, Worktree::Kept))
+        .unwrap();
+    let reopened = TaskStore::open(Some(&path));
+    assert_eq!(reopened.task(task.id).unwrap().unwrap().panes, panes);
 }

@@ -10,6 +10,11 @@ const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
 ];
 
+/// Whether `name` is the name of a shell.
+pub(crate) fn is_shell(name: &str) -> bool {
+    SHELLS.contains(&name)
+}
+
 /// The kinds of program a pane's icon tells apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramIcon {

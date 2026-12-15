@@ -14,7 +14,7 @@
 //! The workspaces that show no task keep their order, and are drawn as
 //! they were before tasks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use benterm_layout::WorkspaceId;
@@ -186,4 +186,30 @@ pub fn sidebar_rows(
         }
     }
     rows
+}
+
+/// The number of each workspace that shares its folder with another,
+/// from 1 in the order of `folders`. `folders` has each workspace of the
+/// list with the folder it is shown by, or `None` for one shown by a
+/// name of its own.
+pub fn folder_numbers(folders: &[(WorkspaceId, Option<PathBuf>)]) -> HashMap<WorkspaceId, usize> {
+    let mut counts: HashMap<&Path, usize> = HashMap::new();
+    for (_, folder) in folders {
+        if let Some(folder) = folder {
+            *counts.entry(folder).or_default() += 1;
+        }
+    }
+    let mut given: HashMap<&Path, usize> = HashMap::new();
+    let mut numbers = HashMap::new();
+    for (id, folder) in folders {
+        let Some(folder) = folder.as_deref() else {
+            continue;
+        };
+        if counts[folder] > 1 {
+            let number = given.entry(folder).or_default();
+            *number += 1;
+            numbers.insert(*id, *number);
+        }
+    }
+    numbers
 }

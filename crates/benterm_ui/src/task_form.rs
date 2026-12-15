@@ -4,9 +4,16 @@
 //! Tab and Shift-Tab move between the fields, Left and Right choose the
 //! role while the roles have the keyboard, Enter makes the task and
 //! Escape gives up. When the task cannot be made the form stays and says
-//! why, so that the name can be put right.
+//! why, so that the name can be put right. A shell takes no work, so the
+//! form makes no task that would drop what was written.
+//!
+//! What was written in a form that is closed without making its task is
+//! kept as long as the window, and is there when the form opens again.
 
 use benterm_config::{Agent, Role, TaskAgent};
+use std::path::PathBuf;
+
+use benterm_task::{Git, IssueOrigin, TaskError, TaskErrorKind, branch_of_name};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
@@ -15,11 +22,12 @@ use gpui::{
 
 use crate::BentermWindow;
 use crate::name_editor::{NameEditor, NameEditorEvent};
+use crate::program_icon::ProgramIcon;
 use crate::roles::role_label;
 use crate::sidebar;
 use crate::tasks::{NewTask, TaskRequest, TaskStarted, typed_directory};
 use crate::terminal_view::hsla;
-use crate::theme::CommandPaletteTheme;
+use crate::theme::{CommandPaletteTheme, ProgramColors};
 
 actions!(
     task_form,
@@ -71,8 +79,61 @@ pub struct TaskFormValues {
     pub name: String,
     pub branch: String,
     pub role: Option<String>,
+    /// The issue the form was opened for.
+    pub issue: Option<IssueOrigin>,
     pub work: String,
 }
+
+impl TaskFormValues {
+    /// The issue the form is opened for, with the repository it is of.
+    fn opened_for(&self) -> Option<(IssueOrigin, String)> {
+        self.issue.map(|issue| (issue, self.repository.clone()))
+    }
+}
+
+/// The agents the form starts without a role, after the roles: the one
+/// of the settings, or with no role at all, Claude Code, Codex and
+/// Antigravity, the one of the settings with its model.
+fn direct_agents(roles: &[Role], default_agent: Option<&TaskAgent>) -> Vec<TaskAgent> {
+    if !roles.is_empty() {
+        return default_agent.cloned().into_iter().collect();
+    }
+    [Agent::Claude, Agent::Codex, Agent::Antigravity]
+        .into_iter()
+        .map(|agent| {
+            default_agent
+                .filter(|configured| configured.agent == agent)
+                .cloned()
+                .unwrap_or(TaskAgent { agent, model: None })
+        })
+        .collect()
+}
+
+/// The place among the roles of the direct agent `agent`.
+fn place_of_agent(roles: &[Role], agents: &[TaskAgent], agent: Agent) -> Option<usize> {
+    let at = agents.iter().position(|direct| direct.agent == agent)?;
+    Some(roles.len() + at)
+}
+
+/// What is chosen among the roles before the user chooses: the role the
+/// form is opened with, the agent of the settings, or the first role.
+fn default_role(
+    defaults: &TaskFormValues,
+    roles: &[Role],
+    agents: &[TaskAgent],
+    default_agent: Option<&TaskAgent>,
+) -> Option<usize> {
+    defaults
+        .role
+        .as_ref()
+        .and_then(|name| roles.iter().position(|role| &role.name == name))
+        .or_else(|| default_agent.and_then(|agent| place_of_agent(roles, agents, agent.agent)))
+        .or_else(|| (!roles.is_empty()).then_some(0))
+}
+
+const NO_NAME: &str = "Task に名前を入れてください。";
+const NOT_A_REPOSITORY: &str =
+    "このフォルダは git のリポジトリではありません。リポジトリのフォルダを入れてください。";
 
 /// What the form tells the window.
 pub enum TaskFormEvent {
@@ -98,6 +159,41 @@ const ORDER: [Field; 5] = [
     Field::Repository,
 ];
 
+/// What was written in a form that was closed.
+#[derive(Clone, Debug)]
+pub(crate) struct TaskDraft {
+    /// What the form was opened for. Each issue has a draft of its own.
+    issue: Option<(IssueOrigin, String)>,
+    name: String,
+    branch: String,
+    work: String,
+    repository: String,
+    /// The repository the form chose before the user wrote another.
+    own_repository: String,
+    role: DraftRole,
+    /// The field that had the keyboard.
+    focused: Option<Field>,
+}
+
+/// What was chosen among the roles. The settings may have changed by the
+/// time the form opens again, so a role is kept by its name.
+#[derive(Clone, Debug)]
+enum DraftRole {
+    Shell,
+    Role(String),
+    Agent(Agent),
+}
+
+impl TaskDraft {
+    /// Whether the task of `values` is the one this draft was for.
+    fn is_of(&self, values: &TaskFormValues) -> bool {
+        self.name.trim() == values.name
+            && self.branch.trim() == values.branch
+            && self.work.trim() == values.work
+            && self.repository.trim() == values.repository
+    }
+}
+
 /// The form as a view.
 pub struct TaskForm {
     name: Entity<NameEditor>,
@@ -106,44 +202,99 @@ pub struct TaskForm {
     repository: Entity<NameEditor>,
     roles: Vec<Role>,
     default_agent: Option<TaskAgent>,
+    /// The agents started without a role, after the roles.
+    agents: Vec<TaskAgent>,
+    /// What the form holds when nothing is written in it.
+    defaults: TaskFormValues,
+    /// The repository the form chose before the user wrote another: that
+    /// of the defaults, or the one a draft was begun with.
+    own_repository: String,
+    /// The form holds a draft, which can be cleared.
+    from_draft: bool,
+    /// Where the keyboard goes when the form opens.
+    first: Field,
     /// Index of a role or the direct agent after the roles. None selects the shell.
     role: Option<usize>,
     role_focus: FocusHandle,
+    /// The issue the form was opened for, with the repository it is of.
+    issue: Option<(IssueOrigin, String)>,
     /// Why the task was not made.
     error: Option<String>,
+    /// What is wrong with the name, said under the field it is of: the
+    /// name, or the branch when one is written.
+    name_error: Option<(Field, String)>,
+    /// git, to find whether the repository is one.
+    git: Git,
+    home: Option<PathBuf>,
+    /// The repository as it was last looked at, and what is wrong with it.
+    repository_checked: Option<String>,
+    repository_error: Option<String>,
+    _repository_check: Option<gpui::Task<()>>,
+    /// The form was sent with work for a shell, which takes none.
+    work_for_shell: bool,
     /// A task is being made, and Enter makes no second one.
     busy: bool,
     theme: CommandPaletteTheme,
+    /// The color of Antigravity's icon in the panes, which its choices
+    /// are drawn with too.
+    antigravity: benterm_core::Rgb,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TaskForm {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         defaults: TaskFormValues,
         roles: Vec<Role>,
         default_agent: Option<TaskAgent>,
+        draft: Option<TaskDraft>,
+        git: Git,
         theme: CommandPaletteTheme,
+        antigravity: benterm_core::Rgb,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Each field is drawn in a box of its own.
-        let field = |text: &str, cx: &mut Context<Self>| {
-            cx.new(|cx| NameEditor::new(text, theme.clone(), cx).without_underline())
+        // Each field is drawn in a box of its own. A draft is gone on
+        // with, so typing does not take the place of its texts.
+        let from_draft = draft.is_some();
+        let drawn = |editor: NameEditor| {
+            let editor = editor.without_underline();
+            if from_draft {
+                editor.with_caret_at_end()
+            } else {
+                editor
+            }
         };
-        let name = field(&defaults.name, cx);
+        let written = draft.as_ref();
+        let text =
+            |of: fn(&TaskDraft) -> &String, default: &String| written.map_or(default, of).clone();
+        let name = text(|draft| &draft.name, &defaults.name);
+        let name = cx.new(|cx| drawn(NameEditor::new(&name, theme.clone(), cx)));
+        let branch = text(|draft| &draft.branch, &defaults.branch);
         let branch = cx.new(|cx| {
-            NameEditor::new(&defaults.branch, theme.clone(), cx)
-                .with_placeholder("named as the task")
-                .without_underline()
+            drawn(NameEditor::new(&branch, theme.clone(), cx)).with_placeholder("named as the task")
         });
         // What the agent is to do may take several lines.
-        let work =
-            cx.new(|cx| NameEditor::lines(&defaults.work, theme.clone(), cx).without_underline());
-        let repository = field(&defaults.repository, cx);
-        let role = defaults
-            .role
-            .as_ref()
-            .and_then(|name| roles.iter().position(|role| &role.name == name))
-            .or_else(|| default_agent.as_ref().map(|_| roles.len()));
+        let work = text(|draft| &draft.work, &defaults.work);
+        let work = cx.new(|cx| drawn(NameEditor::lines(&work, theme.clone(), cx)));
+        let repository = text(|draft| &draft.repository, &defaults.repository);
+        let repository = cx.new(|cx| drawn(NameEditor::new(&repository, theme.clone(), cx)));
+        let own_repository = text(|draft| &draft.own_repository, &defaults.repository);
+        let agents = direct_agents(&roles, default_agent.as_ref());
+        let default_role = default_role(&defaults, &roles, &agents, default_agent.as_ref());
+        let role = match written.map(|draft| &draft.role) {
+            None => default_role,
+            Some(DraftRole::Shell) => None,
+            Some(DraftRole::Role(name)) => {
+                let named = roles.iter().position(|role| &role.name == name);
+                named.or(default_role)
+            }
+            Some(DraftRole::Agent(agent)) => {
+                place_of_agent(&roles, &agents, *agent).or(default_role)
+            }
+        };
+        let first = written
+            .and_then(|draft| draft.focused)
+            .unwrap_or(Field::Name);
         let mut subscriptions = Vec::new();
         for editor in [&name, &branch, &work, &repository] {
             subscriptions.push(cx.subscribe(editor, |this, _, event, cx| match event {
@@ -152,20 +303,73 @@ impl TaskForm {
             }));
             subscriptions.push(cx.observe(editor, |_, _, cx| cx.notify()));
         }
-        Self {
+        subscriptions.push(cx.observe(&repository, |this, _, cx| this.check_repository(cx)));
+        let mut form = Self {
             name,
             branch,
             work,
             repository,
             roles,
             default_agent,
+            agents,
             role,
             role_focus: cx.focus_handle(),
+            issue: defaults.opened_for(),
+            defaults,
+            own_repository,
+            from_draft,
+            first,
             error: None,
+            name_error: None,
+            git,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            repository_checked: None,
+            repository_error: None,
+            _repository_check: None,
+            work_for_shell: false,
             busy: false,
             theme,
+            antigravity,
             _subscriptions: subscriptions,
+        };
+        form.check_repository(cx);
+        form
+    }
+
+    /// Looks, away from the window, whether the repository as written is
+    /// in a git repository, once for each text written.
+    fn check_repository(&mut self, cx: &mut Context<Self>) {
+        let text = self.repository(cx).trim().to_owned();
+        if self.repository_checked.as_deref() == Some(text.as_str()) {
+            return;
         }
+        self.repository_checked = Some(text.clone());
+        self.repository_error = None;
+        self._repository_check = None;
+        let directory = typed_directory(&text, self.home.as_deref());
+        if text.is_empty() || !directory.is_absolute() {
+            return;
+        }
+        let git = self.git.clone();
+        let found = cx.background_spawn(async move { git.source(&directory) });
+        self._repository_check = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.repository_checked.as_deref() == Some(text.as_str()) {
+                    this.repository_error = found
+                        .err()
+                        .filter(|error| error.kind() == TaskErrorKind::NotARepository)
+                        .map(|_| NOT_A_REPOSITORY.to_owned());
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// What is wrong with the repository as written, while the form says
+    /// so.
+    pub fn repository_error(&self) -> Option<String> {
+        self.repository_error.clone()
     }
 
     /// The repository as typed.
@@ -195,13 +399,88 @@ impl TaskForm {
             .map(|role| role.name.clone())
     }
 
+    /// The agent started without a role, when one is chosen.
+    pub fn agent(&self) -> Option<Agent> {
+        self.chosen_agent().map(|agent| agent.agent)
+    }
+
+    fn chosen_agent(&self) -> Option<&TaskAgent> {
+        let at = self.role?.checked_sub(self.roles.len())?;
+        self.agents.get(at)
+    }
+
+    /// How many things can be chosen among the roles, the shell with them.
+    fn places(&self) -> usize {
+        self.roles.len() + self.agents.len() + 1
+    }
+
     /// Why the task was not made, while the form says so.
     pub fn error(&self) -> Option<String> {
         self.error.clone()
     }
 
-    pub(crate) fn failed(&mut self, error: String, cx: &mut Context<Self>) {
-        self.error = Some(error);
+    /// What is wrong with the name or the written branch, while the form
+    /// says so.
+    pub fn name_error(&self) -> Option<String> {
+        self.name_error.as_ref().map(|(_, error)| error.clone())
+    }
+
+    /// Why the work cannot go to what is chosen among the roles. It is
+    /// said once the form was sent, until a role is chosen or the work is
+    /// empty.
+    pub fn role_error(&self, cx: &App) -> Option<String> {
+        (self.work_for_shell && self.has_work_for_shell(cx)).then(|| {
+            if self.roles.is_empty() {
+                "シェルには Work の文を渡せません。Role で Claude Code、Codex、Antigravity のどれかを選ぶか、Work を空にしてください。"
+            } else {
+                "シェルには Work の文を渡せません。Role を選ぶか、Work を空にしてください。"
+            }
+            .to_owned()
+        })
+    }
+
+    /// Whether there is work and a shell is chosen, which would drop it.
+    fn has_work_for_shell(&self, cx: &App) -> bool {
+        self.role.is_none() && !self.work.read(cx).text().trim().is_empty()
+    }
+
+    pub(crate) fn failed(&mut self, error: TaskError, cx: &mut Context<Self>) {
+        let name = self.name(cx).trim().to_owned();
+        let written = self.branch(cx).trim().to_owned();
+        let field = if written.is_empty() {
+            Field::Name
+        } else {
+            Field::Branch
+        };
+        let branch = if written.is_empty() {
+            branch_of_name(&name)
+        } else {
+            written
+        };
+        let said = match error.kind() {
+            TaskErrorKind::NoName => Some(NO_NAME.to_owned()),
+            TaskErrorKind::BadBranchName => Some(format!(
+                "{branch} はブランチの名前に使えません。別の名前にしてください。"
+            )),
+            TaskErrorKind::BranchExists => Some(format!(
+                "ブランチ {branch} はもうあります。別の名前にしてください。"
+            )),
+            TaskErrorKind::WorktreeExists => Some(format!(
+                "{branch} の worktree のフォルダがもうあります。別の名前にしてください。"
+            )),
+            TaskErrorKind::NotARepository => {
+                self.repository_checked = Some(self.repository(cx).trim().to_owned());
+                self.repository_error = Some(NOT_A_REPOSITORY.to_owned());
+                self.busy = false;
+                cx.notify();
+                return;
+            }
+            _ => None,
+        };
+        match said {
+            Some(said) => self.name_error = Some((field, said)),
+            None => self.error = Some(error.to_string()),
+        }
         self.busy = false;
         cx.notify();
     }
@@ -226,7 +505,55 @@ impl TaskForm {
 
     /// Where the keyboard goes when the form opens.
     pub(crate) fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.focus_of(Field::Name, cx)
+        self.focus_of(self.first, cx)
+    }
+
+    /// What is written in the form, when it is more than the form wrote
+    /// itself.
+    fn draft(&self, window: &Window, cx: &App) -> Option<TaskDraft> {
+        let defaults = &self.defaults;
+        let written = self.name(cx) != defaults.name
+            || self.branch(cx) != defaults.branch
+            || self.work(cx) != defaults.work
+            || self.repository(cx) != self.own_repository;
+        written.then(|| TaskDraft {
+            issue: self.issue.clone(),
+            name: self.name(cx),
+            branch: self.branch(cx),
+            work: self.work(cx),
+            repository: self.repository(cx),
+            own_repository: self.own_repository.clone(),
+            role: match (self.role(), self.agent()) {
+                (Some(name), _) => DraftRole::Role(name),
+                (None, Some(agent)) => DraftRole::Agent(agent),
+                (None, None) => DraftRole::Shell,
+            },
+            focused: self.focused(window, cx),
+        })
+    }
+
+    /// Puts the form back to what it holds when nothing is written in it.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (editor, text) in [
+            (&self.name, &self.defaults.name),
+            (&self.branch, &self.defaults.branch),
+            (&self.work, &self.defaults.work),
+            (&self.repository, &self.defaults.repository),
+        ] {
+            editor.update(cx, |editor, cx| editor.replace_all(text, cx));
+        }
+        self.role = default_role(
+            &self.defaults,
+            &self.roles,
+            &self.agents,
+            self.default_agent.as_ref(),
+        );
+        self.own_repository = self.defaults.repository.clone();
+        self.from_draft = false;
+        self.error = None;
+        self.name_error = None;
+        window.focus(&self.focus_of(Field::Name, cx), cx);
+        cx.notify();
     }
 
     fn step(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -241,7 +568,7 @@ impl TaskForm {
     /// Chooses the role `by` places on, with no role between the last
     /// and the first.
     fn turn_role(&mut self, by: usize, cx: &mut Context<Self>) {
-        let places = self.roles.len() + usize::from(self.default_agent.is_some()) + 1;
+        let places = self.places();
         let at = self.role.map_or(0, |role| role + 1);
         self.role = ((at + by) % places).checked_sub(1);
         cx.notify();
@@ -251,21 +578,31 @@ impl TaskForm {
         if self.busy {
             return;
         }
-        self.busy = true;
         self.error = None;
+        self.name_error = self
+            .name(cx)
+            .trim()
+            .is_empty()
+            .then(|| (Field::Name, NO_NAME.to_owned()));
+        self.work_for_shell = self.has_work_for_shell(cx);
+        if self.work_for_shell || self.name_error.is_some() {
+            cx.notify();
+            return;
+        }
+        self.busy = true;
         let text = |editor: &Entity<NameEditor>| editor.read(cx).text().trim().to_owned();
+        let repository = text(&self.repository);
+        // The number says nothing in another repository.
+        let issue = self.issue.as_ref().filter(|(_, of)| *of == repository);
         let values = TaskFormValues {
-            repository: text(&self.repository),
+            issue: issue.map(|(issue, _)| *issue),
+            repository,
             name: text(&self.name),
             branch: text(&self.branch),
             role: self.role(),
             work: text(&self.work),
         };
-        let agent = self
-            .default_agent
-            .as_ref()
-            .filter(|_| self.role == Some(self.roles.len()))
-            .cloned();
+        let agent = self.chosen_agent().cloned();
         cx.emit(TaskFormEvent::Submitted(values, agent));
         cx.notify();
     }
@@ -365,58 +702,88 @@ impl TaskForm {
 
     fn role_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = &self.theme;
-        let chip = |index: Option<usize>,
-                    label: String,
-                    agent_tag: Option<(&'static str, benterm_core::Rgb)>,
-                    cx: &mut Context<Self>| {
-            let chosen = self.role == index;
-            div()
-                .id(("task-role", index.map_or(0, |index| index + 1)))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(3.))
-                .rounded(px(crate::theme::RADIUS_CONTROL))
-                .border_1()
-                .border_color(hsla(theme.input_border))
-                .cursor_pointer()
-                .when(chosen, |chip| {
-                    chip.bg(crate::design::with_alpha(theme.accent, 0.14))
-                        .border_color(hsla(theme.accent))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                })
-                .when(!chosen, |chip| chip.text_color(hsla(theme.secondary_text)))
-                .child(label)
-                .when_some(agent_tag, |chip, (tag, color)| {
-                    chip.child(crate::design::pill(tag, color, theme.font_size, false))
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.role = index;
-                        cx.notify();
-                    }),
-                )
-        };
+        let chip =
+            |index: Option<usize>, label: String, agent: Option<Agent>, cx: &mut Context<Self>| {
+                let chosen = self.role == index;
+                // Antigravity has the icon and the color it has in the panes.
+                let (tag, icon) = match agent {
+                    None => (None, None),
+                    Some(Agent::Claude) => (Some(("Claude", theme.accent)), None),
+                    Some(Agent::Codex) => (Some(("Codex", theme.secondary_text)), None),
+                    Some(Agent::Antigravity) => (
+                        Some(("Antigravity", self.antigravity)),
+                        Some(ProgramIcon::Antigravity),
+                    ),
+                };
+                div()
+                    .id(("task-role", index.map_or(0, |index| index + 1)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded(px(crate::theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(hsla(theme.input_border))
+                    .cursor_pointer()
+                    .when(chosen, |chip| {
+                        chip.bg(crate::design::with_alpha(theme.accent, 0.14))
+                            .border_color(hsla(theme.accent))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .when(!chosen, |chip| chip.text_color(hsla(theme.secondary_text)))
+                    .when_some(icon, |chip, icon| {
+                        let square = self.antigravity;
+                        chip.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!(
+                                        "task-role-{}-icon-{}",
+                                        index.map_or(0, |index| index + 1),
+                                        icon.name()
+                                    )
+                                })
+                                .flex_none()
+                                .child(crate::icons::program(
+                                    icon,
+                                    hsla(square),
+                                    hsla(ProgramColors::mark_on(square)),
+                                    theme.font_size,
+                                )),
+                        )
+                    })
+                    .child(label)
+                    .when_some(tag, |chip, (tag, color)| {
+                        chip.child(crate::design::pill(tag, color, theme.font_size, false))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.role = index;
+                            cx.notify();
+                        }),
+                    )
+            };
         let mut chips = vec![chip(None, "none (a shell)".to_owned(), None, cx)];
         for (index, role) in self.roles.iter().enumerate() {
-            let tag = match role.agent {
-                Agent::Claude => Some(("Claude", theme.accent)),
-                Agent::Codex => Some(("Codex", theme.secondary_text)),
-            };
-            chips.push(chip(Some(index), role_label(role), tag, cx));
+            chips.push(chip(Some(index), role_label(role), Some(role.agent), cx));
         }
-        if let Some(agent) = &self.default_agent {
-            let (name, tag) = match agent.agent {
-                Agent::Claude => ("Claude Code", Some(("Claude", theme.accent))),
-                Agent::Codex => ("Codex", Some(("Codex", theme.secondary_text))),
+        for (at, agent) in self.agents.iter().enumerate() {
+            let name = match agent.agent {
+                Agent::Claude => "Claude Code",
+                Agent::Codex => "Codex",
+                Agent::Antigravity => "Antigravity",
             };
             let label = agent
                 .model
                 .as_ref()
                 .map_or_else(|| name.to_owned(), |model| format!("{name} · {model}"));
-            chips.push(chip(Some(self.roles.len()), label, tag, cx));
+            chips.push(chip(
+                Some(self.roles.len() + at),
+                label,
+                Some(agent.agent),
+                cx,
+            ));
         }
         div()
             .id("task-roles")
@@ -424,7 +791,7 @@ impl TaskForm {
             .key_context(ROLES_CONTEXT)
             .on_action(cx.listener(|this, _: &NextRole, _, cx| this.turn_role(1, cx)))
             .on_action(
-                cx.listener(|this, _: &PreviousRole, _, cx| this.turn_role(this.roles.len(), cx)),
+                cx.listener(|this, _: &PreviousRole, _, cx| this.turn_role(this.places() - 1, cx)),
             )
             .on_action(cx.listener(|this, _: &SubmitTask, _, cx| this.submit(cx)))
             .on_action(cx.listener(|_, _: &CancelTask, _, cx| cx.emit(TaskFormEvent::Cancelled)))
@@ -442,16 +809,40 @@ impl EventEmitter<TaskFormEvent> for TaskForm {}
 impl Render for TaskForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focused(window, cx);
-        let name = self.row(Field::Name, "Task", focused, self.name.clone(), cx);
+        let name_error = |field: Field| {
+            self.name_error
+                .as_ref()
+                .filter(|(of, _)| *of == field)
+                .map(|(_, error)| {
+                    div()
+                        .debug_selector(|| "task-name-error".into())
+                        .text_color(hsla(self.theme.error))
+                        .child(error.clone())
+                })
+        };
+        let under_name = name_error(Field::Name);
+        let under_branch = name_error(Field::Branch);
+        let name = self
+            .row(Field::Name, "Task", focused, self.name.clone(), cx)
+            .children(under_name);
         // Room for three lines, and more as they are typed.
         let work = self
             .row(Field::Work, "Work", focused, self.work.clone(), cx)
             .min_h(px(WORK_MIN_HEIGHT));
         let chips = self.role_chips(cx);
-        let role = self.row(Field::Role, "Role", focused, chips, cx);
+        let role_error = self.role_error(cx).map(|error| {
+            div()
+                .debug_selector(|| "task-role-error".into())
+                .text_color(hsla(self.theme.error))
+                .child(error)
+        });
+        let role = self
+            .row(Field::Role, "Role", focused, chips, cx)
+            .children(role_error);
         // What is seldom changed, side by side under the rest.
         let branch = self
             .row(Field::Branch, "Branch", focused, self.branch.clone(), cx)
+            .children(under_branch)
             .flex_1()
             .min_w_0();
         let repository = self
@@ -462,6 +853,12 @@ impl Render for TaskForm {
                 self.repository.clone(),
                 cx,
             )
+            .children(self.repository_error.clone().map(|error| {
+                div()
+                    .debug_selector(|| "task-repository-error".into())
+                    .text_color(hsla(self.theme.error))
+                    .child(error)
+            }))
             .flex_1()
             .min_w_0();
         let theme = &self.theme;
@@ -522,6 +919,19 @@ impl Render for TaskForm {
                 cx.emit(TaskFormEvent::Cancelled);
             }),
         );
+        // A form being made into a task is not cleared under it.
+        let clear = (self.from_draft && !self.busy).then(|| {
+            self.button("task-clear", "Clear", false).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.clear(window, cx);
+                }),
+            )
+        });
+        let draft = self
+            .from_draft
+            .then(|| crate::design::draft_note("task-draft", theme));
         div()
             .id("task-form")
             .debug_selector(|| "task-form".into())
@@ -556,8 +966,15 @@ impl Render for TaskForm {
                     .pb(px(12.))
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("New Task"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("New Task"),
+                            )
+                            .children(draft),
                     )
                     .child(name)
                     .child(work)
@@ -575,6 +992,7 @@ impl Render for TaskForm {
                     .border_t_1()
                     .border_color(crate::design::subtle_border(theme.border, theme.background))
                     .child(hint_bar)
+                    .children(clear)
                     .child(cancel)
                     .child(create),
             )
@@ -607,6 +1025,7 @@ impl BentermWindow {
                 name: String::new(),
                 branch: String::new(),
                 role: None,
+                issue: None,
                 work: String::new(),
             },
             window,
@@ -639,8 +1058,17 @@ impl BentermWindow {
         }
         let roles = self.settings.roles().to_vec();
         let theme = self.settings.theme().command_palette.clone();
+        let antigravity = self.settings.theme().panes.program_colors.antigravity;
         let agent = self.settings.default_task_agent().cloned();
-        let view = cx.new(|cx| TaskForm::new(defaults, roles, agent, theme, cx));
+        let opened_for = defaults.opened_for();
+        let drafts = &mut self.tasks.drafts;
+        let draft = drafts
+            .iter()
+            .position(|draft| draft.issue == opened_for)
+            .map(|at| drafts.remove(at));
+        let git = self.git(self.shells.as_ref());
+        let view =
+            cx.new(|cx| TaskForm::new(defaults, roles, agent, draft, git, theme, antigravity, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             TaskFormEvent::Submitted(values, agent) => {
                 this.submit_task_form(values.clone(), agent.clone(), window, cx)
@@ -656,8 +1084,11 @@ impl BentermWindow {
         cx.notify();
     }
 
+    /// Closes the form and keeps what was written in it.
     fn close_task_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tasks.form.take().is_some() {
+        if let Some(form) = self.tasks.form.take() {
+            let draft = form.view.read(cx).draft(window, cx);
+            self.tasks.drafts.extend(draft);
             if let Some(issues) = self.issue_graph_view() {
                 let focus = issues.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
@@ -676,7 +1107,7 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(shells) = self.shells.clone() else {
-            return self.task_form_failed("this window cannot start tasks".into(), cx);
+            return self.task_form_failed(TaskError::new("this window cannot start tasks"), cx);
         };
         // git and the agent are looked up as the user's shell finds
         // them, so the task waits for the shell's environment.
@@ -692,11 +1123,13 @@ impl BentermWindow {
             return;
         }
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let sent = values.clone();
         let request = TaskRequest {
             directory: typed_directory(&values.repository, home.as_deref()),
             name: values.name,
             branch: Some(values.branch).filter(|branch| !branch.is_empty()),
             role: values.role,
+            issue: values.issue,
             agent,
             work: values.work,
             select: true,
@@ -706,10 +1139,15 @@ impl BentermWindow {
         let asked = self.task_form().map(|form| form.entity_id());
         let done = Box::new(
             move |this: &mut Self,
-                  started: Result<TaskStarted, String>,
+                  started: Result<TaskStarted, TaskError>,
                   window: &mut Window,
                   cx: &mut Context<Self>| {
                 let same = asked.is_some() && this.task_form().map(|f| f.entity_id()) == asked;
+                if started.is_ok() {
+                    // The form may have been closed while the task was
+                    // being made.
+                    this.tasks.drafts.retain(|draft| !draft.is_of(&sent));
+                }
                 match started {
                     // The task's workspace has the keyboard already.
                     Ok(_) if same => {
@@ -725,7 +1163,7 @@ impl BentermWindow {
         self.create_task(request, &shells, window, cx, done);
     }
 
-    fn task_form_failed(&mut self, error: String, cx: &mut Context<Self>) {
+    fn task_form_failed(&mut self, error: TaskError, cx: &mut Context<Self>) {
         if let Some(form) = &self.tasks.form {
             form.view.update(cx, |form, cx| form.failed(error, cx));
         }

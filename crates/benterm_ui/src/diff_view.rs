@@ -49,6 +49,8 @@ actions!(
         ExtendSelectionDown,
         ExtendSelectionUp,
         CommentOnSelection,
+        /// Deletes the selected comment.
+        DeleteComment,
         /// Sends the comments not sent yet to the task's agent.
         SendReview,
         PickerNext,
@@ -61,8 +63,18 @@ const KEY_CONTEXT: &str = "DiffView";
 /// The key context of the open file picker popover.
 const PICKER_CONTEXT: &str = "DiffFilePicker";
 
-/// The width of the list of files, as in the mock.
+/// The room left and right of the heading's text.
 const HEADING_PADDING: f32 = 14.;
+/// The width of the list of the changed files beside the diff.
+const LIST_WIDTH: f32 = 240.;
+/// The keys of the view, as shown under the list of the changed files.
+const KEYS: &[(&str, &str)] = &[
+    ("↑ ↓", "File"),
+    ("⌥ ↑ ↓", "Line"),
+    ("↩", "Comment"),
+    ("⌘ ↩", "Send"),
+    ("Esc", "Back to panes"),
+];
 /// The width of each column of line numbers, as in the mock.
 const NUMBER_WIDTH: f32 = 44.;
 /// The width of the `+` and `-` column.
@@ -88,6 +100,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-shift-down", ExtendSelectionDown, context),
         KeyBinding::new("alt-shift-up", ExtendSelectionUp, context),
         KeyBinding::new("enter", CommentOnSelection, context),
+        KeyBinding::new("backspace", DeleteComment, context),
         KeyBinding::new("cmd-enter", SendReview, context),
         KeyBinding::new("down", PickerNext, Some(PICKER_CONTEXT)),
         KeyBinding::new("up", PickerPrevious, Some(PICKER_CONTEXT)),
@@ -142,13 +155,25 @@ fn format_limit(bytes: usize) -> String {
     }
 }
 
-/// What a line of the list of rows shows: a row of the diff, a comment
-/// under the last of its lines, or the field of the comment written.
+/// What a line of the list of rows shows: a row of the diff, a comment or
+/// a draft under the last of its lines, or the field of the comment
+/// written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Item {
     Row(usize),
     Comment(u64),
+    Draft(u64),
     Editor,
+}
+
+impl Item {
+    /// The id of the comment or the draft this shows.
+    fn note(self) -> Option<u64> {
+        match self {
+            Self::Comment(id) | Self::Draft(id) => Some(id),
+            Self::Row(_) | Self::Editor => None,
+        }
+    }
 }
 
 /// What a diff compares: a task's worktree as it is now against the
@@ -240,6 +265,18 @@ pub fn row_hover_background(kind: RowKind, theme: &DiffTheme) -> Option<Rgb> {
         RowKind::Hunk | RowKind::Note | RowKind::File => return None,
     };
     Some(crate::theme::lifted(resting, theme.text))
+}
+
+/// The lines `file` adds and removes.
+pub fn line_counts(file: &FileDiff) -> (usize, usize) {
+    file.hunks
+        .iter()
+        .flat_map(|hunk| &hunk.lines)
+        .fold((0, 0), |(added, removed), line| match line.kind {
+            LineKind::Added => (added + 1, removed),
+            LineKind::Removed => (added, removed + 1),
+            LineKind::Context => (added, removed),
+        })
 }
 
 /// The rows of every file, one after the other as `git diff` prints
@@ -423,6 +460,9 @@ pub struct DiffView {
     /// The rows selected for a comment, by index: where the selection
     /// began, and where it ends now.
     selection: Option<(usize, usize)>,
+    /// The comment or the draft the keys are for, by its id. No rows are
+    /// selected then.
+    chosen: Option<u64>,
     editing: Option<Editing>,
     /// The floating file picker popover, while open.
     file_picker: Option<FilePicker>,
@@ -440,6 +480,8 @@ pub struct DiffView {
     watching: Option<Watching>,
     focus: FocusHandle,
     rows_scroll: UniformListScrollHandle,
+    /// The list of the changed files beside the diff.
+    list_scroll: ScrollHandle,
     /// The installed font of the theme's terminal.
     mono: SharedString,
 }
@@ -462,6 +504,7 @@ impl DiffView {
             rows: Vec::new(),
             reviews: HashMap::new(),
             selection: None,
+            chosen: None,
             editing: None,
             file_picker: None,
             asking: None,
@@ -471,6 +514,7 @@ impl DiffView {
             watching: None,
             focus: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
         }
     }
 
@@ -483,13 +527,14 @@ impl DiffView {
         if source == self.source {
             return;
         }
+        self.keep_draft(cx);
         self.source = source;
         self.diff = None;
         self.error = None;
         self.selected = 0;
         self.rows.clear();
         self.selection = None;
-        self.editing = None;
+        self.chosen = None;
         self.file_picker = None;
         self.asking = None;
         self.place_items();
@@ -549,6 +594,26 @@ impl DiffView {
     pub fn selected_lines(&self) -> Option<Lines> {
         let (anchor, head) = self.selection?;
         Lines::of_rows(self.rows.get(anchor.min(head)..=anchor.max(head))?)
+    }
+
+    /// The comment or the draft the keys are for, by its id.
+    pub fn selected_comment(&self) -> Option<u64> {
+        self.chosen
+    }
+
+    /// How many comments on `task`'s diff were written and not sent, with
+    /// the drafts and the one being written.
+    pub fn unsent_count(&self, task: u64, cx: &App) -> usize {
+        let kept = self.reviews.get(&task).map_or(0, Review::unsent_count);
+        let begun = self.editing.as_ref().is_some_and(|editing| {
+            matches!(editing.target, Target::New(_))
+                && self
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.task == task)
+                && !editing.editor.read(cx).text().trim().is_empty()
+        });
+        kept + usize::from(begun)
     }
 
     /// What is asked or said before the comments are sent.
@@ -620,6 +685,7 @@ impl DiffView {
             return;
         }
         self.selection = Some((anchor, index));
+        self.chosen = None;
         // The file of the row is the one the heading names.
         if let Some(file) = self.rows.get(index).map(|row| row.path.clone())
             && let Some(at) = self.files().iter().position(|f| f.path == file.as_ref())
@@ -631,10 +697,22 @@ impl DiffView {
         self.comment_on_selection(window, cx);
     }
 
+    /// Whether the row at `index` can take a comment.
+    fn takes_comment(&self, index: usize) -> bool {
+        Lines::of_rows(&self.rows[index..=index]).is_some()
+    }
+
     /// Moves the end of the selection to the next row in `step`'s way
     /// that can take a comment, and with `extend` keeps where it began.
+    /// A comment or a draft on the way is selected as a row is, except
+    /// while rows are chosen for a range or for the field that is open.
     fn select_line(&mut self, step: isize, extend: bool, cx: &mut Context<Self>) {
-        let takes = |index: usize| Lines::of_rows(&self.rows[index..=index]).is_some();
+        let notes = !extend && self.editing.is_none();
+        let takes = |item: &Item| match *item {
+            Item::Row(index) => self.takes_comment(index),
+            Item::Comment(_) | Item::Draft(_) => notes,
+            Item::Editor => false,
+        };
         // With nothing selected, from the top of the file last gone to.
         let top = self
             .selected_file()
@@ -644,14 +722,26 @@ impl DiffView {
                     .position(|row| row.kind == RowKind::File && row.path.as_ref() == file.path)
             })
             .unwrap_or(0);
-        let next = match self.selection {
-            None => (top..self.rows.len()).find(|&i| takes(i)),
-            Some((_, head)) if step > 0 => (head + 1..self.rows.len()).find(|&i| takes(i)),
-            Some((_, head)) => (0..head).rev().find(|&i| takes(i)),
+        let place = |item: Item| self.items.iter().position(|other| *other == item);
+        let at = match (self.chosen, self.selection) {
+            (Some(id), _) => self.items.iter().position(|item| item.note() == Some(id)),
+            (None, Some((_, head))) => place(Item::Row(head)),
+            (None, None) => None,
         };
-        let Some(next) = next else {
-            return;
+        let next = match at {
+            None => {
+                let top = place(Item::Row(top)).unwrap_or(0);
+                self.items[top..].iter().find(|item| takes(item))
+            }
+            Some(at) if step > 0 => self.items[at + 1..].iter().find(|item| takes(item)),
+            Some(at) => self.items[..at].iter().rev().find(|item| takes(item)),
         };
+        let next = match next.copied() {
+            Some(Item::Row(next)) => next,
+            Some(item) => return self.choose(item, cx),
+            None => return,
+        };
+        self.chosen = None;
         let anchor = match self.selection {
             Some((anchor, _)) if extend && self.rows[anchor].path == self.rows[next].path => anchor,
             _ => next,
@@ -679,12 +769,100 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Gives the keys to the comment or the draft that `item` shows, and
+    /// brings it into view.
+    fn choose(&mut self, item: Item, cx: &mut Context<Self>) {
+        self.selection = None;
+        self.chosen = item.note();
+        // The heading names the file the comment is in.
+        let path = self.review().zip(self.chosen).and_then(|(review, id)| {
+            let comments = review.comments().iter().map(|c| (c.id, &c.lines));
+            let drafts = review.drafts().iter().map(|d| (d.id, &d.lines));
+            let mut notes = comments.chain(drafts);
+            notes
+                .find(|note| note.0 == id)
+                .map(|note| note.1.path.clone())
+        });
+        if let Some(at) = path.and_then(|path| self.files().iter().position(|f| f.path == path)) {
+            self.selected = at;
+        }
+        if let Some(at) = self.items.iter().position(|other| *other == item) {
+            self.rows_scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    /// Whether it is asked if the comments are to go anyway, or to an
+    /// agent started for them. Enter says yes then.
+    fn asks_to_confirm(&self) -> bool {
+        matches!(
+            self.asking,
+            Some(Readiness::Confirm(_) | Readiness::Start { .. })
+        )
+    }
+
+    /// What Enter does: answers the question before sending, goes on with
+    /// the selected comment, or opens a field for a comment on the
+    /// selected lines.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asks_to_confirm() {
+            self.send(true, cx);
+        } else if let Some(id) = self.chosen {
+            self.edit_comment(id, window, cx);
+        } else {
+            self.comment_on_selection(window, cx);
+        }
+    }
+
+    /// The rows that are `lines`, by the index of the first and the last.
+    fn rows_of_lines(&self, lines: &Lines) -> Option<(usize, usize)> {
+        let last = self.rows.iter().position(|row| lines.ends_at(row))?;
+        let first = (0..=last).rev().find(|&first| {
+            Lines::of_rows(&self.rows[first..=last]).is_some_and(|found| found == *lines)
+        })?;
+        Some((first, last))
+    }
+
+    /// The draft of a new comment on `lines`.
+    fn draft_on(&self, lines: &Lines) -> Option<u64> {
+        let mut drafts = self.review()?.drafts().iter();
+        let draft = drafts.find(|draft| draft.of.is_none() && draft.lines == *lines)?;
+        Some(draft.id)
+    }
+
+    /// Opens the field with a draft in it, to go on with.
+    fn resume_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.review_mut().and_then(|review| review.take_draft(id)) else {
+            return;
+        };
+        let target = match draft.of {
+            Some(comment) => {
+                self.selection = None;
+                Target::Comment(comment)
+            }
+            // The field goes with the selection, so its lines are that.
+            None => {
+                self.selection = self.rows_of_lines(&draft.lines);
+                Target::New(draft.lines)
+            }
+        };
+        self.open_editor(target, &draft.text, true, window, cx);
+    }
+
     /// Opens a field for a comment on the selected lines. A field that is
     /// open for a new comment moves to them, with what is typed in it.
+    /// Lines with a draft open the draft, unless something is typed.
     fn comment_on_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lines) = self.selected_lines() else {
             return;
         };
+        let typed = self.editing.as_ref().is_some_and(|editing| {
+            matches!(editing.target, Target::New(_))
+                && !editing.editor.read(cx).text().trim().is_empty()
+        });
+        if let Some(draft) = self.draft_on(&lines).filter(|_| !typed) {
+            return self.resume_draft(draft, window, cx);
+        }
         match &mut self.editing {
             Some(Editing {
                 target: Target::New(target),
@@ -703,7 +881,7 @@ impl DiffView {
                 let focus = editor.read(cx).focus_handle().clone();
                 window.focus(&focus, cx);
             }
-            _ => self.open_editor(Target::New(lines), "", window, cx),
+            _ => self.open_editor(Target::New(lines), "", false, window, cx),
         }
         self.place_items();
         self.reveal_editor();
@@ -711,19 +889,34 @@ impl DiffView {
     }
 
     /// Opens the field for `target`, holding `text`, and gives it the
-    /// keyboard.
+    /// keyboard. With `go_on` the caret is at the end of the text, which
+    /// typing replaces otherwise. What a field that is open holds stays
+    /// as a draft.
     fn open_editor(
         &mut self,
         target: Target,
         text: &str,
+        go_on: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.keep_draft(cx);
+        self.chosen = None;
         let theme = self.field_theme();
-        let editor = cx.new(|cx| NameEditor::new(text, theme, cx).with_placeholder("Comment"));
+        let editor = cx.new(|cx| {
+            let editor = NameEditor::new(text, theme, cx).with_placeholder("Comment");
+            if go_on {
+                editor.with_caret_at_end()
+            } else {
+                editor
+            }
+        });
         let events = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
             NameEditorEvent::Confirmed(text) => this.keep_comment(text, window, cx),
-            NameEditorEvent::Cancelled => this.close_editor(window, cx),
+            NameEditorEvent::Cancelled => {
+                let left = this.keep_draft(cx);
+                this.close_editor(left, window, cx);
+            }
         });
         let focus = editor.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
@@ -754,29 +947,65 @@ impl DiffView {
         let Some(editing) = self.editing.take() else {
             return;
         };
-        if let Some(review) = self.review_mut() {
-            match editing.target {
-                Target::New(lines) => {
-                    review.add(lines, text);
-                }
+        let kept = self.review_mut().and_then(|review| {
+            let id = match editing.target {
+                Target::New(lines) => review.add(lines, text),
                 Target::Comment(id) => {
-                    review.edit(id, text);
+                    let comment = review.comments().iter().find(|c| c.id == id)?;
+                    let lines = comment.lines.clone();
+                    // One that was sent in the meantime is not changed.
+                    if !review.edit(id, text) {
+                        return review.add_draft(lines, None, text);
+                    }
+                    id
                 }
-            }
-        }
-        self.close_editor(window, cx);
+            };
+            // Without text there is no comment.
+            review.unsent().any(|c| c.id == id).then_some(id)
+        });
+        self.close_editor(kept, window, cx);
     }
 
-    /// Closes the field, and gives the keyboard back to the view.
-    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes the field away, and leaves what was written in it and not
+    /// saved as a draft. Returns what it leaves on the diff: the draft, or
+    /// the comment it was for.
+    fn keep_draft(&mut self, cx: &App) -> Option<u64> {
+        let editing = self.editing.take()?;
+        let text = editing.editor.read(cx).text().to_owned();
+        let review = self.review_mut()?;
+        match editing.target {
+            Target::New(lines) => review.add_draft(lines, None, &text),
+            Target::Comment(id) => {
+                let comment = review.comments().iter().find(|c| c.id == id)?;
+                if text.trim() == comment.text {
+                    return Some(id);
+                }
+                let lines = comment.lines.clone();
+                review.add_draft(lines, Some(id), &text).or(Some(id))
+            }
+        }
+    }
+
+    /// Closes the field, and gives the keyboard back to the view, where
+    /// the keys are for the comment or the draft `chosen`.
+    fn close_editor(&mut self, chosen: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
         self.selection = None;
+        self.chosen = chosen;
         window.focus(&self.focus, cx);
         self.place_items();
         cx.notify();
     }
 
+    /// Opens the field for the comment or the draft `id`. A change to a
+    /// comment that was begun is gone on with.
     fn edit_comment(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let mut drafts = self.review().into_iter().flat_map(Review::drafts);
+        let draft = drafts.find(|draft| draft.id == id || draft.of == Some(id));
+        if let Some(draft) = draft.map(|draft| draft.id) {
+            window.prevent_default();
+            return self.resume_draft(draft, window, cx);
+        }
         let text = self
             .review()
             .and_then(|review| review.comments().iter().find(|c| c.id == id && !c.sent))
@@ -784,7 +1013,7 @@ impl DiffView {
         if let Some(text) = text {
             window.prevent_default();
             self.selection = None;
-            self.open_editor(Target::Comment(id), &text, window, cx);
+            self.open_editor(Target::Comment(id), &text, false, window, cx);
         }
     }
 
@@ -797,10 +1026,31 @@ impl DiffView {
             .as_ref()
             .is_some_and(|editing| editing.target == Target::Comment(id));
         if edited {
-            self.close_editor(window, cx);
+            self.close_editor(None, window, cx);
+        }
+        if self.chosen == Some(id) {
+            self.chosen = None;
         }
         self.place_items();
         cx.notify();
+    }
+
+    /// Takes the selected comment or draft away. The line above it is
+    /// selected then, for the keys to go on from.
+    fn delete_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.chosen else {
+            return;
+        };
+        let at = self.items.iter().position(|item| item.note() == Some(id));
+        let above = self.items[..at.unwrap_or(0)].iter().rev();
+        let row = above
+            .filter_map(|item| match *item {
+                Item::Row(index) => Some(index),
+                _ => None,
+            })
+            .find(|&index| self.takes_comment(index));
+        self.delete_comment(id, window, cx);
+        self.selection = row.map(|row| (row, row));
     }
 
     /// Escape takes away, in this order, the file picker, what is asked
@@ -809,6 +1059,7 @@ impl DiffView {
         if self.file_picker.take().is_some()
             || self.asking.take().is_some()
             || self.selection.take().is_some()
+            || self.chosen.take().is_some()
         {
             self.place_items();
             cx.notify();
@@ -940,14 +1191,7 @@ impl DiffView {
                         FileStatus::Deleted => ("-", theme.removed_marker),
                     };
                     let is_selected = pos == selected;
-                    let (adds, dels) = file.hunks.iter().flat_map(|h| &h.lines).fold(
-                        (0usize, 0usize),
-                        |(a, d), line| match line.kind {
-                            LineKind::Added => (a + 1, d),
-                            LineKind::Removed => (a, d + 1),
-                            LineKind::Context => (a, d),
-                        },
-                    );
+                    let (adds, dels) = line_counts(file);
                     let total_changes = adds + dels;
                     let stat_bar =
                         (total_changes > 0).then(|| {
@@ -1082,30 +1326,42 @@ impl DiffView {
         )
     }
 
-    /// Lays out the list of rows: each row, then the comments of the
-    /// shown file that end on it, and the field where it belongs. A
-    /// comment whose lines are no longer in the diff goes at the end.
+    /// Lays out the list of rows: each row, then the comments and the
+    /// drafts of the shown file that end on it, and the field where it
+    /// belongs. A draft of a change is under its comment. A comment whose
+    /// lines are no longer in the diff goes at the end.
     fn place_items(&mut self) {
-        let comments: Vec<(u64, &Lines)> = self
+        let drafts = self.review().map_or(&[][..], Review::drafts);
+        let new_drafts = drafts.iter().filter(|draft| draft.of.is_none());
+        let target = self.editing.as_ref().map(|editing| &editing.target);
+        let comments: Vec<(Item, &Lines)> = self
             .review()
             .into_iter()
             .flat_map(|review| review.comments())
-            .map(|comment| (comment.id, &comment.lines))
+            .flat_map(|comment| {
+                let item = match target {
+                    Some(Target::Comment(edited)) if *edited == comment.id => Item::Editor,
+                    _ => Item::Comment(comment.id),
+                };
+                let changes = drafts
+                    .iter()
+                    .filter(|draft| draft.of == Some(comment.id))
+                    .map(|draft| Item::Draft(draft.id));
+                std::iter::once(item)
+                    .chain(changes)
+                    .map(|item| (item, &comment.lines))
+            })
+            .chain(new_drafts.map(|draft| (Item::Draft(draft.id), &draft.lines)))
             .collect();
-        let target = self.editing.as_ref().map(|editing| &editing.target);
-        let comment_item = |id: u64| match target {
-            Some(Target::Comment(edited)) if *edited == id => Item::Editor,
-            _ => Item::Comment(id),
-        };
         let mut items = Vec::with_capacity(self.rows.len() + comments.len() + 1);
         let mut placed = vec![false; comments.len()];
         let mut editor_placed = !matches!(target, Some(Target::New(_)));
         for (index, row) in self.rows.iter().enumerate() {
             items.push(Item::Row(index));
-            for (n, (id, lines)) in comments.iter().enumerate() {
+            for (n, (item, lines)) in comments.iter().enumerate() {
                 if !placed[n] && lines.ends_at(row) {
                     placed[n] = true;
-                    items.push(comment_item(*id));
+                    items.push(*item);
                 }
             }
             if let Some(Target::New(lines)) = target
@@ -1116,9 +1372,9 @@ impl DiffView {
                 items.push(Item::Editor);
             }
         }
-        for (n, (id, _)) in comments.iter().enumerate() {
+        for (n, (item, _)) in comments.iter().enumerate() {
             if !placed[n] {
-                items.push(comment_item(*id));
+                items.push(*item);
             }
         }
         if !editor_placed {
@@ -1180,6 +1436,7 @@ impl DiffView {
         self.selected = index;
         // The rows are gone through from the top of the file gone to.
         self.selection = None;
+        self.chosen = None;
         let header = self.items.iter().position(|item| match item {
             Item::Row(row) => self
                 .rows
@@ -1190,6 +1447,7 @@ impl DiffView {
         if let Some(header) = header {
             self.rows_scroll.scroll_to_item(header, ScrollStrategy::Top);
         }
+        self.list_scroll.scroll_to_item(index);
         cx.notify();
     }
 
@@ -1469,6 +1727,10 @@ impl DiffView {
                     let comment = self.review()?.comments().iter().find(|c| c.id == id)?;
                     Some(self.comment_row(comment, row_height, cx))
                 }
+                Item::Draft(id) => {
+                    let draft = self.review()?.drafts().iter().find(|d| d.id == id)?;
+                    Some(self.draft_row(draft, row_height, cx))
+                }
                 Item::Editor => {
                     let editing = self.editing.as_ref()?;
                     let label = match &editing.target {
@@ -1493,7 +1755,7 @@ impl DiffView {
                         .child(editing.editor.clone())
                         .into_any_element();
                     let element = self
-                        .comment_box(row_height, vec![label, field])
+                        .comment_box(row_height, false, vec![label, field])
                         .debug_selector(|| "diff-comment-editor".into());
                     Some(element.into_any_element())
                 }
@@ -1548,8 +1810,9 @@ impl DiffView {
     }
 
     /// A line of the list of rows for a comment or its field, indented to
-    /// the text of the rows, with `children` in its box.
-    fn comment_box(&self, row_height: f32, children: Vec<AnyElement>) -> gpui::Div {
+    /// the text of the rows, with `children` in its box. The box of the
+    /// one the keys are for has an edge all around.
+    fn comment_box(&self, row_height: f32, chosen: bool, children: Vec<AnyElement>) -> gpui::Div {
         let theme = &self.theme.diff;
         div()
             .w_full()
@@ -1566,12 +1829,93 @@ impl DiffView {
                     .gap(px(10.))
                     .px(px(8.))
                     .bg(hsla(theme.comment_background))
+                    .when(chosen, |row| row.border_1())
                     .border_l(px(3.))
                     .border_color(hsla(theme.accent))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .children(children),
             )
+    }
+
+    /// A button in the row of the comment or the draft `id`. It names its
+    /// key while the keys are for that row.
+    fn note_button(
+        &self,
+        name: &'static str,
+        id: u64,
+        label: &'static str,
+        key: &'static str,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme.diff;
+        let chosen = self.chosen == Some(id);
+        let taken = key == "↩" && self.asks_to_confirm();
+        div()
+            .id(SharedString::from(format!("{name}-{id}")))
+            .debug_selector(move || format!("{name}-{id}"))
+            .flex_none()
+            .px(px(6.))
+            .cursor_pointer()
+            .text_color(hsla(if chosen {
+                theme.text
+            } else {
+                theme.secondary_text
+            }))
+            .flex()
+            .gap(px(6.))
+            .child(label)
+            // Not in the font of the rows, where the signs are tiny.
+            .when(chosen && !key.is_empty() && !taken, |button| {
+                button.child(div().font_family(theme.font_family.clone()).child(key))
+            })
+    }
+
+    /// What was written of a comment whose field was closed.
+    fn draft_row(
+        &self,
+        draft: &crate::review::Draft,
+        row_height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = &self.theme.diff;
+        let id = draft.id;
+        let chosen = self.chosen == Some(id);
+        let mark =
+            crate::design::pill("Draft", theme.modified_marker, theme.font_size, false).py_0();
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(draft.text.clone());
+        // Enter on its lines goes on with it too.
+        let on_lines = self
+            .selected_lines()
+            .is_some_and(|lines| self.draft_on(&lines) == Some(id));
+        let edit = if (chosen || on_lines) && !self.asks_to_confirm() {
+            self.note_button("diff-comment-edit", id, "↩ で続きを書く", "")
+        } else {
+            self.note_button("diff-comment-edit", id, "Edit", "↩")
+        };
+        let edit = edit.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| this.edit_comment(id, window, cx)),
+        );
+        let delete = self
+            .note_button("diff-comment-delete", id, "Delete", "⌫")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| this.delete_comment(id, window, cx)),
+            );
+        let children = vec![
+            mark.into_any_element(),
+            text.into_any_element(),
+            edit.into_any_element(),
+            delete.into_any_element(),
+        ];
+        self.comment_box(row_height, chosen, children)
+            .id(("diff-draft", id as usize))
+            .debug_selector(move || format!("diff-draft-{id}"))
+            .into_any_element()
     }
 
     fn comment_row(
@@ -1582,16 +1926,7 @@ impl DiffView {
     ) -> AnyElement {
         let theme = &self.theme.diff;
         let id = comment.id;
-        let button = |name: &'static str, label: &'static str| {
-            div()
-                .id(SharedString::from(format!("{name}-{id}")))
-                .debug_selector(move || format!("{name}-{id}"))
-                .flex_none()
-                .px(px(6.))
-                .cursor_pointer()
-                .text_color(hsla(theme.secondary_text))
-                .child(label)
-        };
+        let button = |name, label, key| self.note_button(name, id, label, key);
         let actions = if comment.sent {
             vec![
                 div()
@@ -1599,7 +1934,7 @@ impl DiffView {
                     .text_color(hsla(theme.added_marker))
                     .child("✓ Sent")
                     .into_any_element(),
-                button("diff-comment-delete", "Delete")
+                button("diff-comment-delete", "Delete", "⌫")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.delete_comment(id, window, cx)),
@@ -1608,13 +1943,13 @@ impl DiffView {
             ]
         } else {
             vec![
-                button("diff-comment-edit", "Edit")
+                button("diff-comment-edit", "Edit", "↩")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.edit_comment(id, window, cx)),
                     )
                     .into_any_element(),
-                button("diff-comment-delete", "Delete")
+                button("diff-comment-delete", "Delete", "⌫")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| this.delete_comment(id, window, cx)),
@@ -1633,7 +1968,7 @@ impl DiffView {
             .into_any_element();
         let mut children = vec![text];
         children.extend(actions);
-        self.comment_box(row_height, children)
+        self.comment_box(row_height, self.chosen == Some(id), children)
             .id(("diff-comment", id as usize))
             .debug_selector(move || format!("diff-comment-{id}"))
             .into_any_element()
@@ -1671,12 +2006,24 @@ impl DiffView {
     /// heading.
     fn ask_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let theme = &self.theme.diff;
-        let (text, confirm) = match self.asking.as_ref()? {
+        // The button that says yes, if there is a question.
+        let (text, yes) = match self.asking.as_ref()? {
             Readiness::Ready => return None,
-            Readiness::Confirm(text) => (text.clone(), true),
-            Readiness::Refuse(text) => (text.clone(), false),
+            Readiness::Confirm(text) => (
+                text.clone(),
+                Some(("diff-ask-send", "Send anyway".to_owned())),
+            ),
+            Readiness::Start { reason, agent } => (
+                reason.clone(),
+                Some(("diff-ask-start", format!("Start {agent} and send"))),
+            ),
+            Readiness::Refuse(text) => (text.clone(), None),
         };
-        let button = |name: &'static str, label: &'static str| {
+        let confirm = yes.is_some();
+        // In the field of a comment, Enter and Escape are the field's.
+        let in_field = self.editing.is_some();
+        let button = |name: &'static str, label: &str, key: &'static str| {
+            let label = format!("{label} {key}");
             div()
                 .id(name)
                 .debug_selector(move || name.into())
@@ -1687,8 +2034,9 @@ impl DiffView {
                 .cursor_pointer()
                 .border_1()
                 .border_color(hsla(theme.border))
-                .child(label)
+                .child(label.trim_end().to_owned())
         };
+        let send_key = if in_field { "⌘↩" } else { "↩" };
         Some(
             div()
                 .debug_selector(|| "diff-ask".into())
@@ -1702,20 +2050,179 @@ impl DiffView {
                 .border_color(hsla(theme.border))
                 .bg(hsla(theme.comment_background))
                 .child(div().flex_1().min_w_0().child(text))
-                .when(confirm, |bar| {
-                    bar.child(button("diff-ask-send", "Send anyway").on_mouse_down(
+                .when_some(yes, |bar, (name, label)| {
+                    let send = button(name, &label, send_key);
+                    bar.child(send.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| this.send(true, cx)),
                     ))
                 })
                 .child(
-                    button("diff-ask-cancel", if confirm { "Cancel" } else { "Close" })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.ask(None, cx)),
-                        ),
+                    button(
+                        "diff-ask-cancel",
+                        if confirm { "Cancel" } else { "Close" },
+                        if in_field { "" } else { "Esc" },
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.ask(None, cx)),
+                    ),
                 ),
         )
+    }
+
+    /// The changed files, with the lines each adds and removes, and the
+    /// keys of the view under them. Not there while nothing is changed.
+    fn file_list(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.notice().is_some() {
+            return None;
+        }
+        let theme = &self.theme.diff;
+        let mono = self.mono_font();
+        let small = crate::theme::small_text(theme.font_size);
+        let rows = self.files().iter().enumerate().map(|(index, file)| {
+            let (mark, mark_color) = match file.status {
+                FileStatus::Added => ("+", theme.added_marker),
+                FileStatus::Modified => ("M", theme.modified_marker),
+                FileStatus::Deleted => ("-", theme.removed_marker),
+            };
+            let (added, removed) = line_counts(file);
+            let count = |text: String, color: Rgb| {
+                div()
+                    .flex_none()
+                    .font_family(mono.clone())
+                    .text_size(px(small))
+                    .text_color(hsla(color))
+                    .child(text)
+            };
+            div()
+                .id(("diff-file-row", index))
+                .debug_selector(move || format!("diff-file-row-{index}"))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .mx(px(6.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(crate::theme::RADIUS_CONTROL))
+                .cursor_pointer()
+                .when(index == self.selected, |row| {
+                    row.bg(hsla(theme.file_active_background))
+                })
+                .hover(|row| row.bg(hsla(theme.file_active_background)))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(12.))
+                        .font_family(mono.clone())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(mark_color))
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(hsla(theme.text))
+                        .child(file.path.clone()),
+                )
+                .when(added > 0, |row| {
+                    row.child(count(format!("+{added}"), theme.added_marker))
+                })
+                .when(removed > 0, |row| {
+                    row.child(count(format!("−{removed}"), theme.removed_marker))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.select_file(index, cx)),
+                )
+        });
+        let keys = KEYS.iter().map(|(keys, label)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(crate::design::kbd_group(
+                    keys,
+                    theme.comment_background,
+                    theme.border,
+                    theme.secondary_text,
+                    theme.font_size,
+                ))
+                .child((*label).to_owned())
+        });
+        Some(
+            div()
+                .debug_selector(|| "diff-file-list".into())
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(LIST_WIDTH))
+                .h_full()
+                .bg(hsla(theme.file_list_background))
+                .border_r_1()
+                .border_color(hsla(theme.border))
+                .child(
+                    div()
+                        .id("diff-file-list-rows")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.list_scroll)
+                        .py(px(6.))
+                        .children(rows),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "diff-keys".into())
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap(px(4.))
+                        .px(px(HEADING_PADDING))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(hsla(theme.border))
+                        .text_size(px(small))
+                        .text_color(hsla(theme.secondary_text))
+                        .children(keys),
+                ),
+        )
+    }
+
+    /// The button that opens the form for a new task, for a workspace
+    /// with no task.
+    fn new_task_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = &self.theme.diff;
+        div()
+            .id("diff-new-task")
+            .debug_selector(|| "diff-new-task".into())
+            .flex()
+            .flex_none()
+            .self_start()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(12.))
+            .px(px(12.))
+            .py(px(4.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .cursor_pointer()
+            .bg(hsla(theme.accent))
+            .text_color(hsla(theme.background))
+            .child("New Task")
+            .child(
+                div()
+                    .text_size(px(crate::theme::small_text(theme.font_size)))
+                    .child("⇧⌘N"),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(crate::NewTask), cx);
+                }),
+            )
     }
 
     fn main(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1820,19 +2327,23 @@ impl DiffView {
                 .children(self.send_button(cx))
         });
         let ask = self.ask_bar(cx);
+        let new_task = self.source.is_none().then(|| self.new_task_button(cx));
         let body = match self.notice() {
             Some(notice) => div()
                 .debug_selector(|| "diff-notice".into())
                 .p(px(16.))
-                .child(crate::design::empty_state(
-                    notice,
-                    &[("Esc", "Back to panes"), ("⇧⌘B", "Progress board")],
-                    theme.comment_background,
-                    theme.border,
-                    theme.text,
-                    theme.secondary_text,
-                    theme.font_size,
-                ))
+                .child(
+                    crate::design::empty_state(
+                        notice,
+                        &[("Esc", "Back to panes"), ("⇧⌘B", "Progress board")],
+                        theme.comment_background,
+                        theme.border,
+                        theme.text,
+                        theme.secondary_text,
+                        theme.font_size,
+                    )
+                    .children(new_task),
+                )
                 .into_any_element(),
             None => {
                 let row_height = (terminal.font_size * ROW_HEIGHT).ceil();
@@ -1913,13 +2424,15 @@ impl Render for DiffView {
             .on_action(
                 cx.listener(|this, _: &ExtendSelectionUp, _, cx| this.select_line(-1, true, cx)),
             )
-            .on_action(cx.listener(|this, _: &CommentOnSelection, window, cx| {
-                this.comment_on_selection(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &CommentOnSelection, window, cx| this.enter(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &DeleteComment, window, cx| this.delete_chosen(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &SendReview, _, cx| {
                 // Asked already: the key says yes.
-                let confirmed = matches!(this.asking, Some(Readiness::Confirm(_)));
-                this.send(confirmed, cx)
+                this.send(this.asks_to_confirm(), cx)
             }))
             .relative()
             .size_full()
@@ -1928,6 +2441,7 @@ impl Render for DiffView {
             .text_color(hsla(theme.text))
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
+            .children(self.file_list(cx))
             .child(self.main(cx))
             .children(self.file_picker_overlay(cx))
     }

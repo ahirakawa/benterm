@@ -23,8 +23,8 @@ use super::{BoardEvent, ProgressBoard};
 use crate::graph::{
     Arrow, Curve, Message, Node, arrows, clock, layout, message_curve, prominence, shrink,
 };
+use crate::session_list::STATE_MARK;
 use crate::terminal_view::hsla;
-use crate::timeline::BandState;
 
 /// The box of an agent, and the space between two boxes.
 const NODE_WIDTH: f32 = 160.;
@@ -240,6 +240,12 @@ impl ProgressBoard {
         cx.notify();
     }
 
+    /// Whether no node comes after the selected one.
+    pub(super) fn on_last_node(&self) -> bool {
+        let last = self.graph_nodes().last().map(|node| node.id);
+        last.is_none() || last == self.selected_node
+    }
+
     /// Selects the node after or before the selected one, in the order
     /// the graph has them.
     pub(super) fn select_node_by(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -248,6 +254,7 @@ impl ProgressBoard {
         if ids.is_empty() {
             return;
         }
+        self.selected_pickup = None;
         let position = self
             .selected_node
             .and_then(|selected| ids.iter().position(|id| *id == selected));
@@ -286,6 +293,8 @@ impl ProgressBoard {
     fn open_node(&mut self, id: u64, cx: &mut Context<Self>) {
         let node = self.nodes.iter().find(|node| node.id == id);
         if node.is_some_and(|node| !node.closed) {
+            self.selected_pickup = None;
+            self.selected_card = None;
             self.selected_node = Some(id);
             cx.emit(BoardEvent::OpenTerminal(id));
             cx.notify();
@@ -308,6 +317,7 @@ impl ProgressBoard {
                 .map(|(_, pair)| pair)
         });
         self.selected_arrow = nearest;
+        self.selected_card = None;
         self.selected_node = None;
         cx.notify();
     }
@@ -388,10 +398,8 @@ impl ProgressBoard {
             (None, true) => "agent",
             (None, false) => "pane",
         };
-        let active = matches!(
-            (node.closed, node.state),
-            (false, Some(BandState::Working | BandState::Waiting))
-        );
+        // A closed terminal keeps the state it had, which is none now.
+        let state = node.state.filter(|_| !node.closed);
         let element = div()
             .id(ElementId::Name(format!("graph-node-{id}").into()))
             .debug_selector(move || format!("graph-node-{id}"))
@@ -428,26 +436,26 @@ impl ProgressBoard {
                             .text_size(px(crate::theme::small_text(theme.font_size)))
                             .text_color(hsla(theme.axis_text))
                             .truncate()
-                            .child(format!("{kind} · {}", node.state_label())),
+                            // A narrow box cuts the end: the state comes first.
+                            .child(format!("{} · {kind}", node.state_label())),
                     )
                     .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
                             .text_color(hsla(theme.title_text))
-                            .truncate()
-                            .child(node.name.clone()),
+                            .child(div().flex_1().min_w_0().truncate().child(node.name.clone()))
+                            .children(state.map(|state| {
+                                div()
+                                    .debug_selector(move || {
+                                        format!("graph-state-{id}:{}", state.label())
+                                    })
+                                    .flex_none()
+                                    .child(crate::icons::state(state, color, STATE_MARK))
+                            })),
                     ),
             )
-            .when(active, |node| {
-                node.child(
-                    div()
-                        .flex_none()
-                        .mt(px(9.))
-                        .mr(px(9.))
-                        .size(px(10.))
-                        .rounded_full()
-                        .bg(color),
-                )
-            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {

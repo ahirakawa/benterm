@@ -233,10 +233,9 @@ impl Harness {
     }
 }
 
-#[gpui::test]
-fn cmd_f_searches_scrollback_and_enter_jumps_to_third_match(cx: &mut TestAppContext) {
-    // Emit 120 lines with "foo" on lines 1, 50, and 90 so all three are in
-    // scrollback well above the bottom of the screen.
+/// Opens a pane that prints 120 lines with "foo" on lines 1, 50, and 90,
+/// so that all three are in scrollback above the bottom of the screen.
+fn three_foos(cx: &mut TestAppContext) -> (Harness, Entity<TerminalView>) {
     let script = "\
         i=1; \
         while [ $i -le 120 ]; do \
@@ -253,37 +252,37 @@ fn cmd_f_searches_scrollback_and_enter_jumps_to_third_match(cx: &mut TestAppCont
     let mut h = Harness::open(pty, cx);
     let pane = h.focused();
     let terminal = h.terminal(pane);
-
     h.wait_until("all 120 lines are printed", |h| {
         terminal.read_with(&h.cx, |view, _| view.text(None).contains("DONE_OUTPUT"))
     });
+    (h, terminal)
+}
+
+#[gpui::test]
+fn typing_selects_the_nearest_match_above_the_view_and_keys_move_between_matches(
+    cx: &mut TestAppContext,
+) {
+    let (mut h, terminal) = three_foos(cx);
 
     h.keys("cmd-f");
     assert!(terminal.read_with(&h.cx, |view, _| view.is_search_open()));
     h.keys("f o o");
 
-    let (count, current, status, matches) = terminal.read_with(&h.cx, |view, _| {
+    let (count, current, status, matches, visible) = terminal.read_with(&h.cx, |view, _| {
         (
             view.search_match_count(),
             view.search_current_index(),
             view.search_status_label(),
             view.search_matches().to_vec(),
-        )
-    });
-    assert_eq!(count, 3, "should find 3 matches of 'foo'");
-    assert_eq!(current, Some(0));
-    assert_eq!(status, "1/3");
-
-    // Press Enter twice to move to the 3rd match and verify viewport scrolled there.
-    h.keys("enter enter");
-    let (current, status, visible) = terminal.read_with(&h.cx, |view, _| {
-        (
-            view.search_current_index(),
-            view.search_status_label(),
             view.visible_lines(),
         )
     });
-    assert_eq!(current, Some(2));
+    assert_eq!(count, 3, "should find 3 matches of 'foo'");
+    assert_eq!(
+        current,
+        Some(2),
+        "the newest match is the nearest above the view"
+    );
     assert_eq!(status, "3/3");
     let third_line = matches[2].start_line;
     assert!(
@@ -291,8 +290,25 @@ fn cmd_f_searches_scrollback_and_enter_jumps_to_third_match(cx: &mut TestAppCont
         "viewport {visible:?} should contain 3rd match at line {third_line}"
     );
 
-    // Shift-Enter moves back to the 2nd match.
-    h.keys("shift-enter");
+    // Shift-Enter twice moves back to the 1st match and scrolls there.
+    h.keys("shift-enter shift-enter");
+    let (current, status, visible) = terminal.read_with(&h.cx, |view, _| {
+        (
+            view.search_current_index(),
+            view.search_status_label(),
+            view.visible_lines(),
+        )
+    });
+    assert_eq!(current, Some(0));
+    assert_eq!(status, "1/3");
+    let first_line = matches[0].start_line;
+    assert!(
+        visible.contains(&first_line),
+        "viewport {visible:?} should contain 1st match at line {first_line}"
+    );
+
+    // Enter moves forward to the 2nd match.
+    h.keys("enter");
     assert_eq!(
         terminal.read_with(&h.cx, |view, _| view.search_current_index()),
         Some(1)
@@ -311,6 +327,38 @@ fn cmd_f_searches_scrollback_and_enter_jumps_to_third_match(cx: &mut TestAppCont
         Some(1)
     );
     assert!(terminal.read_with(&h.cx, |view, _| view.is_search_open()));
+}
+
+#[gpui::test]
+fn typing_again_searches_up_from_the_lines_on_view(cx: &mut TestAppContext) {
+    let (mut h, terminal) = three_foos(cx);
+
+    // Scroll the view up to the 1st match, then clear the field.
+    h.keys("cmd-f");
+    h.keys("f o o shift-enter shift-enter");
+    assert_eq!(
+        terminal.read_with(&h.cx, |view, _| view.search_current_index()),
+        Some(0)
+    );
+    h.keys("backspace backspace backspace");
+    let (matches, visible) = terminal.read_with(&h.cx, |view, _| {
+        (view.search_matches().len(), view.visible_lines())
+    });
+    assert_eq!(matches, 0);
+    assert!(
+        visible.end < 50,
+        "the 2nd match should be below the view {visible:?}"
+    );
+
+    // Typing again starts from what is on view, not from the newest match.
+    h.keys("f o o");
+    assert_eq!(
+        terminal.read_with(&h.cx, |view, _| (
+            view.search_current_index(),
+            view.search_status_label()
+        )),
+        (Some(0), "1/3".to_owned())
+    );
 }
 
 #[gpui::test]
@@ -343,7 +391,7 @@ fn typing_in_search_does_not_write_to_terminal_and_esc_returns_keyboard(cx: &mut
 }
 
 #[gpui::test]
-fn no_matches_shows_zero_of_zero(cx: &mut TestAppContext) {
+fn no_matches_shows_zero_of_zero_and_says_so(cx: &mut TestAppContext) {
     let pty = PtyConfig::command("/bin/sh", ["-c", "printf 'hello world\\r\\n'; sleep 100"]);
     let mut h = Harness::open(pty, cx);
     let pane = h.focused();
@@ -361,6 +409,17 @@ fn no_matches_shows_zero_of_zero(cx: &mut TestAppContext) {
     assert_eq!(
         terminal.read_with(&h.cx, |view, _| view.search_status_label()),
         "0/0"
+    );
+    assert_eq!(
+        terminal.read_with(&h.cx, |view, _| view.search_message()),
+        Some("見つかりません")
+    );
+
+    // While something matches, nothing is said.
+    h.keys("backspace backspace backspace l l o");
+    assert_eq!(
+        terminal.read_with(&h.cx, |view, _| view.search_message()),
+        None
     );
 }
 

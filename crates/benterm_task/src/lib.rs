@@ -7,16 +7,18 @@ mod git;
 mod issue;
 mod local_issue_store;
 mod local_issues;
+mod marks;
+mod pickup;
 mod store;
 
 pub use crate::diff::{
     DIFF_OUTPUT_LIMIT, Diff, DiffLine, FileDiff, FileStatus, Hunk, LineKind, NEW_FILE_LIMIT,
     NEW_FILES_COUNT_LIMIT, NEW_FILES_TOTAL_LIMIT,
 };
-pub use crate::git::{AtRisk, DEFAULT_TIMEOUT, Git, Source, folder_name, worktree_path};
+pub use crate::git::{AtRisk, DEFAULT_TIMEOUT, Git, InGit, Source, folder_name, worktree_path};
 pub use crate::issue::{
     IssueTasks, RepoId, default_issue_branch, issue_branch_for, issue_number_in_branch,
-    tasks_by_issue, tasks_for_issue,
+    issue_of_task, tasks_by_issue, tasks_for_issue,
 };
 pub use crate::local_issue_store::{
     LocalIssueChange, LocalIssuesChanged, NewLocalIssue, change_local_issues,
@@ -26,8 +28,13 @@ pub use crate::local_issues::{
     LocalIssue, LocalIssueState, LocalIssues, LocalIssuesError, local_issues_path,
     parse_local_issues, read_local_issues,
 };
+pub use crate::marks::{MarkStore, MarkedIssue, MarkedPart, marks_path_beside};
+pub use crate::pickup::{
+    Blocker, Mark, NotPicked, Pickup, PickupIssue, PickupMode, mode_of, pickup,
+};
 pub use crate::store::{
-    Closed, PullRequestLink, Recorded, Task, TaskStore, Worktree, tasks_path_beside,
+    Closed, IssueOrigin, IssueSource, PullRequestLink, Recorded, Task, TaskStore, Worktree,
+    tasks_path_beside,
 };
 
 use std::fmt;
@@ -42,6 +49,16 @@ pub enum TaskErrorKind {
     TimedOut,
     /// A git command's output exceeded its byte limit.
     TooLarge,
+    /// The task has no name.
+    NoName,
+    /// git takes the branch for no branch.
+    BadBranchName,
+    /// The branch is there already.
+    BranchExists,
+    /// The folder of the worktree is there already.
+    WorktreeExists,
+    /// The folder is in no checkout of a git repository.
+    NotARepository,
 }
 
 /// Why something was not done, as a sentence without a full stop.
@@ -56,6 +73,13 @@ impl TaskError {
         Self {
             message: why.into(),
             kind: TaskErrorKind::Other,
+        }
+    }
+
+    pub(crate) fn of_kind(kind: TaskErrorKind, why: impl Into<String>) -> Self {
+        Self {
+            message: why.into(),
+            kind,
         }
     }
 
@@ -160,6 +184,8 @@ pub struct NewTask {
     pub branch: Option<String>,
     /// The role of the agent the task is given to.
     pub role: Option<String>,
+    /// The issue the task is made from.
+    pub issue: Option<IssueOrigin>,
     /// The directory the worktrees are put under.
     pub root: PathBuf,
 }
@@ -201,17 +227,27 @@ pub fn make_worktree_root_private(root: &Path) {
     }
 }
 
+/// The branch a task named `name` gets when none is written: the name
+/// with a dash for each run of blanks.
+pub fn branch_of_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join("-")
+}
+
 /// Makes the branch and the worktree of a task and writes the task down.
 /// When any of it cannot be done, nothing is left behind.
 pub fn create(git: &Git, store: &TaskStore, new: NewTask) -> Result<Task, TaskError> {
     let name = new.name.trim();
     if name.is_empty() {
-        return Err(TaskError::new("a task needs a name"));
+        return Err(TaskError::of_kind(
+            TaskErrorKind::NoName,
+            "a task needs a name",
+        ));
     }
     let branch = match new.branch.as_deref().map(str::trim) {
-        Some(branch) if !branch.is_empty() => branch,
-        _ => name,
+        Some(branch) if !branch.is_empty() => branch.to_owned(),
+        _ => branch_of_name(name),
     };
+    let branch = branch.as_str();
     if !new.root.is_absolute() {
         return Err(TaskError::new(format!(
             "the directory for worktrees must be an absolute path: {}",
@@ -258,6 +294,7 @@ pub fn create(git: &Git, store: &TaskStore, new: NewTask) -> Result<Task, TaskEr
         branch: branch.to_owned(),
         worktree: worktree.clone(),
         role: new.role,
+        issue: new.issue,
     };
     store.add(recorded).inspect_err(|_| {
         let _ = git.take_back(&source.repository, branch, &worktree, &source.commit);

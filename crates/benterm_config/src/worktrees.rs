@@ -32,12 +32,7 @@ impl WorktreeSettings {
     /// `None` when the directory is below a home directory that is not
     /// known.
     pub fn root(&self, home: Option<&Path>) -> Option<PathBuf> {
-        if self.directory.is_absolute() {
-            return Some(self.directory.clone());
-        }
-        let home = home.filter(|home| home.is_absolute())?;
-        let below = self.directory.strip_prefix("~").unwrap_or(&self.directory);
-        Some(home.join(below))
+        crate::file::below_home(&self.directory, home)
     }
 }
 

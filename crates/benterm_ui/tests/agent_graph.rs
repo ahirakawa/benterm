@@ -15,7 +15,7 @@ use benterm_ipc::{
 use benterm_terminal::PtyConfig;
 use benterm_ui::graph::{Arrow, Message, MessageKind, Node};
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::timeline::BandState;
+use benterm_ui::work_state::WorkState;
 use benterm_ui::{BentermWindow, BoardMode, MainView, ProgressBoard, StartedTerminal, ipc};
 use benterm_ui::{bind_keys, graph};
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
@@ -312,7 +312,7 @@ fn a_pane_with_an_agent_nobody_started_is_a_node_and_a_plain_shell_is_none(
     app.wait_until("the node", |app| app.node(app.pane).is_some());
     let node = app.node(app.pane).unwrap();
     assert_eq!(node.agent, Some("claude"));
-    assert_eq!(node.state, Some(BandState::Working));
+    assert_eq!(node.state, Some(WorkState::Working));
 }
 
 #[gpui::test]
@@ -324,11 +324,11 @@ fn a_change_of_state_reaches_the_graph_while_it_is_open(cx: &mut TestAppContext)
 
     app.hook(a, "UserPromptSubmit");
     app.wait_until("a at work", |app| {
-        app.node(a).unwrap().state == Some(BandState::Working)
+        app.node(a).unwrap().state == Some(WorkState::Working)
     });
     app.hook(a, "Stop");
     app.wait_until("a done", |app| {
-        app.node(a).unwrap().state == Some(BandState::Done)
+        app.node(a).unwrap().state == Some(WorkState::AwaitingReview)
     });
 }
 
@@ -513,7 +513,7 @@ fn ended_agents_are_shown_faint_or_hidden_as_the_user_chooses(cx: &mut TestAppCo
     let board = app.open_graph();
     app.wait_until("b done", |app| {
         app.node(b)
-            .is_some_and(|node| node.state == Some(BandState::Done))
+            .is_some_and(|node| node.state == Some(WorkState::AwaitingReview))
     });
     let hides = |app: &mut App| board.read_with(&app.cx, |board, _| board.hides_ended());
 
@@ -592,7 +592,7 @@ fn an_agent_that_closed_before_the_board_was_opened_is_drawn_as_it_was_last(
         let nodes = app.root(|root, cx| root.agent_graph(cx));
         nodes
             .iter()
-            .any(|node| node.id == b && node.state == Some(BandState::Working))
+            .any(|node| node.id == b && node.state == Some(WorkState::Working))
     });
 
     app.send("b", "quit", None).unwrap();
@@ -607,7 +607,7 @@ fn an_agent_that_closed_before_the_board_was_opened_is_drawn_as_it_was_last(
     assert_eq!(of_b.len(), 1);
     assert_eq!(of_b[0].name, "b");
     assert_eq!(of_b[0].agent, Some("claude"));
-    assert_eq!(of_b[0].state, Some(BandState::Working));
+    assert_eq!(of_b[0].state, Some(WorkState::Working));
 }
 
 #[gpui::test]

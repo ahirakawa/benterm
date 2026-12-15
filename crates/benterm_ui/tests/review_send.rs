@@ -151,6 +151,7 @@ impl Alone {
             name: "review".to_owned(),
             branch: None,
             role: None,
+            issue: None,
             root: root.join("trees"),
         };
         let task = create(&Git::default(), &store, new).unwrap();
@@ -242,6 +243,14 @@ impl Alone {
         self.cx.simulate_input(text);
         self.cx.simulate_keystrokes("enter");
         self.pass_time();
+    }
+
+    fn drafts(&mut self) -> Vec<(String, String)> {
+        self.read(|view| {
+            let drafts = view.review().map_or(&[][..], |review| review.drafts());
+            let said = drafts.iter().map(|d| (d.lines.label(), d.text.clone()));
+            said.collect()
+        })
     }
 
     fn comments(&mut self) -> Vec<(String, String, bool)> {
@@ -535,18 +544,175 @@ fn a_comment_can_be_changed_and_taken_away_before_it_is_sent(cx: &mut TestAppCon
     assert!(!alone.drawn(&format!("diff-comment-{id}")));
 }
 
+/// Escape closes the field at once, and what was written stays under its
+/// line as a draft, which is not sent and is gone on with.
 #[gpui::test]
-fn escape_gives_up_a_comment_being_written(cx: &mut TestAppContext) {
+fn escape_leaves_a_comment_being_written_as_a_draft(cx: &mut TestAppContext) {
     let mut alone = Alone::new(cx);
     alone.show("src/main.rs");
     alone.click_line(Side::New, 2, Modifiers::default());
-    alone.cx.simulate_input("never mind");
+    alone.cx.simulate_input("not yet");
 
     alone.cx.simulate_keystrokes("escape");
     alone.pass_time();
 
     assert!(!alone.drawn("name-editor"));
     assert_eq!(alone.comments(), []);
+    assert!(!alone.drawn("diff-send"), "a draft is not sent");
+    let drafts = [("src/main.rs:2".to_owned(), "not yet".to_owned())];
+    assert_eq!(alone.drafts(), drafts);
+    let id = alone.read(|view| view.review().unwrap().drafts()[0].id);
+    assert!(alone.drawn(&format!("diff-draft-{id}")));
+
+    // Enter goes on where the text ended.
+    alone.cx.simulate_keystrokes("enter");
+    alone.pass_time();
+    assert!(alone.drawn("name-editor"));
+    assert_eq!(alone.drafts(), []);
+    alone.type_comment(" done");
+    let comments = [("src/main.rs:2".to_owned(), "not yet done".to_owned(), false)];
+    assert_eq!(alone.comments(), comments);
+
+    // An empty field leaves nothing.
+    alone.click_line(Side::New, 4, Modifiers::default());
+    alone.cx.simulate_keystrokes("escape");
+    alone.pass_time();
+    assert_eq!(alone.drafts(), []);
+}
+
+/// A press on the line of a draft opens the draft, and not an empty
+/// field.
+#[gpui::test]
+fn the_line_of_a_draft_opens_the_draft(cx: &mut TestAppContext) {
+    let mut alone = Alone::new(cx);
+    alone.show("src/main.rs");
+    alone.click_line(Side::New, 2, Modifiers::default());
+    alone.cx.simulate_input("one");
+    alone.cx.simulate_keystrokes("escape");
+    alone.click_line(Side::New, 4, Modifiers::default());
+    alone.cx.simulate_input("other");
+    alone.cx.simulate_keystrokes("escape");
+    alone.pass_time();
+    assert_eq!(alone.drafts().len(), 2);
+
+    alone.click_line(Side::New, 2, Modifiers::default());
+    alone.type_comment(" more");
+    let comments = [("src/main.rs:2".to_owned(), "one more".to_owned(), false)];
+    assert_eq!(alone.comments(), comments);
+    let drafts = [("src/main.rs:4".to_owned(), "other".to_owned())];
+    assert_eq!(alone.drafts(), drafts);
+}
+
+/// A change to a comment that was begun and left is beside the comment,
+/// which stays as it is until the change is saved.
+#[gpui::test]
+fn escape_leaves_a_change_to_a_comment_as_its_draft(cx: &mut TestAppContext) {
+    let mut alone = Alone::new(cx);
+    alone.show("src/main.rs");
+    alone.click_line(Side::New, 2, Modifiers::default());
+    alone.type_comment("first");
+    let id = alone.read(|view| view.review().unwrap().comments()[0].id);
+    let edit = format!("diff-comment-edit-{id}");
+
+    // Opened and left as it was, it has no draft.
+    alone.click(&edit, Modifiers::default());
+    alone.cx.simulate_keystrokes("escape");
+    alone.pass_time();
+    assert_eq!(alone.drafts(), []);
+
+    alone.click(&edit, Modifiers::default());
+    alone.cx.simulate_input("second");
+    alone.cx.simulate_keystrokes("escape");
+    alone.pass_time();
+    let first = [("src/main.rs:2".to_owned(), "first".to_owned(), false)];
+    assert_eq!(alone.comments(), first);
+    assert_eq!(alone.drafts().len(), 1);
+
+    alone.click(&edit, Modifiers::default());
+    alone.type_comment(" thought");
+    let changed = [(
+        "src/main.rs:2".to_owned(),
+        "second thought".to_owned(),
+        false,
+    )];
+    assert_eq!(alone.comments(), changed);
+    assert_eq!(alone.drafts(), []);
+}
+
+/// What is in the field is not lost either when another task is shown or
+/// another comment is opened.
+#[gpui::test]
+fn a_comment_being_written_is_a_draft_when_its_field_gives_way(cx: &mut TestAppContext) {
+    let mut alone = Alone::new(cx);
+    alone.show("src/main.rs");
+    alone.click_line(Side::New, 2, Modifiers::default());
+    alone.type_comment("saved");
+    let id = alone.read(|view| view.review().unwrap().comments()[0].id);
+    alone.click_line(Side::New, 4, Modifiers::default());
+    alone.cx.simulate_input("begun");
+    alone.click(&format!("diff-comment-edit-{id}"), Modifiers::default());
+    let begun = ("src/main.rs:4".to_owned(), "begun".to_owned());
+    assert_eq!(alone.drafts(), std::slice::from_ref(&begun));
+
+    alone.cx.simulate_input("changed");
+    let source = DiffSource::of(&alone.task);
+    let _ = alone.window.update(&mut alone.cx, |view, _, cx| {
+        view.set_source(None, cx);
+        view.set_source(Some(source), cx);
+    });
+    let changed = ("src/main.rs:2".to_owned(), "changed".to_owned());
+    assert_eq!(alone.drafts(), [begun, changed]);
+}
+
+/// The keys alone go to a comment and change it, go to the next and take
+/// it away.
+#[gpui::test]
+fn the_keyboard_changes_and_deletes_comments(cx: &mut TestAppContext) {
+    let mut alone = Alone::new(cx);
+    alone.show("src/main.rs");
+    for (line, text) in [(2, "frist"), (4, "never mind")] {
+        alone.click_line(Side::New, line, Modifiers::default());
+        alone.type_comment(text);
+    }
+    alone.show("src/main.rs");
+    let ids: Vec<u64> = alone.read(|view| {
+        let comments = view.review().unwrap().comments();
+        comments.iter().map(|comment| comment.id).collect()
+    });
+    let go_to = |alone: &mut Alone, id: u64| {
+        for _ in 0..40 {
+            alone.cx.simulate_keystrokes("alt-down");
+            if alone.read(|view| view.selected_comment()) == Some(id) {
+                return;
+            }
+        }
+        panic!("the keys do not get to the comment {id}");
+    };
+
+    go_to(&mut alone, ids[0]);
+    assert_eq!(alone.read(|view| view.selected_lines()), None);
+    alone.cx.simulate_keystrokes("enter");
+    // As with the mouse, typing takes the place of the text.
+    alone.type_comment("first");
+    assert_eq!(alone.comments()[0].1, "first");
+
+    go_to(&mut alone, ids[1]);
+    alone.cx.simulate_keystrokes("backspace");
+    alone.pass_time();
+    assert_eq!(alone.comments().len(), 1);
+    // The keyboard goes on from the line the comment was on.
+    let line = alone.read(|view| view.selected_lines().map(|lines| lines.label()));
+    assert_eq!(line.as_deref(), Some("src/main.rs:4"));
+    alone.cx.simulate_keystrokes("backspace");
+    alone.pass_time();
+    assert_eq!(alone.comments().len(), 1, "a line is not deleted");
+
+    // A range of lines goes over a comment.
+    alone.cx.simulate_keystrokes("escape alt-down");
+    go_to(&mut alone, ids[0]);
+    alone.cx.simulate_keystrokes("alt-up alt-shift-down");
+    let range = alone.read(|view| view.selected_lines().map(|lines| lines.label()));
+    assert_eq!(range.as_deref(), Some("src/main.rs:2-3"));
 }
 
 #[gpui::test]
@@ -654,8 +820,10 @@ impl Benterm {
         std::fs::write(
             &claude,
             format!(
-                "#!/bin/sh\ncd '{frames}'; cat claude-start; sleep 0.3; cat claude-{scene}\n\
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\n\
+                 cd '{frames}'; cat claude-start; sleep 0.3; cat claude-{scene}\n\
                  stty -echo\nwhile read line; do echo \"$line\" >> '{received}'; done\n",
+                args = root.join("args").display(),
                 frames = frames.display(),
                 received = root.join("received").display(),
             ),
@@ -808,6 +976,34 @@ impl Benterm {
             role: Some("coder".into()),
             ..CreateTask::default()
         });
+        self.task_made(created, settled)
+    }
+
+    /// Makes a task with no role, whose workspace has a shell and no
+    /// agent, and opens its diff once it is read. Returns the task.
+    fn task_without_agent(&mut self) -> u64 {
+        let created = self.call(CreateTask {
+            name: "review".to_owned(),
+            cwd: self.repo.to_str().unwrap().to_owned(),
+            ..CreateTask::default()
+        });
+        let task = created.task.id;
+        change(Path::new(&created.task.worktree));
+        self.show_diff_of(
+            created
+                .task
+                .workspace
+                .expect("the task has a workspace")
+                .get(),
+        );
+        task
+    }
+
+    fn task_made(
+        &mut self,
+        created: benterm_ipc::TaskCreated,
+        settled: AgentState,
+    ) -> (u64, u64, u64) {
         let agent = created.pane.get();
         let split = self.call(SplitPane {
             pane: ApiPaneId::new(agent),
@@ -826,6 +1022,13 @@ impl Benterm {
             .workspace
             .expect("the task has a workspace")
             .get();
+        self.show_diff_of(workspace);
+        (created.task.id, agent, other)
+    }
+
+    /// Selects the workspace with the id `workspace` and opens its diff
+    /// once the diff is read.
+    fn show_diff_of(&mut self, workspace: u64) {
         self.window
             .update(&mut self.cx, |root, window, cx| {
                 let id = root
@@ -843,7 +1046,6 @@ impl Benterm {
             let diff = benterm.diff();
             diff.read_with(&benterm.cx, |view, _| view.files().len() == 2)
         });
-        (created.task.id, agent, other)
     }
 }
 
@@ -936,6 +1138,115 @@ fn an_agent_at_work_is_asked_about_before_it_is_sent_to(cx: &mut TestAppContext)
     assert_eq!(asking, None);
 }
 
+/// The question before comments are sent is answered by the keys it
+/// names: Escape does not send, and Enter does.
+#[gpui::test]
+fn the_question_before_sending_is_answered_by_keys(cx: &mut TestAppContext) {
+    let mut benterm = Benterm::open(cx, "working");
+    benterm.task(AgentState::Working);
+    benterm.show("src/main.rs");
+    benterm.click_line(Side::New, 1, Modifiers::default());
+    benterm.comment("one");
+    let diff = benterm.diff();
+    let asks = |benterm: &mut Benterm| {
+        let asking = diff.read_with(&benterm.cx, |view, _| view.asking().cloned());
+        matches!(asking, Some(Readiness::Confirm(_)))
+    };
+
+    benterm.cx.simulate_keystrokes("cmd-enter");
+    benterm.pass_time();
+    assert!(asks(&mut benterm));
+    benterm.cx.simulate_keystrokes("escape");
+    benterm.pass_time();
+    assert!(!asks(&mut benterm));
+    assert_eq!(benterm.received(), "");
+
+    benterm.cx.simulate_keystrokes("cmd-enter");
+    benterm.pass_time();
+    assert!(asks(&mut benterm));
+    benterm.cx.simulate_keystrokes("enter");
+    benterm.wait_until("the comment", |benterm| !benterm.received().is_empty());
+    assert_eq!(benterm.received(), "src/main.rs:1 one\n");
+}
+
+/// Quitting, closing the window and closing the task all say how many
+/// comments were not sent, the one being written among them.
+#[gpui::test]
+fn comments_not_sent_are_told_of_before_they_are_lost(cx: &mut TestAppContext) {
+    let mut benterm = Benterm::open(cx, "done");
+    benterm.cx.update(|_, cx| benterm_ui::menu::install(cx));
+    benterm.task(AgentState::Done);
+    let quit = |benterm: &mut Benterm| {
+        benterm.cx.simulate_keystrokes("cmd-q");
+        benterm.pass_time();
+    };
+    quit(&mut benterm);
+    assert!(!benterm.cx.has_pending_prompt(), "nothing would be lost");
+
+    benterm.show("src/main.rs");
+    benterm.click_line(Side::New, 1, Modifiers::default());
+    benterm.comment("one");
+    benterm.click_line(Side::New, 2, Modifiers::default());
+    benterm.cx.simulate_input("begun");
+    benterm.pass_time();
+
+    quit(&mut benterm);
+    let (question, detail) = benterm.cx.pending_prompt().expect("the question");
+    assert_eq!(question, "Benterm を終了しますか？");
+    assert_eq!(
+        detail,
+        "送っていない Diff のコメントが2件あります（review）。終了すると消えます。"
+    );
+    // Asked once, however often the key is pressed.
+    quit(&mut benterm);
+    benterm.cx.simulate_prompt_answer("Cancel");
+    benterm.pass_time();
+    assert!(!benterm.cx.has_pending_prompt());
+
+    // The comments can be gone to from wherever the window is.
+    benterm.cx.simulate_keystrokes("escape");
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, window, cx| {
+            let first = root.workspaces()[0];
+            root.select_workspace(first, window, cx);
+            root.show_view(benterm_ui::MainView::Terminals, window, cx);
+        })
+        .unwrap();
+    benterm.pass_time();
+    quit(&mut benterm);
+    benterm.cx.simulate_prompt_answer("Show Comments");
+    benterm.pass_time();
+    let shown = benterm.diff().read_with(&benterm.cx, |view, _| {
+        view.review().map(|review| review.unsent_count())
+    });
+    assert_eq!(shown, Some(2));
+
+    // The button of the window asks too, and leaves it open.
+    assert!(!benterm.cx.simulate_close());
+    benterm.pass_time();
+    assert!(benterm.cx.has_pending_prompt());
+    benterm.cx.simulate_prompt_answer("Cancel");
+    benterm.pass_time();
+
+    benterm.cx.simulate_keystrokes("cmd-shift-w");
+    benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+    let (question, detail) = benterm.cx.pending_prompt().unwrap();
+    assert!(question.contains("review"), "{question}");
+    assert!(
+        detail.starts_with("送っていない Diff のコメントが2件あります。タスクを閉じると消えます。"),
+        "{detail}"
+    );
+
+    // The comments of a closed task are gone, and not told of again.
+    benterm.cx.simulate_prompt_answer("Keep Worktree");
+    benterm.wait_until("the closed task", |benterm| {
+        benterm.root(|root, _| root.workspaces().len() == 1)
+    });
+    quit(&mut benterm);
+    assert!(!benterm.cx.has_pending_prompt());
+}
+
 #[gpui::test]
 fn an_agent_asking_for_permission_is_not_sent_to(cx: &mut TestAppContext) {
     not_sent_at(cx, "permission", WaitReason::Permission);
@@ -973,4 +1284,73 @@ fn not_sent_at(cx: &mut TestAppContext, scene: &str, reason: WaitReason) {
     });
     assert!(unsent);
     assert!(benterm.root(|root, _| root.review_sends().is_empty()));
+}
+
+/// With no agent in the task's workspace, the reason comes with a button
+/// that starts one, of the first role here, with the comments in its
+/// first message.
+#[gpui::test]
+fn with_no_agent_the_comments_go_to_one_that_is_started(cx: &mut TestAppContext) {
+    let mut benterm = Benterm::open(cx, "done");
+    let task = benterm.task_without_agent();
+    benterm.show("src/main.rs");
+    benterm.click_line(Side::New, 12, Modifiers::default());
+    benterm.comment("名前を直す");
+
+    benterm.click("diff-send", Modifiers::default());
+
+    let diff = benterm.diff();
+    let asking = diff.read_with(&benterm.cx, |view, _| view.asking().cloned());
+    assert!(
+        matches!(&asking, Some(Readiness::Start { agent, .. }) if agent == "coder"),
+        "{asking:?}"
+    );
+    assert!(benterm.cx.debug_bounds("diff-ask-start").is_some());
+    assert!(benterm.cx.debug_bounds("diff-ask-send").is_none());
+
+    benterm.click("diff-ask-start", Modifiers::default());
+
+    benterm.wait_until("the agent", |benterm| benterm.root.join("args").exists());
+    benterm.pass_time();
+    let args = std::fs::read_to_string(benterm.root.join("args")).unwrap();
+    assert!(args.contains("直す\n\nsrc/main.rs:12 名前を直す"), "{args}");
+    let sent = diff.read_with(&benterm.cx, |view, _| {
+        view.review().unwrap().comments().iter().all(|c| c.sent)
+    });
+    assert!(sent, "the comments are marked sent");
+    let asking = diff.read_with(&benterm.cx, |view, _| view.asking().cloned());
+    assert_eq!(asking, None);
+    let records = benterm.root(|root, _| root.review_sends().to_vec());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].task, task);
+    let agent = benterm.root(|root, cx| {
+        root.agents(cx)
+            .into_iter()
+            .find(|row| row.pane == records[0].pane)
+            .map(|row| row.name)
+    });
+    assert_eq!(agent.as_deref(), Some("coder"));
+    assert_eq!(
+        benterm.root(|root, cx| root.task_agent(task, cx).map(|(pane, _)| pane)),
+        Some(records[0].pane),
+        "the agent is in the task's workspace"
+    );
+}
+
+/// The key that sends says yes to starting the agent, as it does to
+/// sending anyway.
+#[gpui::test]
+fn the_key_that_sends_starts_the_agent_once_asked(cx: &mut TestAppContext) {
+    let mut benterm = Benterm::open(cx, "done");
+    benterm.task_without_agent();
+    benterm.show("src/main.rs");
+    benterm.click_line(Side::New, 1, Modifiers::default());
+    benterm.comment("one");
+    benterm.cx.simulate_keystrokes("cmd-enter");
+    benterm.pass_time();
+    assert!(!benterm.root.join("args").exists(), "asked first");
+
+    benterm.cx.simulate_keystrokes("cmd-enter");
+
+    benterm.wait_until("the agent", |benterm| benterm.root.join("args").exists());
 }

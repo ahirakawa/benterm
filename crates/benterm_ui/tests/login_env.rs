@@ -526,3 +526,73 @@ fn send_to_a_deferred_agent_runs_after_its_spawn(cx: &mut TestAppContext) {
         out.contains("got=[hello-after-spawn]")
     });
 }
+
+/// A made-up `gh`: logged in, and with one issue, #7, in every repository.
+const MADE_UP_GH: &str = r#"#!/bin/sh
+case "$1" in
+  auth) exit 0 ;;
+  api) echo '{"data":{"repository":{"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":7,"title":"Found","state":"OPEN","stateReason":null,"url":"https://github.com/octo/demo/issues/7","parent":null,"blockedBy":{"nodes":[]},"blocking":{"nodes":[]},"closedByPullRequestsReferences":{"nodes":[]}}]}}}}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#;
+
+/// A git checkout whose origin is on GitHub.
+fn github_checkout(root: &Path) -> PathBuf {
+    let checkout = root.join("demo");
+    std::fs::create_dir(&checkout).unwrap();
+    for arguments in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octo/demo.git",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(arguments)
+            .current_dir(&checkout)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {arguments:?}");
+    }
+    checkout
+}
+
+#[gpui::test]
+fn the_issues_tab_finds_gh_on_the_shells_path(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let bin = app.bin();
+    executable(&bin.join("gh"), MADE_UP_GH);
+    let checkout = github_checkout(&app.root());
+    let (answer, taken) = oneshot::channel();
+    app.take(taken);
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    answer.send(Ok(vec![("PATH".into(), path.into())])).unwrap();
+    app.pass_time();
+
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            root.open_repository_issues_in(checkout, window, cx)
+        })
+        .unwrap();
+
+    app.wait_until("the issues to be read", |app| {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                let view = root.issue_graph_view().expect("the Issues tab is shown");
+                let view = view.read(cx);
+                assert!(
+                    !matches!(
+                        view.error(),
+                        Some(benterm_ui::issue_graph::IssueReadError::Github(
+                            benterm_github::GithubError::GhNotFound
+                        ))
+                    ),
+                    "gh was looked for on the app's PATH"
+                );
+                view.model().is_some_and(|model| model.node(7).is_some())
+            })
+            .unwrap()
+    });
+}

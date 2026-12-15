@@ -158,6 +158,8 @@ pub(crate) fn open_with_shells(
     // The tasks are beside the session, and outlive it.
     let tasks = benterm_task::TaskStore::open(path.map(benterm_task::tasks_path_beside).as_deref());
     let tasks = crate::tasks::Tasks::new(tasks);
+    let issue_marks =
+        benterm_task::MarkStore::open(path.map(benterm_task::marks_path_beside).as_deref());
     let opened = path.map(benterm_session::open);
     let (saved, mut notice, mut store) = match opened {
         Some(opened) => (opened.session, opened.notice, opened.store),
@@ -225,11 +227,24 @@ pub(crate) fn open_with_shells(
             };
             root.session_notice = notice;
             root.tasks = tasks;
+            root.issue_marks = std::sync::Arc::new(issue_marks);
             if let Some(store) = store {
                 // What was restored is in the file already.
                 let last = saved.filter(|_| restored && !pruned);
-                root.keep_session(store, last, keys.unwrap_or_default(), window, cx);
+                root.keep_session(store, last, keys.unwrap_or_default(), cx);
             }
+            // The app quits with its window.
+            let this = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                let asks = this.update(cx, |this, cx| {
+                    let asks = this.asks_to_quit(window, cx);
+                    if !asks {
+                        this.finish_session(cx);
+                    }
+                    asks
+                });
+                !asks.unwrap_or(false)
+            });
             root
         });
         let grid = root.read(cx).grid(cx);
@@ -683,7 +698,6 @@ impl BentermWindow {
         store: SessionStore,
         last: Option<Session>,
         keys: Vec<(PaneId, String)>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tick = cx.spawn(async move |this, cx| {
@@ -694,15 +708,11 @@ impl BentermWindow {
                 }
             }
         });
-        // Both run while the terminals are still there to be asked.
+        // Runs while the terminals are still there to be asked, as does
+        // what is done when the window closes.
         let quit = cx.on_app_quit(|this, cx| {
             this.finish_session(cx);
             async {}
-        });
-        let this = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = this.update(cx, |this, cx| this.finish_session(cx));
-            true
         });
         self.session = Some(SessionSaver {
             store: Arc::new(store),

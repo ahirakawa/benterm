@@ -43,18 +43,23 @@ open /Applications/Benterm.app
 
 `setup install` adds hooks to `~/.claude/settings.json`, `~/.codex/hooks.json` and, for Antigravity (`agy`), `~/.gemini/config/hooks.json` so that Benterm learns the agents' states sooner, links `~/.local/bin/benterm` to the app, and links the `benterm` skill for Claude Code and Codex. It shows the changes and asks before writing, and keeps a copy of each file it changes. Codex runs the new hooks only after you review them with `/hooks`. `benterm setup status` checks the setup, and `benterm setup uninstall` takes it out again.
 
-## Update
+## First task
 
-Quit Benterm with ⌘Q, then:
+1. In a pane, `cd` to a folder of a git repository and press ⌘⇧N for New Task. While there is no task, the Progress board (⌘⇧B) has a New Task button too. When the folder is not a repository, the form says so under Repository.
+2. Type a name in Task. Its blanks become `-` in the name of the branch.
+3. Under Role, choose Claude Code, Codex or Antigravity with ← →. They need no role, only `claude`, `codex` or `agy` on the `PATH`. A role in `~/.config/benterm/roles` adds instructions of its own, and the form then opens with the first role chosen.
+4. Write in Work what the agent is to do, and press ⌘↩.
+
+The task gets a branch and a worktree of its own, and the agent starts in a new workspace with Work as its first message.
+
+## Update
 
 ```sh
 git pull
-cargo xtask bundle
-rm -rf /Applications/Benterm.app
-cp -R target/release/Benterm.app /Applications/
+cargo xtask install
 ```
 
-The setup points into the app, so it needs no new `setup install`.
+`cargo xtask install` builds the app and puts it in /Applications in place of the old one. Add `--runtime-shaders` if you built with it. Benterm may be running meanwhile: quit it with ⌘Q and open it again for the new version. The setup points into the app, so it needs no new `setup install`.
 
 ## Keys
 

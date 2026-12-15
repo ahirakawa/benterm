@@ -16,6 +16,7 @@ use benterm_task::LocalIssuesError;
 
 use crate::tasks::IssueAgentState;
 use crate::theme::BoardTheme;
+use crate::work_state::WorkState;
 
 /// Visual status of a node in the Epic issue graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,33 +24,107 @@ pub enum IssueNodeStatus {
     Epic,
     Done,
     Waiting,
+    /// An agent of its task stopped on an error.
+    Error,
     Working,
-    Assigned,
-    Todo,
+    /// The agents of its task ended their turn, and the issue is open.
+    AwaitingReview,
+    /// It has a task, and no agent of the task has a known state, as
+    /// when the agent has exited.
+    NoAgent,
+    /// Open with nothing to finish first.
+    Ready,
+    /// Open with another issue to finish first.
+    NotReady,
+}
+
+/// The headings the issues are listed under, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IssueGroup {
+    /// An agent waits for the user, stopped on an error, or has ended its
+    /// turn; or the task has no agent.
+    NeedsAttention,
+    Working,
+    Ready,
+    NotReady,
+    Done,
+}
+
+impl IssueGroup {
+    pub const ALL: [IssueGroup; 5] = [
+        Self::NeedsAttention,
+        Self::Working,
+        Self::Ready,
+        Self::NotReady,
+        Self::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NeedsAttention => "Needs attention",
+            Self::Working => "Working",
+            Self::Ready => "Ready",
+            Self::NotReady => "Not ready",
+            Self::Done => "Done",
+        }
+    }
+}
+
+/// The one thing to do next for an issue of a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueAction {
+    /// Go to the terminal of its task.
+    ShowTerminal,
+    /// Make a task for it and give it to an agent.
+    NewTask,
+    /// Select the issue to finish first.
+    Select(u64),
 }
 
 impl IssueNodeStatus {
-    /// Label shown on the node and in summaries, matching the mock.
-    pub fn label(self) -> &'static str {
+    /// The state that the other screens know this as, if they do.
+    pub fn work(self) -> Option<WorkState> {
         match self {
-            Self::Epic => "Epic",
-            Self::Done => "完了",
-            Self::Waiting => "入力待ち",
-            Self::Working => "作業中",
-            Self::Assigned => "タスク作成済み",
-            Self::Todo => "未着手",
+            Self::Epic | Self::NoAgent | Self::Ready | Self::NotReady => None,
+            Self::Done => Some(WorkState::Done),
+            Self::Waiting => Some(WorkState::Waiting),
+            Self::Error => Some(WorkState::Error),
+            Self::Working => Some(WorkState::Working),
+            Self::AwaitingReview => Some(WorkState::AwaitingReview),
         }
     }
 
-    /// Theme color for this status, matching the mock palette.
+    /// Label shown on the node and in summaries.
+    pub fn label(self) -> &'static str {
+        match (self.work(), self) {
+            (Some(state), _) => state.label(),
+            (None, Self::Epic) => "Epic",
+            (None, Self::NoAgent) => IssueGroup::NeedsAttention.label(),
+            (None, Self::NotReady) => IssueGroup::NotReady.label(),
+            (None, _) => IssueGroup::Ready.label(),
+        }
+    }
+
+    /// The heading it is listed under. An Epic is under none.
+    pub fn group(self) -> Option<IssueGroup> {
+        Some(match self {
+            Self::Epic => return None,
+            Self::Waiting | Self::Error | Self::AwaitingReview | Self::NoAgent => {
+                IssueGroup::NeedsAttention
+            }
+            Self::Working => IssueGroup::Working,
+            Self::Ready => IssueGroup::Ready,
+            Self::NotReady => IssueGroup::NotReady,
+            Self::Done => IssueGroup::Done,
+        })
+    }
+
+    /// Theme color for this status.
     pub fn color(self, theme: &BoardTheme) -> Rgb {
-        match self {
-            Self::Epic => theme.epic,
-            Self::Done => theme.done,
-            Self::Waiting => theme.waiting,
-            Self::Working => theme.working,
-            Self::Assigned => theme.idle,
-            Self::Todo => theme.idle,
+        match (self.work(), self) {
+            (Some(state), _) => state.board_color(theme),
+            (None, Self::Epic) => theme.epic,
+            (None, _) => theme.idle,
         }
     }
 }
@@ -62,6 +137,11 @@ pub struct IssueNode {
     pub status: IssueNodeStatus,
     pub url: String,
     pub is_epic: bool,
+    /// Whether it has sub-issues of its own, which makes it no piece of
+    /// work to list.
+    pub has_sub_issues: bool,
+    /// The title of the Epic or the parent it is under.
+    pub epic_title: Option<String>,
     /// Issue numbers inside this Epic that block this issue.
     pub blocked_by_in_epic: Vec<u64>,
     /// Issue numbers inside this Epic that this issue blocks.
@@ -80,9 +160,12 @@ pub struct IssueSummary {
     pub total_children: usize,
     pub done: usize,
     pub waiting: usize,
+    pub error: usize,
     pub working: usize,
-    pub assigned: usize,
-    pub todo: usize,
+    pub awaiting_review: usize,
+    pub no_agent: usize,
+    pub ready: usize,
+    pub not_ready: usize,
 }
 
 /// What set of issues is represented by an [`IssueGraphModel`].
@@ -111,6 +194,179 @@ pub struct IssueGraphModel {
 impl IssueGraphModel {
     pub fn node(&self, number: u64) -> Option<&IssueNode> {
         self.nodes.iter().find(|n| n.number == number)
+    }
+}
+
+impl IssueNode {
+    /// The heading it is listed under: none for an Epic or a parent.
+    pub fn group(&self) -> Option<IssueGroup> {
+        if self.is_epic || self.has_sub_issues {
+            return None;
+        }
+        self.status.group()
+    }
+}
+
+impl IssueSummary {
+    fn count(&mut self, status: IssueNodeStatus) {
+        match status {
+            IssueNodeStatus::Done => self.done += 1,
+            IssueNodeStatus::Waiting => self.waiting += 1,
+            IssueNodeStatus::Error => self.error += 1,
+            IssueNodeStatus::AwaitingReview => self.awaiting_review += 1,
+            IssueNodeStatus::Working => self.working += 1,
+            IssueNodeStatus::NoAgent => self.no_agent += 1,
+            IssueNodeStatus::Ready => self.ready += 1,
+            IssueNodeStatus::NotReady => self.not_ready += 1,
+            IssueNodeStatus::Epic => {}
+        }
+    }
+
+    pub(crate) fn uncount(&mut self, status: IssueNodeStatus) {
+        let field = match status {
+            IssueNodeStatus::Done => &mut self.done,
+            IssueNodeStatus::Waiting => &mut self.waiting,
+            IssueNodeStatus::Error => &mut self.error,
+            IssueNodeStatus::AwaitingReview => &mut self.awaiting_review,
+            IssueNodeStatus::Working => &mut self.working,
+            IssueNodeStatus::NoAgent => &mut self.no_agent,
+            IssueNodeStatus::Ready => &mut self.ready,
+            IssueNodeStatus::NotReady => &mut self.not_ready,
+            IssueNodeStatus::Epic => return,
+        };
+        *field -= 1;
+    }
+}
+
+/// The issues to finish before `node`: those of the graph that are not
+/// done, and those outside it that are open.
+fn open_blockers(model: &IssueGraphModel, node: &IssueNode) -> Vec<(u64, Option<IssueNodeStatus>)> {
+    let inside = node.blocked_by_in_epic.iter().filter_map(|&number| {
+        let status = model.node(number)?.status;
+        (status != IssueNodeStatus::Done).then_some((number, Some(status)))
+    });
+    let outside = node
+        .external_blocked_by
+        .iter()
+        .filter(|other| other.state == IssueState::Open)
+        .map(|other| (other.number, None));
+    inside.chain(outside).collect()
+}
+
+/// How many issues of the graph that are not done wait for `node`.
+fn waiting_for(model: &IssueGraphModel, node: &IssueNode) -> usize {
+    node.blocking_in_epic
+        .iter()
+        .filter(|&&number| {
+            model
+                .node(number)
+                .is_some_and(|other| other.status != IssueNodeStatus::Done)
+        })
+        .count()
+}
+
+/// The children of the Epic or the parent `number`.
+fn children_of(model: &IssueGraphModel, number: u64) -> impl Iterator<Item = &IssueNode> {
+    model
+        .parent_edges
+        .iter()
+        .filter(move |&&(parent, _)| parent == number)
+        .filter_map(|&(_, child)| model.node(child))
+}
+
+/// How many children of the Epic or the parent `number` are done, and
+/// how many it has.
+pub fn epic_progress(model: &IssueGraphModel, number: u64) -> (usize, usize) {
+    children_of(model, number).fold((0, 0), |(done, all), child| {
+        let closed = child.status == IssueNodeStatus::Done;
+        (done + usize::from(closed), all + 1)
+    })
+}
+
+/// The Epics and the parents of the graph, which the list is narrowed to.
+pub fn epics(model: &IssueGraphModel) -> Vec<u64> {
+    model
+        .nodes
+        .iter()
+        .filter(|node| node.group().is_none())
+        .map(|node| node.number)
+        .collect()
+}
+
+/// The issues of each heading of the list, every heading in its order,
+/// of the children of `epic` alone when it is given. The ready issues
+/// that most others wait for come first; the rest are in the order of
+/// their numbers.
+pub fn list_rows(model: &IssueGraphModel, epic: Option<u64>) -> [(IssueGroup, Vec<u64>); 5] {
+    let shown: Option<HashSet<u64>> =
+        epic.map(|epic| children_of(model, epic).map(|child| child.number).collect());
+    IssueGroup::ALL.map(|group| {
+        let mut nodes: Vec<&IssueNode> = model
+            .nodes
+            .iter()
+            .filter(|node| node.group() == Some(group))
+            .filter(|node| {
+                shown
+                    .as_ref()
+                    .is_none_or(|shown| shown.contains(&node.number))
+            })
+            .collect();
+        nodes.sort_by_key(|node| node.number);
+        if group == IssueGroup::Ready {
+            nodes.sort_by_key(|node| std::cmp::Reverse(waiting_for(model, node)));
+        }
+        (group, nodes.into_iter().map(|node| node.number).collect())
+    })
+}
+
+/// What is going on with the issue of a row, said in a sentence. An Epic
+/// or a parent has no row.
+pub fn issue_note(model: &IssueGraphModel, node: &IssueNode) -> Option<String> {
+    node.group()?;
+    Some(match node.status {
+        IssueNodeStatus::Waiting => "エージェントが返事を待っています".to_owned(),
+        IssueNodeStatus::Error => "エージェントがエラーで止まりました".to_owned(),
+        IssueNodeStatus::AwaitingReview => {
+            "エージェントが作業を終え、確認を待っています".to_owned()
+        }
+        IssueNodeStatus::NoAgent => "タスクはありますが、エージェントが動いていません".to_owned(),
+        IssueNodeStatus::Working => "エージェントが作業中です".to_owned(),
+        IssueNodeStatus::Ready => {
+            let waiting = waiting_for(model, node);
+            if waiting == 0 {
+                "すぐ始められます".to_owned()
+            } else {
+                format!("{waiting}件の Issue がこの Issue を待っています")
+            }
+        }
+        IssueNodeStatus::NotReady => {
+            let first = open_blockers(model, node)
+                .into_iter()
+                .map(|(number, status)| match status {
+                    Some(status) => format!("#{number}（{}）", status.label()),
+                    None => format!("#{number}"),
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            // A space after a number, and none after a bracket.
+            let space = if first.ends_with('）') { "" } else { " " };
+            format!("先に {first}{space}を終える必要があります")
+        }
+        IssueNodeStatus::Done => "閉じています".to_owned(),
+        IssueNodeStatus::Epic => return None,
+    })
+}
+
+/// The one thing to do next for the issue of a row, if there is one.
+pub fn next_action(model: &IssueGraphModel, node: &IssueNode) -> Option<IssueAction> {
+    match node.group()? {
+        IssueGroup::NeedsAttention | IssueGroup::Working => Some(IssueAction::ShowTerminal),
+        IssueGroup::Ready => Some(IssueAction::NewTask),
+        IssueGroup::NotReady => open_blockers(model, node)
+            .into_iter()
+            .find(|(_, status)| status.is_some())
+            .map(|(number, _)| IssueAction::Select(number)),
+        IssueGroup::Done => None,
     }
 }
 
@@ -161,17 +417,24 @@ pub enum NavDirection {
 /// Computes the node status of a child issue from its GitHub state and local
 /// agent state.
 ///
-/// Closed issues are always `Done`. Open issues reflect `Waiting` or `Working`
-/// when an associated task's agent is in that state; otherwise `Todo`.
-pub fn child_node_status(issue_state: IssueState, agent_state: IssueAgentState) -> IssueNodeStatus {
+/// Closed issues are always `Done`. Open issues show the state of the agents
+/// of their tasks, and without one are `Ready` when `ready`, with nothing to
+/// finish first, or else `NotReady`. An agent that ended its turn leaves its
+/// issue `AwaitingReview`: only closing the issue makes it `Done`.
+pub fn child_node_status(
+    issue_state: IssueState,
+    agent_state: IssueAgentState,
+    ready: bool,
+) -> IssueNodeStatus {
     match issue_state {
         IssueState::Closed(_) => IssueNodeStatus::Done,
         IssueState::Open => match agent_state {
             IssueAgentState::Waiting => IssueNodeStatus::Waiting,
             IssueAgentState::Working => IssueNodeStatus::Working,
-            IssueAgentState::None | IssueAgentState::Done | IssueAgentState::Error => {
-                IssueNodeStatus::Todo
-            }
+            IssueAgentState::Error => IssueNodeStatus::Error,
+            IssueAgentState::Done => IssueNodeStatus::AwaitingReview,
+            IssueAgentState::None if ready => IssueNodeStatus::Ready,
+            IssueAgentState::None => IssueNodeStatus::NotReady,
         },
     }
 }
@@ -220,6 +483,15 @@ fn is_same_issue(other: &IssueRef, issue: &Issue) -> bool {
     }
 }
 
+/// Whether nothing is left to finish before `issue`.
+fn is_ready(issue: &Issue) -> bool {
+    issue
+        .blocked_by
+        .iter()
+        .filter(|other| !is_same_issue(other, issue))
+        .all(|other| matches!(other.state, IssueState::Closed(_)))
+}
+
 /// Builds an [`IssueGraphModel`] from a fetched [`Epic`] and local agent states.
 pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -> IssueGraphModel {
     let epic_number = epic.issue.number;
@@ -241,6 +513,8 @@ pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -
         status: IssueNodeStatus::Epic,
         url: epic.issue.url.clone(),
         is_epic: true,
+        has_sub_issues: epic.issue.has_sub_issues,
+        epic_title: None,
         blocked_by_in_epic: Vec::new(),
         blocking_in_epic: Vec::new(),
         external_blocked_by: epic.issue.blocked_by.clone(),
@@ -253,15 +527,8 @@ pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -
             .get(&child.number)
             .copied()
             .unwrap_or(IssueAgentState::None);
-        let status = child_node_status(child.state, agent_state);
-        match status {
-            IssueNodeStatus::Done => summary.done += 1,
-            IssueNodeStatus::Waiting => summary.waiting += 1,
-            IssueNodeStatus::Working => summary.working += 1,
-            IssueNodeStatus::Todo => summary.todo += 1,
-            IssueNodeStatus::Assigned => summary.assigned += 1,
-            IssueNodeStatus::Epic => {}
-        }
+        let status = child_node_status(child.state, agent_state, is_ready(child));
+        summary.count(status);
 
         let mut blocked_by_in_epic = Vec::new();
         let mut external_blocked_by = Vec::new();
@@ -306,6 +573,8 @@ pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -
             status,
             url: child.url.clone(),
             is_epic: false,
+            has_sub_issues: child.has_sub_issues,
+            epic_title: Some(epic.issue.title.clone()),
             blocked_by_in_epic,
             blocking_in_epic,
             external_blocked_by,
@@ -351,15 +620,8 @@ pub fn build_repository_model(
             .get(&issue.number)
             .copied()
             .unwrap_or(IssueAgentState::None);
-        let status = child_node_status(issue.state, agent_state);
-        match status {
-            IssueNodeStatus::Done => summary.done += 1,
-            IssueNodeStatus::Waiting => summary.waiting += 1,
-            IssueNodeStatus::Working => summary.working += 1,
-            IssueNodeStatus::Todo => summary.todo += 1,
-            IssueNodeStatus::Assigned => summary.assigned += 1,
-            IssueNodeStatus::Epic => {}
-        }
+        let status = child_node_status(issue.state, agent_state, is_ready(issue));
+        summary.count(status);
 
         if let Some(parent) = &issue.parent
             && !is_same_issue(parent, issue)
@@ -411,6 +673,12 @@ pub fn build_repository_model(
             status,
             url: issue.url.clone(),
             is_epic: false,
+            has_sub_issues: issue.has_sub_issues,
+            epic_title: issue
+                .parent
+                .as_ref()
+                .filter(|parent| !is_same_issue(parent, issue))
+                .map(|parent| parent.title.clone()),
             blocked_by_in_epic,
             blocking_in_epic,
             external_blocked_by,
@@ -711,7 +979,7 @@ pub fn local_error_guidance(error: &LocalIssuesError) -> (String, String) {
     match error {
         LocalIssuesError::NotGitRepository(_) => (
             "現在のディレクトリは git リポジトリではありません。".to_owned(),
-            "git リポジトリのペインでローカル Issue を開いてください（リモートは不要です）。"
+            "git リポジトリのペインでローカルの Issue を開いてください（リモートは不要です）。"
                 .to_owned(),
         ),
         LocalIssuesError::Missing => (
@@ -734,7 +1002,7 @@ pub fn local_error_guidance(error: &LocalIssuesError) -> (String, String) {
         ),
         LocalIssuesError::Io(detail) => (
             format!("{file} を読めませんでした: {detail}"),
-            "ファイルの権限を確認してから再試行してください。".to_owned(),
+            "ファイルの権限を確かめてから、もう一度試してください。".to_owned(),
         ),
         LocalIssuesError::Invalid(detail) => (
             format!("{file} の形式が正しくありません: {detail}"),
@@ -742,15 +1010,16 @@ pub fn local_error_guidance(error: &LocalIssuesError) -> (String, String) {
         ),
         LocalIssuesError::IssueNotFound(number) => (
             format!("{file} に Issue #{number} がありません。"),
-            "番号を確認し、Open Local Epic から開き直してください。".to_owned(),
+            "番号を確かめて、Open Local Epic から開き直してください。".to_owned(),
         ),
         LocalIssuesError::Write(detail) => (
             format!("{file} に書き込めませんでした: {detail}"),
-            "ファイルとディレクトリの権限を確認してから、もう一度操作してください。".to_owned(),
+            "ファイルとディレクトリの権限を確かめてから、もう一度試してください。".to_owned(),
         ),
         LocalIssuesError::Refused(detail) => (
             format!("変更できませんでした: {detail}"),
-            "指定した番号と、親や依存が循環していないかを確認してください。".to_owned(),
+            "指定した番号が正しいか、親や先に終える Issue が循環していないかを確かめてください。"
+                .to_owned(),
         ),
     }
 }
@@ -769,38 +1038,38 @@ pub fn error_guidance(error: &GithubError) -> (String, String) {
         ),
         GithubError::Network(_) => (
             "GitHub に接続できませんでした。".to_owned(),
-            "ネットワーク接続やプロキシ設定を確認してから再試行してください。".to_owned(),
+            "ネットワークの接続やプロキシの設定を確かめてから、もう一度試してください。".to_owned(),
         ),
         GithubError::EpicNotFound { repository, number } => (
             format!("{repository} に Epic #{number} が見つかりませんでした。"),
-            "Issue 番号・リポジトリ・アクセス権限を確認し、Open Epic から開き直してください。"
+            "Issue の番号、リポジトリ、アクセス権限を確かめて、Open Epic から開き直してください。"
                 .to_owned(),
         ),
         GithubError::RepositoryNotFound { repository } => (
             format!("リポジトリ {repository} が見つかりませんでした。"),
-            "リポジトリ名とアクセス権限（gh auth status）を確認してから再試行してください。"
+            "リポジトリ名とアクセス権限（gh auth status）を確かめてから、もう一度試してください。"
                 .to_owned(),
         ),
         GithubError::NotGithubRepository(_) => (
             "現在のディレクトリは GitHub リポジトリではありません。".to_owned(),
-            "GitHub のリモートを持つリポジトリのペインで Issues タブまたは Open Epic を実行してください。"
+            "GitHub のリモートを持つリポジトリのペインで Issues タブか Open Epic を開いてください。"
                 .to_owned(),
         ),
         GithubError::TimedOut(_) => (
-            "GitHub からの読み取りがタイムアウトしました。".to_owned(),
-            "ネットワーク状況を確認し、しばらくしてから再試行してください。".to_owned(),
+            "GitHub からの読み取りが時間内に終わりませんでした。".to_owned(),
+            "ネットワークの状態を確かめて、しばらくしてからもう一度試してください。".to_owned(),
         ),
         GithubError::OutputTooLarge(_) => (
-            "GitHub からの応答サイズが大きすぎます。".to_owned(),
-            "Issue 数または Epic の子 Issue 数を確認してください。".to_owned(),
+            "GitHub からの応答が大きすぎます。".to_owned(),
+            "Issue の数か、Epic の子 Issue の数を確かめてください。".to_owned(),
         ),
         GithubError::InvalidResponse(detail) => (
             format!("GitHub からの応答を解釈できませんでした: {detail}"),
-            "gh のバージョンを確認し、再試行してください。".to_owned(),
+            "gh のバージョンを確かめてから、もう一度試してください。".to_owned(),
         ),
         GithubError::CommandFailed(detail) => (
-            format!("GitHub の読み取りに失敗しました: {detail}"),
-            "gh auth status で認証状態を確認してから再試行してください。".to_owned(),
+            format!("GitHub から読めませんでした: {detail}"),
+            "gh auth status でログインの状態を確かめてから、もう一度試してください。".to_owned(),
         ),
     }
 }
@@ -839,6 +1108,7 @@ pub fn made_up_epic() -> (Epic, BTreeMap<u64, IssueAgentState>) {
             parent: None,
             blocked_by,
             blocking,
+            has_sub_issues: false,
             closing_prs: Vec::new(),
         }
     };
@@ -886,6 +1156,8 @@ pub fn made_up_epic() -> (Epic, BTreeMap<u64, IssueAgentState>) {
     states.insert(122, IssueAgentState::Waiting);
     states.insert(124, IssueAgentState::Working);
     states.insert(125, IssueAgentState::Working);
+    states.insert(126, IssueAgentState::Error);
+    states.insert(127, IssueAgentState::Done);
     (epic, states)
 }
 
@@ -917,6 +1189,7 @@ mod tests {
             parent: None,
             blocked_by,
             blocking,
+            has_sub_issues: false,
             closing_prs: Vec::new(),
         }
     }
@@ -1064,33 +1337,38 @@ mod tests {
         assert_eq!(
             child_node_status(
                 IssueState::Closed(Some(ClosedReason::Completed)),
-                IssueAgentState::Working
+                IssueAgentState::Working,
+                true
             ),
             IssueNodeStatus::Done
         );
         assert_eq!(
-            child_node_status(IssueState::Closed(None), IssueAgentState::None),
+            child_node_status(IssueState::Closed(None), IssueAgentState::None, true),
             IssueNodeStatus::Done
         );
         assert_eq!(
-            child_node_status(IssueState::Open, IssueAgentState::Waiting),
+            child_node_status(IssueState::Open, IssueAgentState::Waiting, true),
             IssueNodeStatus::Waiting
         );
         assert_eq!(
-            child_node_status(IssueState::Open, IssueAgentState::Working),
+            child_node_status(IssueState::Open, IssueAgentState::Working, true),
             IssueNodeStatus::Working
         );
         assert_eq!(
-            child_node_status(IssueState::Open, IssueAgentState::None),
-            IssueNodeStatus::Todo
+            child_node_status(IssueState::Open, IssueAgentState::None, true),
+            IssueNodeStatus::Ready
         );
         assert_eq!(
-            child_node_status(IssueState::Open, IssueAgentState::Done),
-            IssueNodeStatus::Todo
+            child_node_status(IssueState::Open, IssueAgentState::None, false),
+            IssueNodeStatus::NotReady
         );
         assert_eq!(
-            child_node_status(IssueState::Open, IssueAgentState::Error),
-            IssueNodeStatus::Todo
+            child_node_status(IssueState::Open, IssueAgentState::Done, true),
+            IssueNodeStatus::AwaitingReview
+        );
+        assert_eq!(
+            child_node_status(IssueState::Open, IssueAgentState::Error, true),
+            IssueNodeStatus::Error
         );
     }
 
@@ -1234,7 +1512,7 @@ mod tests {
         assert_eq!(model.summary.total_children, 4);
         assert_eq!(model.summary.done, 1);
         assert_eq!(model.summary.working, 1);
-        assert_eq!(model.summary.todo, 2);
+        assert_eq!(model.summary.ready, 2);
         assert_eq!(model.node(3).unwrap().external_blocked_by, vec![external]);
 
         let layout = layout_graph(&model, false);
@@ -1307,6 +1585,7 @@ mod tests {
             parent: None,
             blocked_by: blocked_by.iter().map(reference).collect(),
             blocking: blocking.iter().map(reference).collect(),
+            has_sub_issues: false,
             closing_prs: Vec::new(),
         }
     }
@@ -1395,5 +1674,255 @@ mod tests {
         });
         assert!(reason.contains("example/missing"));
         assert!(!hint.is_empty());
+    }
+
+    /// An Epic #10 whose children are: #11 open, #12 blocked by the
+    /// open #11, #13 blocked by the closed #14, #14 closed, #15 with
+    /// sub-issues of its own, and #16 blocked by an open issue of another
+    /// repository.
+    fn grouped_epic() -> Epic {
+        let elsewhere = IssueRef {
+            url: "https://github.com/example/other/issues/90".into(),
+            ..issue_ref(90, IssueState::Open)
+        };
+        let closed = IssueState::Closed(Some(ClosedReason::Completed));
+        Epic {
+            repository: Repository {
+                owner: "example".to_owned(),
+                name: "repo".to_owned(),
+            },
+            issue: issue(10, "Epic", IssueState::Open, vec![], vec![]),
+            sub_issues: vec![
+                issue(
+                    11,
+                    "First",
+                    IssueState::Open,
+                    vec![],
+                    vec![issue_ref(12, IssueState::Open)],
+                ),
+                issue(
+                    12,
+                    "Second",
+                    IssueState::Open,
+                    vec![issue_ref(11, IssueState::Open)],
+                    vec![],
+                ),
+                issue(
+                    13,
+                    "Third",
+                    IssueState::Open,
+                    vec![issue_ref(14, closed)],
+                    vec![],
+                ),
+                issue(
+                    14,
+                    "Closed",
+                    closed,
+                    vec![],
+                    vec![issue_ref(13, IssueState::Open)],
+                ),
+                Issue {
+                    has_sub_issues: true,
+                    ..issue(15, "Parent", IssueState::Open, vec![], vec![])
+                },
+                issue(
+                    16,
+                    "Waits elsewhere",
+                    IssueState::Open,
+                    vec![elsewhere],
+                    vec![],
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn an_open_issue_without_a_task_is_ready_only_when_what_comes_first_is_closed() {
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        let status = |number| model.node(number).unwrap().status;
+        assert_eq!(status(11), IssueNodeStatus::Ready);
+        assert_eq!(status(12), IssueNodeStatus::NotReady);
+        assert_eq!(status(13), IssueNodeStatus::Ready);
+        assert_eq!(status(14), IssueNodeStatus::Done);
+        assert_eq!(status(16), IssueNodeStatus::NotReady);
+        assert_eq!(model.summary.ready, 3);
+        assert_eq!(model.summary.not_ready, 2);
+        assert_eq!(model.summary.done, 1);
+    }
+
+    #[test]
+    fn the_states_have_english_names_and_fall_into_five_groups() {
+        assert_eq!(IssueNodeStatus::Ready.label(), "Ready");
+        assert_eq!(IssueNodeStatus::NotReady.label(), "Not ready");
+        assert_eq!(IssueNodeStatus::NoAgent.label(), "Needs attention");
+        assert_eq!(
+            IssueGroup::ALL.map(IssueGroup::label),
+            ["Needs attention", "Working", "Ready", "Not ready", "Done"]
+        );
+        for (status, group) in [
+            (IssueNodeStatus::Waiting, IssueGroup::NeedsAttention),
+            (IssueNodeStatus::Error, IssueGroup::NeedsAttention),
+            (IssueNodeStatus::AwaitingReview, IssueGroup::NeedsAttention),
+            (IssueNodeStatus::NoAgent, IssueGroup::NeedsAttention),
+            (IssueNodeStatus::Working, IssueGroup::Working),
+            (IssueNodeStatus::Ready, IssueGroup::Ready),
+            (IssueNodeStatus::NotReady, IssueGroup::NotReady),
+            (IssueNodeStatus::Done, IssueGroup::Done),
+        ] {
+            assert_eq!(status.group(), Some(group), "{status:?}");
+        }
+        assert_eq!(IssueNodeStatus::Epic.group(), None);
+    }
+
+    #[test]
+    fn an_epic_and_a_parent_issue_are_in_no_group() {
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        assert_eq!(model.node(10).unwrap().group(), None);
+        assert_eq!(model.node(15).unwrap().group(), None);
+        assert_eq!(model.node(11).unwrap().group(), Some(IssueGroup::Ready));
+    }
+
+    #[test]
+    fn each_row_says_what_is_going_on() {
+        let mut states = BTreeMap::new();
+        states.insert(11, IssueAgentState::Working);
+        let model = build_model(&grouped_epic(), &states);
+        let note = |number| issue_note(&model, model.node(number).unwrap());
+        assert_eq!(note(11).as_deref(), Some("エージェントが作業中です"));
+        assert_eq!(
+            note(12).as_deref(),
+            Some("先に #11（Working）を終える必要があります")
+        );
+        assert_eq!(note(13).as_deref(), Some("すぐ始められます"));
+        assert_eq!(note(14).as_deref(), Some("閉じています"));
+        assert_eq!(note(15), None);
+        assert_eq!(note(16).as_deref(), Some("先に #90 を終える必要があります"));
+
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        assert_eq!(
+            issue_note(&model, model.node(11).unwrap()).as_deref(),
+            Some("1件の Issue がこの Issue を待っています")
+        );
+        for (status, said) in [
+            (IssueNodeStatus::Waiting, "エージェントが返事を待っています"),
+            (IssueNodeStatus::Error, "エージェントがエラーで止まりました"),
+            (
+                IssueNodeStatus::AwaitingReview,
+                "エージェントが作業を終え、確認を待っています",
+            ),
+            (
+                IssueNodeStatus::NoAgent,
+                "タスクはありますが、エージェントが動いていません",
+            ),
+        ] {
+            let mut model = model.clone();
+            model.nodes[1].status = status;
+            assert_eq!(
+                issue_note(&model, &model.nodes[1]).as_deref(),
+                Some(said),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_row_has_one_next_action() {
+        let mut states = BTreeMap::new();
+        states.insert(11, IssueAgentState::Waiting);
+        let model = build_model(&grouped_epic(), &states);
+        let action = |number| next_action(&model, model.node(number).unwrap());
+        assert_eq!(action(11), Some(IssueAction::ShowTerminal));
+        assert_eq!(action(12), Some(IssueAction::Select(11)));
+        assert_eq!(action(13), Some(IssueAction::NewTask));
+        assert_eq!(action(14), None);
+        assert_eq!(action(15), None);
+        // What comes first is not among the issues shown.
+        assert_eq!(action(16), None);
+    }
+
+    #[test]
+    fn the_list_has_every_heading_and_puts_first_the_ready_issue_most_waited_for() {
+        // #13 is ready and nothing waits for it; #11 is ready and #12
+        // waits for it.
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        let rows = list_rows(&model, None);
+        assert_eq!(rows.clone().map(|(group, _)| group), IssueGroup::ALL);
+        let numbers = |group: IssueGroup| {
+            rows.iter()
+                .find(|(g, _)| *g == group)
+                .map(|(_, numbers)| numbers.clone())
+                .unwrap()
+        };
+        assert_eq!(numbers(IssueGroup::Ready), [11, 13]);
+        assert_eq!(numbers(IssueGroup::NotReady), [12, 16]);
+        assert_eq!(numbers(IssueGroup::Done), [14]);
+        assert!(numbers(IssueGroup::Working).is_empty());
+
+        let mut epic = grouped_epic();
+        epic.sub_issues[0].blocking.clear();
+        epic.sub_issues[1].blocked_by.clear();
+        let model = build_model(&epic, &BTreeMap::new());
+        let rows = list_rows(&model, None);
+        assert_eq!(rows[2].1, [11, 12, 13], "by number when none is waited for");
+    }
+
+    #[test]
+    fn each_issue_knows_the_name_of_its_epic() {
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        assert_eq!(model.node(11).unwrap().epic_title.as_deref(), Some("Epic"));
+        assert_eq!(model.node(10).unwrap().epic_title, None);
+
+        let mut child = issue(2, "Child", IssueState::Open, vec![], vec![]);
+        child.parent = Some(IssueRef {
+            title: "The parent".into(),
+            ..issue_ref(1, IssueState::Open)
+        });
+        let repo_issues = RepositoryIssues {
+            repository: Repository {
+                owner: "example".to_owned(),
+                name: "repo".to_owned(),
+            },
+            issues: vec![
+                issue(1, "The parent", IssueState::Open, vec![], vec![]),
+                child,
+            ],
+        };
+        let model = build_repository_model(&repo_issues, &BTreeMap::new());
+        assert_eq!(
+            model.node(2).unwrap().epic_title.as_deref(),
+            Some("The parent")
+        );
+        assert_eq!(model.node(1).unwrap().epic_title, None);
+    }
+
+    #[test]
+    fn an_epic_counts_its_closed_children_and_narrows_the_list() {
+        let model = build_model(&grouped_epic(), &BTreeMap::new());
+        assert_eq!(epic_progress(&model, 10), (1, 6));
+        assert_eq!(epic_progress(&model, 11), (0, 0));
+        let rows = list_rows(&model, Some(10));
+        assert_eq!(rows[2].1, [11, 13]);
+
+        let mut child = issue(2, "Child", IssueState::Open, vec![], vec![]);
+        child.parent = Some(issue_ref(1, IssueState::Open));
+        let repo_issues = RepositoryIssues {
+            repository: Repository {
+                owner: "example".to_owned(),
+                name: "repo".to_owned(),
+            },
+            issues: vec![
+                Issue {
+                    has_sub_issues: true,
+                    ..issue(1, "Parent", IssueState::Open, vec![], vec![])
+                },
+                child,
+                issue(3, "Alone", IssueState::Open, vec![], vec![]),
+            ],
+        };
+        let model = build_repository_model(&repo_issues, &BTreeMap::new());
+        assert_eq!(epic_progress(&model, 1), (0, 1));
+        assert_eq!(list_rows(&model, None)[2].1, [2, 3]);
+        assert_eq!(list_rows(&model, Some(1))[2].1, [2]);
+        assert_eq!(epics(&model), [1]);
     }
 }

@@ -435,3 +435,25 @@ fn a_view_switch_pressed_and_moved_shows_its_view(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(shown, MainView::ProgressBoard);
 }
+
+#[gpui::test]
+fn the_heading_of_a_view_says_whose_it_is(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let name = benterm
+        .window
+        .read_with(&benterm.cx, |root, cx| {
+            root.shown_workspace(root.selected_workspace(), cx)
+                .unwrap()
+                .name
+        })
+        .unwrap();
+
+    // The diff is of the selected workspace.
+    benterm.show(MainView::Diff);
+    let diff: &'static str = format!("view-bar-heading:Diff · {name}").leak();
+    assert!(benterm.drawn(diff), "{diff}");
+
+    // The progress board is of every workspace.
+    benterm.show(MainView::ProgressBoard);
+    assert!(benterm.drawn("view-bar-heading:Progress · All workspaces"));
+}

@@ -1,5 +1,6 @@
 //! Where the progress board puts the bands of the agents' states.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use benterm_core::Rgb;
@@ -7,8 +8,9 @@ use benterm_session::Agent;
 use benterm_session::history::{Record, State, Waiting};
 use benterm_ui::theme::Theme;
 use benterm_ui::timeline::{
-    Band, BandState, TimeSpan, band_x, lanes, stalled_stretch, visible_lanes,
+    Band, LEGEND, TimeSpan, band_state, band_x, close_lanes, lanes, stalled_stretch, visible_lanes,
 };
+use benterm_ui::work_state::WorkState;
 
 const MINUTE: u64 = 60_000;
 
@@ -28,7 +30,7 @@ fn a_band_of_the_last_hour_is_placed_by_its_share_of_the_hour() {
     let band = Band {
         start_ms: now - 30 * MINUTE,
         end_ms: now - 10 * MINUTE,
-        state: BandState::Working,
+        state: WorkState::Working,
     };
     let hour = Duration::from_secs(3600);
     assert_eq!(band_x(&band, now, hour, 600.), Some((300., 500.)));
@@ -40,7 +42,7 @@ fn a_band_that_began_before_the_timeline_starts_at_its_left_edge() {
     let band = Band {
         start_ms: now - 90 * MINUTE,
         end_ms: now - 30 * MINUTE,
-        state: BandState::Done,
+        state: WorkState::AwaitingReview,
     };
     let hour = Duration::from_secs(3600);
     assert_eq!(band_x(&band, now, hour, 600.), Some((0., 300.)));
@@ -52,36 +54,42 @@ fn a_band_that_ended_before_the_timeline_is_not_placed() {
     let band = Band {
         start_ms: now - 90 * MINUTE,
         end_ms: now - 61 * MINUTE,
-        state: BandState::Done,
+        state: WorkState::AwaitingReview,
     };
     let hour = Duration::from_secs(3600);
     assert_eq!(band_x(&band, now, hour, 600.), None);
 }
 
 #[test]
-fn the_four_states_take_the_four_colors_of_the_theme() {
+fn the_states_take_the_colors_of_the_theme() {
     let board = Theme::default().board;
-    let colors: Vec<Rgb> = BandState::ALL.iter().map(|s| s.color(&board)).collect();
+    let colors: Vec<Rgb> = LEGEND.iter().map(|s| s.board_color(&board)).collect();
     assert_eq!(
         colors,
-        vec![board.working, board.waiting, board.done, board.error]
+        vec![
+            board.working,
+            board.waiting,
+            board.review,
+            board.error,
+            board.done
+        ]
     );
     let mut distinct = colors.clone();
     distinct.sort_by_key(|c| (c.0, c.1, c.2));
     distinct.dedup();
-    assert_eq!(distinct.len(), 4);
+    assert_eq!(distinct.len(), 5);
 }
 
 #[test]
 fn every_state_of_a_record_has_one_band_state() {
-    assert_eq!(BandState::of(State::Working), Some(BandState::Working));
+    assert_eq!(band_state(State::Working), Some(WorkState::Working));
     let permission = State::Waiting(Waiting::Permission);
-    assert_eq!(BandState::of(permission), Some(BandState::Waiting));
+    assert_eq!(band_state(permission), Some(WorkState::Waiting));
     let question = State::Waiting(Waiting::Question);
-    assert_eq!(BandState::of(question), Some(BandState::Waiting));
-    assert_eq!(BandState::of(State::Done), Some(BandState::Done));
-    assert_eq!(BandState::of(State::Error), Some(BandState::Error));
-    assert_eq!(BandState::of(State::Unknown), None);
+    assert_eq!(band_state(question), Some(WorkState::Waiting));
+    assert_eq!(band_state(State::Done), Some(WorkState::AwaitingReview));
+    assert_eq!(band_state(State::Error), Some(WorkState::Error));
+    assert_eq!(band_state(State::Unknown), None);
 }
 
 #[test]
@@ -107,15 +115,15 @@ fn each_pane_is_a_lane_whose_states_last_until_the_next_change() {
     assert_eq!(
         lanes[0].bands,
         vec![
-            band(0, 10, BandState::Working),
-            band(10, 20, BandState::Waiting),
-            band(20, 30, BandState::Done),
+            band(0, 10, WorkState::Working),
+            band(10, 20, WorkState::Waiting),
+            band(20, 30, WorkState::AwaitingReview),
         ]
     );
     // The agent went away: its lane keeps what it did, and no more.
     assert_eq!(lanes[1].key, "b");
     assert_eq!(lanes[1].agent, Some(Agent::Codex));
-    assert_eq!(lanes[1].bands, vec![band(5, 15, BandState::Working)]);
+    assert_eq!(lanes[1].bands, vec![band(5, 15, WorkState::Working)]);
 }
 
 /// A program that is no agent tells its state with OSC 7501.
@@ -138,13 +146,54 @@ fn the_states_of_a_program_that_is_no_agent_are_bands_of_a_lane_without_an_agent
     assert_eq!(
         lanes[0].bands,
         vec![
-            band(0, 10, BandState::Working),
-            band(20, 30, BandState::Working),
-            band(30, 40, BandState::Done),
+            band(0, 10, WorkState::Working),
+            band(20, 30, WorkState::Working),
+            band(30, 40, WorkState::AwaitingReview),
         ]
     );
     // The lane is that of what was in the pane last.
     assert_eq!(lanes[0].agent, None);
+}
+
+#[test]
+fn the_lane_of_a_closed_task_is_done_from_its_closing() {
+    let claude = Some(Agent::Claude);
+    let records = vec![
+        record(10 * MINUTE, "a", 1, claude, State::Working),
+        record(20 * MINUTE, "a", 1, claude, State::Done),
+        record(30 * MINUTE + 5, "a", 1, None, State::Unknown),
+        record(20 * MINUTE, "b", 2, claude, State::Done),
+    ];
+    let closed = HashMap::from([("a".to_owned(), 30 * MINUTE)]);
+    let mut all = lanes(&records, 40 * MINUTE);
+    close_lanes(&mut all, &closed, 40 * MINUTE);
+
+    let band = |start, end, state| Band {
+        start_ms: start * MINUTE,
+        end_ms: end * MINUTE,
+        state,
+    };
+    assert_eq!(
+        all[0].bands,
+        vec![
+            band(10, 20, WorkState::Working),
+            band(20, 30, WorkState::AwaitingReview),
+            band(30, 40, WorkState::Done),
+        ]
+    );
+    // An agent that ended its turn is not done, however long ago.
+    assert_eq!(all[1].bands, vec![band(20, 40, WorkState::AwaitingReview)]);
+
+    // The lane goes once the closing is further back than the timeline.
+    let shown = |now: u64| {
+        let mut all = lanes(&records, now);
+        close_lanes(&mut all, &closed, now);
+        let hour = Duration::from_secs(3600);
+        let keys = visible_lanes(&all, now, hour).map(|lane| lane.key.clone());
+        keys.collect::<Vec<_>>()
+    };
+    assert_eq!(shown(89 * MINUTE), ["a", "b"]);
+    assert_eq!(shown(91 * MINUTE), ["b"]);
 }
 
 #[test]
@@ -220,7 +269,7 @@ fn a_stalled_agent_has_its_band_of_work_marked_since_its_last_change() {
     let stretch = |start_ms, end_ms| Band {
         start_ms,
         end_ms,
-        state: BandState::Working,
+        state: WorkState::Working,
     };
     assert_eq!(stalled_stretch(&lanes[0], 40, 100), Some(stretch(40, 100)));
     // A change older than the band: the whole band is marked.

@@ -414,3 +414,133 @@ fn the_palette_scrolls_to_the_previous_and_the_next_prompt(cx: &mut TestAppConte
     assert_eq!(run("scroll to previous prompt"), 0);
     assert_eq!(run("scroll to next prompt"), 100);
 }
+
+/// Runs the command whose name starts with `query` from the palette.
+fn run_from_palette(query: &str, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input(query);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_commands_run_last_come_first_while_nothing_is_typed(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    run_from_palette("new tab", &mut cx);
+    run_from_palette("split right", &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    let names = names(window, &mut cx);
+    assert_eq!(names[..2], ["Pane: Split Right", "Tab: New Tab"]);
+    // The rest keep their order of name, without the two again.
+    let rest = names[2..].to_vec();
+    let mut sorted = rest.clone();
+    sorted.sort();
+    assert_eq!(rest, sorted);
+    assert!(!rest.iter().any(|name| name == "Pane: Split Right"));
+    assert!(!rest.iter().any(|name| name == "Tab: New Tab"));
+    // Enter runs the command run last.
+    assert_eq!(selected(window, &mut cx), Some(0));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(pane_count(window, &mut cx), 3);
+}
+
+#[gpui::test]
+fn a_command_run_again_moves_to_the_top_once(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    run_from_palette("new tab", &mut cx);
+    run_from_palette("split right", &mut cx);
+    run_from_palette("new tab", &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    let names = names(window, &mut cx);
+    assert_eq!(names[..2], ["Tab: New Tab", "Pane: Split Right"]);
+    assert_eq!(
+        names.iter().filter(|name| *name == "Tab: New Tab").count(),
+        1
+    );
+}
+
+#[gpui::test]
+fn only_the_last_five_commands_come_first(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    for query in [
+        "new tab",
+        "split right",
+        "split down",
+        "equalize",
+        "toggle session order",
+        "toggle zoom",
+    ] {
+        run_from_palette(query, &mut cx);
+    }
+    cx.simulate_keystrokes("cmd-k");
+    let names = names(window, &mut cx);
+    assert_eq!(
+        names[..5],
+        [
+            "Pane: Toggle Zoom",
+            "Session List: Toggle Session Order",
+            "Pane: Equalize Panes",
+            "Pane: Split Down",
+            "Pane: Split Right",
+        ]
+    );
+    // The oldest is back in its place by name.
+    let rest = names[5..].to_vec();
+    let mut sorted = rest.clone();
+    sorted.sort();
+    assert_eq!(rest, sorted);
+    assert!(rest.iter().any(|name| name == "Tab: New Tab"));
+}
+
+#[gpui::test]
+fn typing_orders_the_commands_as_before(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    run_from_palette("split right", &mut cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("split");
+    assert_eq!(
+        names(window, &mut cx),
+        vec!["Pane: Split Down", "Pane: Split Right"]
+    );
+    // Clearing what was typed brings the recent commands back.
+    cx.simulate_keystrokes("backspace backspace backspace backspace backspace");
+    assert_eq!(
+        names(window, &mut cx).first().map(String::as_str),
+        Some("Pane: Split Right")
+    );
+}
+
+#[gpui::test]
+fn the_recent_commands_are_shared_by_the_windows(cx: &mut TestAppContext) {
+    let (_, mut first) = open("sleep 100", cx);
+    run_from_palette("split right", &mut first);
+    let second = cx
+        .update(|cx| open_terminal_window(sh("sleep 100"), ConfigFeed::defaults(), cx))
+        .unwrap();
+    let mut second_cx = VisualTestContext::from_window(second.into(), cx);
+    second_cx.run_until_parked();
+    second_cx.simulate_keystrokes("cmd-k");
+    assert_eq!(
+        names(second, &mut second_cx).first().map(String::as_str),
+        Some("Pane: Split Right")
+    );
+}
+
+/// The empty field of the palette says what to type in it.
+#[gpui::test]
+fn the_empty_field_says_what_to_type(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-k");
+    let placeholder = window
+        .update(&mut cx, |root, _, cx| {
+            let palette = root.command_palette().expect("the palette is open");
+            let editor = palette.read(cx).editor().read(cx);
+            editor.placeholder().map(str::to_owned)
+        })
+        .unwrap();
+    assert!(
+        placeholder.is_some_and(|text| !text.is_empty()),
+        "the field has a placeholder"
+    );
+}

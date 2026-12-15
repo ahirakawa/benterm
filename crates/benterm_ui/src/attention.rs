@@ -40,6 +40,8 @@ pub enum AttentionKind {
     /// The agent finished its turn. `agent` is the id of its definition,
     /// `claude` or `codex`.
     Done { agent: Option<&'static str> },
+    /// The agent's turn stopped on an error.
+    Failed { agent: Option<&'static str> },
     /// The agent waits for the user.
     Waiting {
         agent: Option<&'static str>,
@@ -353,16 +355,16 @@ impl BentermWindow {
             return;
         }
         let (kind, state) = match status.state {
-            // A turn that failed leaves the agent at its prompt and the
-            // next step to the user, like one that went well.
             AgentState::Done => (
                 AttentionKind::Done {
                     agent: status.agent,
                 },
                 AttentionState::Done,
             ),
+            // A turn that failed leaves the agent at its prompt and the
+            // next step to the user, like one that went well.
             AgentState::Error => (
-                AttentionKind::Done {
+                AttentionKind::Failed {
                     agent: status.agent,
                 },
                 AttentionState::Error,
@@ -531,6 +533,9 @@ impl BentermWindow {
             .unwrap_or_else(|| APP_NAME.into());
         let (title, body) = match &event.kind {
             AttentionKind::Done { agent } => (format!("{} finished", agent_name(*agent)), place),
+            AttentionKind::Failed { agent } => {
+                (format!("{} stopped on an error", agent_name(*agent)), place)
+            }
             AttentionKind::Waiting {
                 agent,
                 reason: WaitReason::Permission | WaitReason::Trust,

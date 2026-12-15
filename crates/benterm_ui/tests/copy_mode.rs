@@ -669,3 +669,27 @@ fn a_key_after_the_wheel_moves_from_the_view(cx: &mut TestAppContext) {
     assert_eq!(h.whole_lines(), view);
     assert_eq!(h.copy_cursor(), Some(at(view.end - 2, 5)));
 }
+
+#[gpui::test]
+fn copy_mode_lists_its_keys_at_the_bottom_of_the_pane(cx: &mut TestAppContext) {
+    let mut h = Harness::open(printing("abc"), cx);
+    h.wait_for_text("abc");
+    h.draw();
+    assert!(h.cx.debug_bounds("terminal-copy-mode-keys").is_none());
+
+    h.keys("cmd-shift-c");
+    h.draw();
+    let keys =
+        h.cx.debug_bounds("terminal-copy-mode-keys")
+            .expect("the keys are listed in copy mode");
+    let label =
+        h.cx.debug_bounds("terminal-copy-mode")
+            .expect("the label is shown in copy mode");
+    // The list is in the row of the label, left of it.
+    assert!(keys.right() <= label.left(), "{keys:?} {label:?}");
+    assert!(keys.bottom() >= label.top() && keys.top() <= label.bottom());
+
+    h.keys("escape");
+    h.draw();
+    assert!(h.cx.debug_bounds("terminal-copy-mode-keys").is_none());
+}

@@ -1,9 +1,10 @@
-//! Matching tasks to GitHub issues by branch name.
+//! Matching tasks to the issues of GitHub or of the local file: by the issue
+//! a task was recorded with, or by its branch name when it has no record.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::store::Task;
+use crate::store::{IssueSource, Task};
 
 /// A repository identified by its owner and name (such as on GitHub).
 ///
@@ -107,17 +108,34 @@ pub fn issue_number_in_branch(branch: &str) -> Option<u64> {
     None
 }
 
-/// The default branch name for a task created from an issue in the graph:
-/// `issue-<number>`.
-pub fn default_issue_branch(issue: u64) -> String {
-    format!("issue-{issue}")
+/// The number of the issue of `source` that `task` belongs to. A task that
+/// was recorded with its issue belongs to that one alone; a task without a
+/// record belongs to the issue its branch name says, of either source.
+pub fn issue_of_task(task: &Task, source: IssueSource) -> Option<u64> {
+    match task.issue {
+        Some(origin) => (origin.source == source).then_some(origin.number),
+        None => issue_number_in_branch(&task.branch),
+    }
 }
 
-/// Picks a branch name for `issue` starting with `issue-<number>`, appending
-/// `-2`, `-3`, ... when that name is already present in `existing`.
-pub fn issue_branch_for<'a>(issue: u64, existing: impl IntoIterator<Item = &'a str>) -> String {
+/// The default branch name for a task created from an issue in the graph:
+/// `issue-<number>` for GitHub and `local-issue-<number>` for the local file.
+pub fn default_issue_branch(source: IssueSource, issue: u64) -> String {
+    match source {
+        IssueSource::Github => format!("issue-{issue}"),
+        IssueSource::Local => format!("local-issue-{issue}"),
+    }
+}
+
+/// Picks a branch name for `issue` starting with [`default_issue_branch`],
+/// appending `-2`, `-3`, ... when that name is already present in `existing`.
+pub fn issue_branch_for<'a>(
+    source: IssueSource,
+    issue: u64,
+    existing: impl IntoIterator<Item = &'a str>,
+) -> String {
     let taken: HashSet<&str> = existing.into_iter().collect();
-    let base = default_issue_branch(issue);
+    let base = default_issue_branch(source, issue);
     if !taken.contains(base.as_str()) {
         return base;
     }
@@ -138,15 +156,16 @@ fn sort_newest_first(tasks: &mut [Task]) {
     });
 }
 
-/// Groups `tasks` by the issue number in their branch name, keeping only tasks
+/// Groups `tasks` by the issue of `source` they belong to, keeping only tasks
 /// whose `repository` satisfies `same_repository`.
 pub fn tasks_by_issue(
     tasks: &[Task],
+    source: IssueSource,
     mut same_repository: impl FnMut(&Path) -> bool,
 ) -> BTreeMap<u64, IssueTasks> {
     let mut grouped: BTreeMap<u64, IssueTasks> = BTreeMap::new();
     for task in tasks {
-        let Some(issue) = issue_number_in_branch(&task.branch) else {
+        let Some(issue) = issue_of_task(task, source) else {
             continue;
         };
         if !same_repository(&task.repository) {
@@ -166,16 +185,17 @@ pub fn tasks_by_issue(
     grouped
 }
 
-/// Returns the open and closed tasks matching `issue` whose `repository`
+/// Returns the open and closed tasks of `issue` of `source` whose `repository`
 /// satisfies `same_repository`, each ordered newest first.
 pub fn tasks_for_issue(
     tasks: &[Task],
+    source: IssueSource,
     issue: u64,
     mut same_repository: impl FnMut(&Path) -> bool,
 ) -> IssueTasks {
     let mut matched = IssueTasks::default();
     for task in tasks {
-        if issue_number_in_branch(&task.branch) != Some(issue) {
+        if issue_of_task(task, source) != Some(issue) {
             continue;
         }
         if !same_repository(&task.repository) {

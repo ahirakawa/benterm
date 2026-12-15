@@ -127,6 +127,18 @@ pub struct Comment {
     pub sent: bool,
 }
 
+/// What was written in the field of a comment that was closed before the
+/// comment was saved. It is not sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Draft {
+    /// Never that of a comment or another draft of the same review.
+    pub id: u64,
+    pub lines: Lines,
+    /// The comment this is a change to, or none for a comment to be.
+    pub of: Option<u64>,
+    pub text: String,
+}
+
 /// The comments that are not sent yet, as one message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outgoing {
@@ -139,6 +151,7 @@ pub struct Outgoing {
 #[derive(Clone, Debug, Default)]
 pub struct Review {
     comments: Vec<Comment>,
+    drafts: Vec<Draft>,
     next: u64,
 }
 
@@ -173,11 +186,49 @@ impl Review {
         true
     }
 
-    /// Takes a comment away, sent or not.
+    /// Takes a comment away, sent or not, with the draft of a change to
+    /// it, or takes a draft away.
     pub fn remove(&mut self, id: u64) -> bool {
-        let before = self.comments.len();
+        let before = self.comments.len() + self.drafts.len();
         self.comments.retain(|comment| comment.id != id);
-        self.comments.len() != before
+        self.drafts
+            .retain(|draft| draft.id != id && draft.of != Some(id));
+        self.comments.len() + self.drafts.len() != before
+    }
+
+    /// Keeps a draft, unless it has no text, and returns its id. One of a
+    /// comment that can no longer be changed is a draft of a new comment.
+    pub fn add_draft(&mut self, lines: Lines, of: Option<u64>, text: &str) -> Option<u64> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.drafts.push(Draft {
+            id,
+            lines,
+            of: of.filter(|of| self.unsent().any(|comment| comment.id == *of)),
+            text: text.to_owned(),
+        });
+        Some(id)
+    }
+
+    /// Takes a draft out, to go on with it.
+    pub fn take_draft(&mut self, id: u64) -> Option<Draft> {
+        let at = self.drafts.iter().position(|draft| draft.id == id)?;
+        Some(self.drafts.remove(at))
+    }
+
+    /// In the order they were left.
+    pub fn drafts(&self) -> &[Draft] {
+        &self.drafts
+    }
+
+    /// How many comments were written and not sent, with those that are
+    /// drafts. A comment and the draft of a change to it are one.
+    pub fn unsent_count(&self) -> usize {
+        let begun = self.drafts.iter().filter(|draft| draft.of.is_none());
+        self.unsent().count() + begun.count()
     }
 
     /// In the order they were written.
@@ -203,6 +254,10 @@ impl Review {
             if ids.contains(&comment.id) {
                 comment.sent = true;
             }
+        }
+        // What was sent is not changed any more.
+        for draft in &mut self.drafts {
+            draft.of = draft.of.filter(|of| !ids.contains(of));
         }
     }
 }
@@ -234,6 +289,9 @@ pub enum Readiness {
     Confirm(String),
     /// They may not go now, and why.
     Refuse(String),
+    /// No agent runs to take them, and why: they may go to the agent
+    /// named `agent`, once it is started with them.
+    Start { reason: String, agent: String },
 }
 
 /// Whether comments may go to `pane`, the agent's pane of a task, or to

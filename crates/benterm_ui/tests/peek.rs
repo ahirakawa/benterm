@@ -414,7 +414,7 @@ fn in_the_order_of_attention_the_peek_goes_on_in_the_order_it_was_opened_in(
     let idle = benterm.spawn_behind("idle", front);
     benterm.hook(idle, "Stop");
     benterm.wait_until("done", |benterm| {
-        state_of(benterm, idle) == Some(SessionState::Done)
+        state_of(benterm, idle) == Some(SessionState::AwaitingReview)
     });
     benterm.cx.simulate_keystrokes("cmd-p");
     assert_eq!(benterm.peeked(), Some(idle));
@@ -425,7 +425,7 @@ fn in_the_order_of_attention_the_peek_goes_on_in_the_order_it_was_opened_in(
         let agent = benterm.spawn_behind(name, front);
         benterm.hook(agent, "Stop");
         benterm.wait_until("done", |benterm| {
-            state_of(benterm, agent) == Some(SessionState::Done)
+            state_of(benterm, agent) == Some(SessionState::AwaitingReview)
         });
         done.push(agent);
     }
@@ -587,6 +587,8 @@ fn the_peek_of_a_terminal_behind_the_window_leaves_its_size_as_it_is(cx: &mut Te
             view.read(cx).screen().size
         })
     };
+    // The view's screen is 0 by 0 until its first sync with the terminal.
+    benterm.wait_until("the first sync", |benterm| size(benterm).rows > 0);
     let before = size(&mut benterm);
 
     let row = benterm.row_of(w1);
@@ -1100,4 +1102,32 @@ fn a_terminal_seen_in_the_peek_is_not_a_stop_of_back(cx: &mut TestAppContext) {
         .simulate_keystrokes("cmd-alt-[ cmd-alt-[ cmd-alt-[");
     benterm.cx.run_until_parked();
     assert_eq!(benterm.focused(), agent);
+}
+
+/// The peek has a frame of its own around its terminal, which a pane
+/// has not, and the frame leaves the terminal as large as in a pane.
+#[gpui::test]
+fn the_peek_has_a_frame_around_its_terminal(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let (agent, _) = benterm.agent_in_a_tab_behind();
+    assert!(!benterm.drawn("peek-frame"));
+
+    benterm.click_peek_of(agent);
+
+    assert!(benterm.drawn("peek-frame"));
+    let frame = benterm.cx.debug_bounds("peek-frame").unwrap();
+    let terminal = benterm.cx.debug_bounds("peek-terminal").unwrap();
+    let line = gpui::px(2.);
+    assert!(
+        terminal.left() >= frame.left() + line,
+        "{frame:?} {terminal:?}"
+    );
+    assert!(
+        terminal.right() <= frame.right() - line,
+        "{frame:?} {terminal:?}"
+    );
+    assert!(
+        terminal.bottom() <= frame.bottom() - line,
+        "{frame:?} {terminal:?}"
+    );
 }

@@ -64,11 +64,12 @@ active = "#34363c"
 border = "#393b41"
 text = "#d4d6db"
 text_muted = "#8b8f98"
-text_dim = "#5f636b"
+text_dim = "#83878f"
 accent = "#6aa1ff"
 success = "#7fc97f"
 warning = "#f0b35a"
 error = "#ef6f6f"
+review = "#e88fc4"
 diff_added = "#1f3326"
 diff_removed = "#3a2224"
 terminal_background = "#1a1b1e"
@@ -155,8 +156,8 @@ attention = "#f0b35a"  # palette.warning
 added_background = "#1f3326"  # palette.diff_added
 removed_background = "#3a2224"  # palette.diff_removed
 hunk_background = "#25262a"  # palette.panel
-hunk_text = "#5f636b"  # palette.text_dim
-line_number_text = "#5f636b"  # palette.text_dim
+hunk_text = "#83878f"  # palette.text_dim
+line_number_text = "#83878f"  # palette.text_dim
 file_list_background = "#25262a"  # palette.panel
 file_active_background = "#34363c"  # palette.active
 added_marker = "#7fc97f"  # palette.success
@@ -165,12 +166,16 @@ removed_marker = "#ef6f6f"  # palette.error
 comment_background = "#2d2f34"  # palette.elevated
 comment_border = "#393b41"  # palette.border
 
-# Agent states in the sidebar and the progress board.
+# The states of the agents and their work in the sidebar, the progress
+# board and the Issues tab. review is an agent that ended its turn and
+# waits for you to look at what it did; done is a task or an issue you
+# closed.
 [colors.status]
 running = "#6aa1ff"  # palette.accent
 waiting = "#f0b35a"  # palette.warning
+review = "#e88fc4"  # palette.review
 done = "#7fc97f"  # palette.success
-idle = "#5f636b"  # palette.text_dim
+idle = "#83878f"  # palette.text_dim
 error = "#ef6f6f"  # palette.error
 
 [colors.button]
@@ -192,17 +197,17 @@ border = "#393b41"  # palette.border
 key_background = "#2d2f34"  # palette.elevated
 
 # The notifications shown for a while in the bottom right corner when an
-# agent finishes or waits, or a program asks for one. The dot before the
-# title has the color of what happened.
+# agent finishes or waits, or a program asks for one. The mark before the
+# title has the color of what happened; done is an agent that finished.
 [colors.toast]
 background = "#2d2f34"  # palette.elevated
 border = "#393b41"  # palette.border
 text = "#d4d6db"  # palette.text
 secondary_text = "#8b8f98"  # palette.text_muted
 hover_background = "#34363c"  # palette.active
-done = "#7fc97f"  # palette.success
+done = "#e88fc4"  # palette.review
 waiting = "#f0b35a"  # palette.warning
-message = "#6aa1ff"  # palette.accent
+message = "#f0b35a"  # palette.warning
 
 # The menu a right click opens on a tab, a workspace, a row of the session
 # list or a pane. The keys of an item are drawn right of its name.
@@ -211,11 +216,11 @@ background = "#2d2f34"  # palette.elevated
 border = "#393b41"  # palette.border
 text = "#d4d6db"  # palette.text
 key_text = "#8b8f98"  # palette.text_muted
-disabled_text = "#5f636b"  # palette.text_dim
+disabled_text = "#83878f"  # palette.text_dim
 selected_background = "#34363c"  # palette.active
 
 # The progress board, opened with the tab above the panes. The bands of
-# the four states, and the agents of the graph, take the colors of
+# the states, and the agents of the graph, take the colors of
 # [colors.status].
 [colors.board]
 background = "#1e1f22"  # palette.background
@@ -223,7 +228,7 @@ panel = "#25262a"  # palette.panel
 border = "#393b41"  # palette.border
 title_text = "#d4d6db"  # palette.text
 label_text = "#8b8f98"  # palette.text_muted
-axis_text = "#5f636b"  # palette.text_dim
+axis_text = "#83878f"  # palette.text_dim
 grid_line = "#393b41"  # palette.border
 now_line = "#d4d6db"  # palette.text
 row_hover_background = "#2d2f34"  # palette.elevated
@@ -258,9 +263,26 @@ scrollback_lines = 2000
 directory = ".local/share/benterm/worktrees"
 
 [tasks]
-# Set agent to "claude" or "codex" and use a model accepted by that CLI.
+# Set agent to "claude", "codex" or "antigravity" and use a model accepted by
+# that CLI.
 # An empty agent uses Shell, and an empty model lets the selected agent choose.
 default_agent = { agent = "", model = "" }
+
+# The repositories whose issues Benterm may take up by itself. No
+# repository is one unless it is listed here, and nothing in a repository
+# changes this list. Benterm starts no agent for them yet.
+[auto_issues]
+# path is the folder of the main checkout, relative to the home directory
+# unless it is absolute. role is the role that does the usual work, and
+# heavy_role the one for heavy work, the same role when left out. With
+# without_approval = true an issue may be implemented before you approve
+# its plan; it is false when left out. A repository whose folder is not
+# there or is no git repository, or whose role is not there, is left out,
+# and the bar at the top of the window says why. As in
+# repositories = [
+#   { path = "~/work/app", role = "implementer", heavy_role = "architect", without_approval = false },
+# ]
+repositories = []
 
 # When an agent at work is marked as stalled in the session list, on the
 # progress board and in agent list: its state still says it works, and

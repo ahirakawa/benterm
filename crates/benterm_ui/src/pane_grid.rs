@@ -410,6 +410,19 @@ fn header_directory(directory: &Path, home: Option<&Path>) -> String {
     header_text(&shown)
 }
 
+/// The last part of `directory`, or `~` for the home directory, as a
+/// tab names the folder of a shell.
+fn folder_name(directory: &Path, home: Option<&Path>) -> String {
+    if home == Some(directory) {
+        return "~".to_owned();
+    }
+    let name = directory.file_name().map_or_else(
+        || directory.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    header_text(&name)
+}
+
 /// What a pane shows.
 pub(crate) enum Content {
     Terminal(Entity<TerminalView>),
@@ -613,6 +626,41 @@ impl PaneGrid {
     /// The pane currently zoomed to fill the tab, if any.
     pub fn zoomed(&self) -> Option<PaneId> {
         self.tree.zoomed()
+    }
+
+    /// The names of the panes hidden by the zoomed pane, in the order of
+    /// [`panes`](Self::panes); none while no pane is zoomed.
+    pub fn hidden_by_zoom(&self, cx: &App) -> Vec<String> {
+        let Some(zoomed) = self.tree.zoomed() else {
+            return Vec::new();
+        };
+        self.tree
+            .panes()
+            .into_iter()
+            .filter(|id| *id != zoomed)
+            .map(|id| {
+                self.short_name(id, cx)
+                    .unwrap_or_else(|| crate::tab_group::UNTITLED.to_owned())
+            })
+            .collect()
+    }
+
+    /// A short name for pane `id`: the program in front, or the folder it
+    /// is in when that program is a shell; `browser` for a browser. A
+    /// terminal whose program in front has not been read yet has none.
+    pub fn short_name(&self, id: PaneId, cx: &App) -> Option<String> {
+        let view = match &self.panes.get(&id)?.content {
+            Content::Terminal(view) => view.read(cx),
+            Content::Browser(_) => return Some("browser".to_owned()),
+        };
+        let program = view.program_in_front()?;
+        match view.directory_in_front() {
+            Some(directory) if crate::program_icon::is_shell(program) => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                Some(folder_name(directory, home.as_deref()))
+            }
+            _ => Some(program.to_owned()),
+        }
     }
 
     /// The pane and the side of it that a pane dragged by its header
@@ -1603,6 +1651,9 @@ impl PaneGrid {
         let zoomed = self.tree.zoomed() == Some(id);
         let fit = header_buttons_that_fit(width, button_side);
         let hidden = HeaderButton::ALL.len() - fit;
+        let hidden_by_zoom = zoomed
+            .then(|| self.hidden_by_zoom_element(id, cx))
+            .flatten();
         let buttons = HeaderButton::ALL.into_iter().skip(hidden).map(|button| {
             let (text, command) = button.tooltip();
             let key = crate::keymap::shortcut(command.as_ref(), cx).unwrap_or_default();
@@ -1683,6 +1734,7 @@ impl PaneGrid {
                     .children(name.map(|name| div().flex_none().child(name)))
                     .children(detail.map(|detail| div().min_w_0().truncate().child(detail))),
             )
+            .children(hidden_by_zoom)
             .child(
                 div()
                     .flex()
@@ -1692,6 +1744,58 @@ impl PaneGrid {
                     .children(buttons),
             )
             .into_any_element()
+    }
+}
+
+impl PaneGrid {
+    /// What the header of the zoomed pane `id` says of the panes it hides:
+    /// their names, and a button that shows them again. Nothing when it
+    /// hides none.
+    fn hidden_by_zoom_element(&self, id: PaneId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hidden = self.hidden_by_zoom(cx);
+        if hidden.is_empty() {
+            return None;
+        }
+        let theme = &self.theme.panes;
+        let key = crate::keymap::shortcut(&ToggleZoom, cx).unwrap_or_default();
+        let unzoom = div()
+            .id(("pane-unzoom", id.get()))
+            .debug_selector(move || format!("pane-unzoom-{}", id.get()))
+            .flex_none()
+            .px(px(6.))
+            .rounded(px(RADIUS_CONTROL))
+            .border_1()
+            .border_color(hsla(theme.header_border))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(theme.button_hover_background)))
+            .tooltip(Tooltip::with_shortcut(
+                "Unzoom",
+                key,
+                self.theme.menu.clone(),
+            ))
+            .on_click(cx.listener(move |grid, _, window, cx| {
+                if grid.tree.zoomed() == Some(id) {
+                    grid.focus(id, window, cx);
+                    grid.toggle_zoom(cx);
+                }
+            }))
+            .child("Unzoom");
+        Some(
+            div()
+                .debug_selector(|| "pane-hidden-by-zoom".into())
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Hidden: {}", hidden.join(", "))),
+                )
+                .child(unzoom)
+                .into_any_element(),
+        )
     }
 }
 

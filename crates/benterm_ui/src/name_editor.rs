@@ -716,15 +716,36 @@ impl NameEditor {
         self
     }
 
+    /// What the field shows while it is empty, if anything.
+    pub fn placeholder(&self) -> Option<&str> {
+        self.placeholder.as_deref()
+    }
+
     /// Puts `text` in the field, all of it selected.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.name = NameText::new(text);
         cx.notify();
     }
 
+    /// The field with the caret after its text and nothing selected, for
+    /// a text that is gone on with.
+    pub fn with_caret_at_end(mut self) -> Self {
+        self.name.set_caret(self.name.text().len(), false);
+        self
+    }
+
     /// Empties the field.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.name = NameText::new("");
+        cx.notify();
+    }
+
+    /// Puts `text` in place of what the field holds, as an edit that can
+    /// be undone.
+    pub(crate) fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.name.unmark();
+        self.name.select_all();
+        self.name.replace(None, text);
         cx.notify();
     }
 

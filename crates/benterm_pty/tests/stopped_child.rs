@@ -115,7 +115,10 @@ fn ctrl_z_stops_a_job_of_the_shell_and_fg_brings_it_back() {
         wait_output("stopped-42");
         wait_front(&session, shell);
 
-        type_line("fg");
+        // The job by its number: when Ctrl+Z comes before bash 3.2 has
+        // begun to wait for the job, bash reports it stopped but makes
+        // no job the current one, and a bare `fg` finds no job.
+        type_line("fg %1");
         wait_front(&session, "sleep");
         session.write(b"\x03").unwrap();
         type_line("echo back-$((40 + 3))");

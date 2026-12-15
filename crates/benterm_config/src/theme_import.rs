@@ -244,6 +244,46 @@ fn mix(from: Rgba, to: Rgba, amount: f32) -> Rgba {
     )
 }
 
+/// The keys of the palette whose colors are those of texts that must be
+/// read: line numbers, second lines, notes of a warning.
+const READ_AS_TEXT: [&str; 3] = ["text_muted", "text_dim", "warning"];
+
+/// The contrast WCAG AA asks of body text.
+const READABLE: f32 = 4.5;
+
+/// The contrast ratio of WCAG 2 between two opaque colors.
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let luminance = |c: Rgba| {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The least amount from `start` on, in steps of a hundredth, at which
+/// `color` stands out from `background` enough to be read. The amount
+/// moves the color toward the foreground; when even the foreground falls
+/// short, it is 1.
+fn readable_amount(color: impl Fn(f32) -> Rgba, background: Rgba, start: f32) -> f32 {
+    let mut step = (start * 100.).round() as u32;
+    while step < 100 && contrast(color(step as f32 / 100.), background) < READABLE {
+        step += 1;
+    }
+    step as f32 / 100.
+}
+
+fn percent(amount: f32) -> u32 {
+    (amount * 100.).round() as u32
+}
+
 /// The palette made from the terminal colors, with a comment for each key
 /// that says how. A key whose colors the theme does not have is left out,
 /// so that the palette keeps its own.
@@ -253,7 +293,8 @@ fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
     let foreground = colors.get("foreground").copied();
     let opaque = |c: Rgba| Rgba { a: 255, ..c };
     // The amounts are those of the default palette, where each of these
-    // lies between the background and the text.
+    // lies between the background and the text. The texts in READ_AS_TEXT
+    // are moved further toward the text when that is too little to read.
     let between = [
         ("panel", 0.04),
         ("elevated", 0.08),
@@ -267,6 +308,7 @@ fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
         ("success", 2, "green"),
         ("warning", 3, "yellow"),
         ("error", 1, "red"),
+        ("review", 5, "magenta"),
     ];
     for key in Palette::KEYS {
         let entry = match *key {
@@ -283,16 +325,39 @@ fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
             key => {
                 if let Some((_, amount)) = between.iter().find(|(k, _)| *k == key) {
                     background.zip(foreground).map(|(bg, fg)| {
+                        let bg = opaque(bg);
+                        let amount = if READ_AS_TEXT.contains(&key) {
+                            readable_amount(|t| mix(bg, fg, t), bg, *amount)
+                        } else {
+                            *amount
+                        };
                         (
-                            mix(bg, fg, *amount),
-                            format!(
-                                "background, {}% toward foreground",
-                                (amount * 100.).round() as u32
-                            ),
+                            mix(bg, fg, amount),
+                            format!("background, {}% toward foreground", percent(amount)),
                         )
                     })
                 } else if let Some((_, _, ansi)) = from_ansi.iter().find(|(k, _, _)| *k == key) {
-                    colors.get(ansi).map(|c| (opaque(*c), ansi.to_string()))
+                    colors.get(ansi).map(|c| {
+                        let c = opaque(*c);
+                        match background.zip(foreground) {
+                            Some((bg, fg)) if READ_AS_TEXT.contains(&key) => {
+                                let bg = opaque(bg);
+                                let amount = readable_amount(|t| mix(c, fg, t), bg, 0.);
+                                if amount > 0. {
+                                    (
+                                        mix(c, fg, amount),
+                                        format!(
+                                            "{ansi}, {}% toward foreground to be read",
+                                            percent(amount)
+                                        ),
+                                    )
+                                } else {
+                                    (c, ansi.to_string())
+                                }
+                            }
+                            _ => (c, ansi.to_string()),
+                        }
+                    })
                 } else {
                     None
                 }

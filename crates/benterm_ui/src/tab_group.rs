@@ -5,8 +5,10 @@
 //! [`TabList`], which knows nothing about the screen. This view connects
 //! the list to the keys, the mouse and the grids.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use benterm_layout::titlebar::nearest_tab;
 use benterm_layout::{PaneId, PanePlace, TabError, TabId, TabList};
@@ -174,6 +176,59 @@ pub struct TabGroup {
     /// Where the mouse is over the tabs, and which tab shows the list of
     /// its panes.
     pub(crate) pane_hover: PaneListHover,
+    /// The tabs out of full view in the bar as it was drawn last.
+    hidden: Rc<Cell<HiddenTabs>>,
+    /// Those the bar shows the counts of now.
+    shown_hidden: HiddenTabs,
+    /// Whether the bar scrolls the selected tab into view, as it does
+    /// until the user scrolls the tabs.
+    follow_selected: bool,
+}
+
+/// How many tabs the bar hides at its left and at its right, and whether
+/// the selected tab is in full view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HiddenTabs {
+    before: usize,
+    after: usize,
+    selected_in_view: bool,
+}
+
+impl HiddenTabs {
+    /// Counts the tabs of the list `scroll` scrolls that are out of its
+    /// view, partly or wholly; `selected` is the place of the selected
+    /// tab.
+    fn of(scroll: &ScrollHandle, selected: usize) -> Self {
+        // A tab is out of view by more than rounding.
+        const SLACK: f32 = 0.5;
+        let view = scroll.bounds();
+        let offset = f32::from(scroll.offset().x);
+        let (left, right) = (f32::from(view.left()), f32::from(view.right()));
+        let mut hidden = Self {
+            selected_in_view: true,
+            ..Self::default()
+        };
+        for place in 0..scroll.children_count() {
+            let Some(tab) = scroll.bounds_for_item(place) else {
+                continue;
+            };
+            let start = f32::from(tab.left()) + offset;
+            let end = f32::from(tab.right()) + offset;
+            if start < left - SLACK {
+                hidden.before += 1;
+            } else if end > right + SLACK {
+                hidden.after += 1;
+            } else {
+                continue;
+            }
+            // A tab wider than the list is never in full view: it counts
+            // as in view, so that the bar does not scroll to it forever.
+            if place == selected && end - start <= right - left {
+                hidden.selected_in_view = false;
+            }
+        }
+        hidden
+    }
 }
 
 impl TabGroup {
@@ -196,6 +251,9 @@ impl TabGroup {
             leading_inset: 0.,
             closed: Vec::new(),
             pane_hover: PaneListHover::default(),
+            hidden: Rc::default(),
+            shown_hidden: HiddenTabs::default(),
+            follow_selected: true,
         }
     }
 
@@ -249,6 +307,9 @@ impl TabGroup {
             leading_inset: 0.,
             closed: Vec::new(),
             pane_hover: PaneListHover::default(),
+            hidden: Rc::default(),
+            shown_hidden: HiddenTabs::default(),
+            follow_selected: true,
         }
     }
 
@@ -304,9 +365,14 @@ impl TabGroup {
     }
 
     /// The text a tab shows: the name the user gave it, or else the title
-    /// of its focused pane.
+    /// of its focused pane, or else the program in front of that pane, or
+    /// the folder of a shell.
     pub fn label(&self, id: TabId, cx: &App) -> String {
         self.name_or_title(id, cx)
+            .or_else(|| {
+                let grid = self.grid(id)?.read(cx);
+                grid.short_name(grid.focused(), cx)
+            })
             .unwrap_or_else(|| UNTITLED.into())
     }
 
@@ -315,6 +381,29 @@ impl TabGroup {
             return Some(name.to_owned());
         }
         self.grid(id).and_then(|grid| grid.read(cx).title(cx))
+    }
+
+    /// How many tabs do not fit in the bar at its left and at its right,
+    /// as the bar was drawn last.
+    pub fn hidden_tabs(&self) -> (usize, usize) {
+        let hidden = self.hidden.get();
+        (hidden.before, hidden.after)
+    }
+
+    /// Shows the counts of the hidden tabs measured in the last frame,
+    /// and scrolls the selected tab back into view if they pushed it out.
+    /// GPUI scrolls to a tab with the place the list had in the frame
+    /// before, so a count that comes or goes can leave the tab short of
+    /// it: the next frame scrolls again.
+    fn update_hidden(&mut self) {
+        let measured = self.hidden.get();
+        if self.follow_selected
+            && !measured.selected_in_view
+            && let Some(place) = self.tabs().iter().position(|id| *id == self.selected())
+        {
+            self.scroll.scroll_to_item(place);
+        }
+        self.shown_hidden = measured;
     }
 
     /// The name the user gave a tab, if they gave it one.
@@ -520,6 +609,7 @@ impl TabGroup {
         if let Some(position) = self.tabs.position(self.tabs.selected()) {
             self.scroll.scroll_to_item(position);
         }
+        self.follow_selected = true;
         if focus {
             self.selected_grid()
                 .clone()
@@ -729,6 +819,11 @@ impl TabGroup {
         let theme = &self.theme.tabs;
         let selected = self.tabs.selected();
         let listed = self.pane_hover.shown();
+        // A scroll of the tabs by the user leaves the selected tab where
+        // the user scrolled it.
+        let stop_following = cx.listener(|this, _: &gpui::ScrollEvent, _, _| {
+            this.follow_selected = false;
+        });
         let tabs = self.tabs.iter().enumerate().map(|(position, (id, tab))| {
             let label = self.label(id, cx);
             let grid = tab.grid.read(cx);
@@ -889,6 +984,7 @@ impl TabGroup {
         // to leave room for the button after them.
         let list = div()
             .id("tab-list")
+            .debug_selector(|| "tab-list".into())
             .flex()
             .flex_initial()
             .items_center()
@@ -898,7 +994,53 @@ impl TabGroup {
             .h_full()
             .overflow_x_scroll()
             .track_scroll(&self.scroll)
+            .on_scroll(stop_following)
             .children(tabs);
+        // How many tabs are out of view at each end of the list, measured
+        // once the list is laid out. A new count draws the bar again.
+        let measure = {
+            let scroll = self.scroll.clone();
+            let hidden = self.hidden.clone();
+            let shown = self.shown_hidden;
+            let follow = self.follow_selected;
+            let selected = self
+                .tabs
+                .iter()
+                .position(|(id, _)| id == selected)
+                .unwrap_or(0);
+            gpui::canvas(
+                move |_, _, _| {},
+                move |_, _, window, _| {
+                    let measured = HiddenTabs::of(&scroll, selected);
+                    hidden.set(measured);
+                    if measured != shown || (follow && !measured.selected_in_view) {
+                        window.refresh();
+                    }
+                },
+            )
+            .absolute()
+            .size_0()
+        };
+        let count = |name: &'static str, text: String| {
+            div()
+                .debug_selector(move || name.into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .px(px(4.))
+                .text_size(px(crate::theme::small_text(theme.font_size)))
+                .text_color(hsla(theme.secondary_text))
+                .child(text)
+        };
+        let before = (self.shown_hidden.before > 0).then(|| {
+            count(
+                "tab-hidden-before",
+                format!("‹ {}", self.shown_hidden.before),
+            )
+        });
+        let after = (self.shown_hidden.after > 0)
+            .then(|| count("tab-hidden-after", format!("{} ›", self.shown_hidden.after)));
         // A + right of the last tab, drawn as the one by the workspaces'
         // heading in the sidebar.
         let new = div()
@@ -951,8 +1093,11 @@ impl TabGroup {
             .border_b_1()
             .border_color(hsla(theme.separator))
             .children(start)
+            .children(before)
             .child(list)
+            .children(after)
             .child(new)
+            .child(measure)
             .child(rest);
         // A tab dropped anywhere in the bar but on a tab goes to the place
         // of the nearest one. A tab takes one dropped on it itself.
@@ -981,6 +1126,7 @@ impl EventEmitter<TabGroupEvent> for TabGroup {}
 
 impl Render for TabGroup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_hidden();
         let tabs = &self.tabs;
         self.pane_hover
             .settle(window.mouse_position(), |id| tabs.get(id).is_some());

@@ -19,7 +19,13 @@ const CHURN: &str = "BENTERM_PTY_CHURN";
 const CHURN_TEST: &str = "a_session_starts_while_other_processes_open_and_close_terminals";
 const CHURNERS: usize = 4;
 /// How many terminals each churner opens before closing them all.
-const BATCH: usize = 50;
+///
+/// macOS lets the whole system have 511 terminals open at once
+/// (`kern.tty.ptmx_max`). With 50, the churners of three copies of this
+/// binary, run by others at the same time, took them all, and sessions
+/// failed to start with plain ENXIO. Small batches also open and close
+/// more often, which is what the races need.
+const BATCH: usize = 8;
 
 /// Opens `BATCH` terminals, looks up the name of each as other processes
 /// using this crate do, and closes them, over and over, until killed.

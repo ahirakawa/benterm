@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use benterm_layout::{WorkspaceId, WorkspaceList};
-use benterm_ui::sidebar_rows::{Group, SidebarRow, SidebarWorkspace, TaskPlace, sidebar_rows};
+use benterm_ui::sidebar_rows::{
+    Group, SidebarRow, SidebarWorkspace, TaskPlace, folder_numbers, sidebar_rows,
+};
 use proptest::prelude::*;
 
 /// `count` ids no other workspace has, in rising order.
@@ -315,4 +317,27 @@ proptest! {
             .collect();
         prop_assert_eq!(shown, expected);
     }
+}
+
+/// The workspaces in one folder are numbered from 1 in the order of the
+/// list, so that their names and icons differ. A workspace alone in its
+/// folder, and one with a name of its own, which has no folder here, get
+/// no number.
+#[test]
+fn the_workspaces_of_one_folder_are_numbered_in_the_order_of_the_list() {
+    let id = ids(5);
+    let folder = |path: &str| Some(PathBuf::from(path));
+    let numbers = folder_numbers(&[
+        (id[0], folder("/home/u/api")),
+        (id[1], folder("/home/u/web")),
+        (id[2], None),
+        (id[3], folder("/home/u/api")),
+        (id[4], None),
+    ]);
+
+    assert_eq!(numbers.get(&id[0]), Some(&1));
+    assert_eq!(numbers.get(&id[3]), Some(&2));
+    assert_eq!(numbers.get(&id[1]), None);
+    assert_eq!(numbers.get(&id[2]), None);
+    assert_eq!(numbers.get(&id[4]), None);
 }

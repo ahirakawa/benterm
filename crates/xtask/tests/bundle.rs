@@ -67,6 +67,7 @@ fn the_info_plist_holds_the_keys_macos_needs_to_launch_the_app() {
         ("CFBundleVersion", "1.2.3"),
         ("CFBundleIconFile", ICON_FILE),
         ("CFBundleInfoDictionaryVersion", "6.0"),
+        ("CFBundleDevelopmentRegion", "en"),
         ("NSHighResolutionCapable", "true"),
     ] {
         assert_eq!(plist_value(&plist, key), value, "{key}");

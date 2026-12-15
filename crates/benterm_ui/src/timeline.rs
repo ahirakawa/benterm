@@ -10,54 +10,30 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use benterm_core::Rgb;
 use benterm_session::Agent;
 use benterm_session::history::{Record, State};
 
-use crate::theme::BoardTheme;
+use crate::work_state::WorkState;
 
-/// The four states the board shows, each in a color of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BandState {
-    Working,
-    /// For permission or for an answer alike.
-    Waiting,
-    Done,
-    Error,
-}
+/// The states of the legend, in its order.
+pub const LEGEND: [WorkState; 5] = [
+    WorkState::Working,
+    WorkState::Waiting,
+    WorkState::AwaitingReview,
+    WorkState::Error,
+    WorkState::Done,
+];
 
-impl BandState {
-    /// In the order of the legend.
-    pub const ALL: [BandState; 4] = [Self::Working, Self::Waiting, Self::Done, Self::Error];
-
-    /// The band a recorded state is shown as, if any.
-    pub fn of(state: State) -> Option<Self> {
-        match state {
-            State::Working => Some(Self::Working),
-            State::Waiting(_) => Some(Self::Waiting),
-            State::Done => Some(Self::Done),
-            State::Error => Some(Self::Error),
-            State::Unknown => None,
-        }
-    }
-
-    pub fn color(self, theme: &BoardTheme) -> Rgb {
-        match self {
-            Self::Working => theme.working,
-            Self::Waiting => theme.waiting,
-            Self::Done => theme.done,
-            Self::Error => theme.error,
-        }
-    }
-
-    /// The name in the legend.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Working => "Working",
-            Self::Waiting => "Waiting",
-            Self::Done => "Done",
-            Self::Error => "Error",
-        }
+/// The state the band of a recorded one is shown in, if it has a band. An
+/// agent that has ended its turn waits for the user to look at what it
+/// did; only the user's closing the task makes it done.
+pub fn band_state(state: State) -> Option<WorkState> {
+    match state {
+        State::Working => Some(WorkState::Working),
+        State::Waiting(_) => Some(WorkState::Waiting),
+        State::Done => Some(WorkState::AwaitingReview),
+        State::Error => Some(WorkState::Error),
+        State::Unknown => None,
     }
 }
 
@@ -66,7 +42,7 @@ impl BandState {
 pub struct Band {
     pub start_ms: u64,
     pub end_ms: u64,
-    pub state: BandState,
+    pub state: WorkState,
 }
 
 /// What the agents of one pane did.
@@ -112,7 +88,7 @@ pub fn lanes(records: &[Record], now_ms: u64) -> Vec<Lane> {
         // A program that is no agent has a state when it tells one
         // itself (OSC 7501), and the lane is then no agent's. A record
         // without a state ends what was in the pane and names nothing.
-        let state = BandState::of(record.state);
+        let state = band_state(record.state);
         if record.agent.is_some() || state.is_some() {
             lane.agent = record.agent;
         }
@@ -141,33 +117,57 @@ pub fn lanes(records: &[Record], now_ms: u64) -> Vec<Lane> {
     lanes
 }
 
+/// Ends the lanes of the panes in `closed`, whose tasks the user closed at
+/// the times given: from then on each is done, until `now_ms`.
+pub fn close_lanes(lanes: &mut [Lane], closed: &HashMap<String, u64>, now_ms: u64) {
+    for lane in lanes {
+        let Some(at_ms) = closed.get(&lane.key).copied() else {
+            continue;
+        };
+        // The terminals end a moment after their task is closed.
+        lane.bands.retain(|band| band.start_ms < at_ms);
+        if let Some(last) = lane.bands.last_mut() {
+            last.end_ms = last.end_ms.min(at_ms);
+        }
+        lane.bands.push(Band {
+            start_ms: at_ms,
+            end_ms: now_ms.max(at_ms),
+            state: WorkState::Done,
+        });
+    }
+}
+
 /// The stretch of `lane` its agent has stalled in, given the last change
 /// seen of it at `changed_ms`: the end of its band of work, from that
 /// change, or from the start of the band if the change is older, until
 /// `now_ms`. `None` when the lane's last band is no work going on now.
 pub fn stalled_stretch(lane: &Lane, changed_ms: u64, now_ms: u64) -> Option<Band> {
     let last = lane.bands.last()?;
-    if last.state != BandState::Working || last.end_ms < now_ms {
+    if last.state != WorkState::Working || last.end_ms < now_ms {
         return None;
     }
     Some(Band {
         start_ms: changed_ms.clamp(last.start_ms, now_ms),
         end_ms: now_ms,
-        state: BandState::Working,
+        state: WorkState::Working,
     })
 }
 
 /// The lanes with a band in the timeline that ends at `now_ms` and is
-/// `span` long.
+/// `span` long. That a task is done has no end, so its lane is left out
+/// once its closing is further back than the timeline goes.
 pub fn visible_lanes(
     lanes: &[Lane],
     now_ms: u64,
     span: Duration,
 ) -> impl Iterator<Item = &Lane> + '_ {
     let start = start_of(now_ms, span);
-    lanes
-        .iter()
-        .filter(move |lane| lane.bands.iter().any(|band| band.end_ms > start))
+    lanes.iter().filter(move |lane| {
+        lane.bands.iter().any(|band| match band.state {
+            WorkState::Done => band.start_ms > start,
+            _ => band.end_ms > start,
+        })
+    })
 }
 
 /// Where the timeline that ends at `now_ms` and is `span` long starts.

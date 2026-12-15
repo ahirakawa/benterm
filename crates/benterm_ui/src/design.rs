@@ -6,11 +6,12 @@
 
 use benterm_core::Rgb;
 use gpui::{
-    Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, hsla as gpui_hsla, px,
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Styled, div,
+    hsla as gpui_hsla, px,
 };
 
 use crate::terminal_view::hsla;
-use crate::theme::{RADIUS_CONTROL, lifted, small_text};
+use crate::theme::{CommandPaletteTheme, RADIUS_CONTROL, lifted, small_text};
 
 /// The space between two panes, in points. The border between them is
 /// grabbed anywhere in it.
@@ -179,6 +180,17 @@ pub fn pill(label: impl Into<SharedString>, color: Rgb, font_size: f32, emphasiz
     } else {
         base
     }
+}
+
+/// What a form says beside its heading when it opens with what was
+/// written in it before it was closed.
+pub(crate) fn draft_note(selector: &'static str, theme: &CommandPaletteTheme) -> Div {
+    div()
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .text_size(px(small_text(theme.font_size)))
+        .text_color(hsla(theme.secondary_text))
+        .child("前の書きかけを戻しました")
 }
 
 /// A calm empty-state block with a primary message and optional keyboard-hint

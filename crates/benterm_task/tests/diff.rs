@@ -21,6 +21,7 @@ fn task(repo: &Repo) -> Task {
         name: "kanban".to_owned(),
         branch: None,
         role: None,
+        issue: None,
         root: repo.root.clone(),
     };
     create(&Git::default(), &store, new).unwrap()

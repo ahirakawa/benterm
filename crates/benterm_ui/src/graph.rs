@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use benterm_core::Rgb;
 
 use crate::theme::BoardTheme;
-use crate::timeline::BandState;
+use crate::work_state::WorkState;
 
 /// One terminal in the graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,10 +26,10 @@ pub struct Node {
     pub name: String,
     /// The agent recognised in the terminal: `claude`, `codex`, or none.
     pub agent: Option<&'static str>,
-    /// None for a terminal whose agent is in none of the four states, as
+    /// None for a terminal whose agent is in no state, as
     /// one that was started and not recognised yet, or a shell that
     /// started agents.
-    pub state: Option<BandState>,
+    pub state: Option<WorkState>,
     /// The terminal has closed. The node is kept for a while, with the
     /// state it had last, and there is nothing to go to.
     pub closed: bool,
@@ -38,10 +38,10 @@ pub struct Node {
 }
 
 impl Node {
-    /// One of the four colors of the timeline, by the state.
+    /// The color of the state, as in the timeline.
     pub fn color(&self, theme: &BoardTheme) -> Rgb {
         match self.state {
-            Some(state) => state.color(theme),
+            Some(state) => state.board_color(theme),
             None => theme.idle,
         }
     }
@@ -49,7 +49,7 @@ impl Node {
     /// Whether the agent has nothing more to do: its turn is over, or its
     /// terminal has closed.
     pub fn ended(&self) -> bool {
-        self.closed || self.state == Some(BandState::Done)
+        self.closed || self.state == Some(WorkState::AwaitingReview)
     }
 
     /// What the node says under its name.

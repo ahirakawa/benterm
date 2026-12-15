@@ -16,19 +16,27 @@
 //! cursor shows its field for a reply, and Tab gives the field the
 //! keyboard.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use benterm_layout::{PaneId, WorkspaceId};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
-    MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, Subscription,
-    Window, actions, div, px, relative,
+    App, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    Subscription, Window, actions, canvas, div, point, px, relative,
 };
 
-use crate::sidebar_rows::{Group, SidebarRow, SidebarWorkspace, TaskPlace, sidebar_rows};
+use crate::context_menu::MenuTarget;
+use crate::session_list::STATE_MARK;
+use crate::session_rows::{SessionPlace, SessionState, shown_state};
+use crate::sidebar_rows::{
+    Group, SidebarRow, SidebarWorkspace, TaskPlace, folder_numbers, sidebar_rows,
+};
 use crate::terminal_view::hsla;
+use crate::work_state::WorkState;
 use crate::{BentermWindow, MainView};
 
 actions!(
@@ -65,6 +73,9 @@ actions!(
         Unfold,
         /// Gives the keyboard back to what the pane area shows.
         LeaveSidebar,
+        /// Opens the menu of the row under the cursor, as a right click
+        /// on it does.
+        OpenRowMenu,
     ]
 );
 
@@ -98,11 +109,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", Fold, sidebar),
         KeyBinding::new("right", Unfold, sidebar),
         KeyBinding::new("escape", LeaveSidebar, sidebar),
+        KeyBinding::new("shift-f10", OpenRowMenu, sidebar),
     ]);
 }
 
 /// A row of the sidebar the cursor can be on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SidebarItem {
     Workspace(WorkspaceId),
     /// The name of a repository whose tasks have no workspace of it.
@@ -121,10 +133,12 @@ pub(crate) struct SidebarState {
     focus: FocusHandle,
     /// The row the arrows are at, while the sidebar has the keyboard.
     cursor: Option<SidebarItem>,
+    /// Where each row was drawn last, for the menu the keys open at it.
+    drawn: Rc<RefCell<HashMap<SidebarItem, Bounds<Pixels>>>>,
     /// What the workspaces are shown by in the frame being drawn, so
     /// that the system is asked for a shell's directory once a frame and
     /// not once a row.
-    labels: std::cell::RefCell<std::collections::HashMap<WorkspaceId, String>>,
+    labels: RefCell<HashMap<WorkspaceId, ShownWorkspace>>,
     _focus_out: Option<Subscription>,
 }
 
@@ -135,6 +149,7 @@ impl SidebarState {
             collapsed: false,
             focus: cx.focus_handle(),
             cursor: None,
+            drawn: Default::default(),
             labels: Default::default(),
             _focus_out: None,
         }
@@ -146,6 +161,27 @@ impl SidebarState {
             Some(SidebarItem::Session(pane)) => Some(pane),
             _ => None,
         }
+    }
+
+    /// What tells where the row of `item` is drawn, to be laid in the
+    /// row, which is placed relative.
+    pub(crate) fn drawn_at(&self, item: SidebarItem) -> impl IntoElement {
+        let drawn = self.drawn.clone();
+        canvas(
+            move |bounds, _, _| {
+                drawn.borrow_mut().insert(item, bounds);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Forgets where the rows were drawn, before they are drawn anew.
+    pub(crate) fn forget_drawn(&self) {
+        self.drawn.borrow_mut().clear();
     }
 
     /// Whether the cursor is at the row of the agent of `pane`.
@@ -175,6 +211,14 @@ const INDICATOR: f32 = 2.;
 /// The side of the dot of a workspace or a session with a pane that needs
 /// the user.
 pub(crate) const ATTENTION_MARK: f32 = 6.;
+
+/// What a workspace is shown by in the sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShownWorkspace {
+    pub name: String,
+    /// The letters on its icon.
+    pub icon: String,
+}
 
 /// The letter on a workspace's icon: the first of its name.
 fn initial(name: &str) -> String {
@@ -342,8 +386,46 @@ impl BentermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_sidebar_at(SidebarItem::Session(pane), window, cx);
+    }
+
+    /// Gives the sidebar the keyboard with its cursor at `item`.
+    pub(crate) fn focus_sidebar_at(
+        &mut self,
+        item: SidebarItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.focus_sidebar(window, cx);
-        self.sidebar.cursor = Some(SidebarItem::Session(pane));
+        self.sidebar.cursor = Some(item);
+    }
+
+    /// The row the cursor is at, while the sidebar has the keyboard.
+    pub(crate) fn sidebar_cursor(&self, window: &Window) -> Option<SidebarItem> {
+        self.sidebar_has_keyboard(window)
+            .then(|| self.sidebar.cursor.clone())
+            .flatten()
+    }
+
+    /// Opens the menu of the row under the cursor, under the row.
+    fn open_row_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.sidebar.cursor.clone() else {
+            return;
+        };
+        let target = match &item {
+            SidebarItem::Workspace(id) => MenuTarget::Workspace(*id),
+            SidebarItem::Session(pane) => MenuTarget::Session(*pane),
+            SidebarItem::Heading(_) => return,
+        };
+        let at = self
+            .sidebar
+            .drawn
+            .borrow()
+            .get(&item)
+            .map_or(point(px(PADDING), px(PADDING)), |bounds| {
+                bounds.bottom_left() + point(px(PADDING), px(0.))
+            });
+        self.open_context_menu(target, at, window, cx);
     }
 
     /// Gives the keyboard to the sidebar, with the cursor at the
@@ -518,7 +600,7 @@ impl BentermWindow {
         let workspaces = self.workspaces.iter().map(|workspace| {
             let id = workspace.id();
             let active = id == self.workspaces.selected();
-            let label = self.drawn_label(id, cx);
+            let ShownWorkspace { name: label, icon } = self.drawn_workspace(id, cx);
             let attention = workspace.content().tabs.read(cx).needs_attention(cx);
             div()
                 .id(("collapsed-workspace", id.get()))
@@ -548,7 +630,7 @@ impl BentermWindow {
                         .text_color(hsla(theme.workspace_icon_text))
                         .text_size(px(crate::theme::small_text(theme.font_size)))
                         .font_weight(FontWeight::BOLD)
-                        .child(initial(&label)),
+                        .child(icon),
                 )
                 .when(attention, |el| {
                     el.child(
@@ -566,16 +648,10 @@ impl BentermWindow {
                     cx.listener(move |this, _, window, cx| this.select_workspace(id, window, cx)),
                 )
         });
-        let session_dots = self.session_rows(cx).into_iter().map(|row| {
+        let session_marks = self.session_rows(cx).into_iter().map(|row| {
             let pane = row.pane;
-            let color = match row.state {
-                crate::session_rows::SessionState::Working => theme.session_working,
-                crate::session_rows::SessionState::Waiting(_) => theme.session_waiting,
-                crate::session_rows::SessionState::Done => theme.session_done,
-                crate::session_rows::SessionState::Error => theme.session_error,
-                crate::session_rows::SessionState::Starting
-                | crate::session_rows::SessionState::Idle => theme.session_idle,
-            };
+            let work = row.state.work();
+            let color = work.sidebar_color(theme);
             let title = format!("{} — {}", row.title(), row.state.label());
             div()
                 .id(("collapsed-session", pane.get()))
@@ -587,7 +663,7 @@ impl BentermWindow {
                 .cursor_pointer()
                 .hover(|el| el.bg(hsla(theme.item_hover_background)))
                 .tooltip(crate::tooltip::Tooltip::text(title, tooltip_theme.clone()))
-                .child(div().size(px(8.)).rounded_full().bg(hsla(color)))
+                .child(crate::icons::state(work, hsla(color), STATE_MARK))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| this.select_session(pane, window, cx)),
@@ -637,7 +713,7 @@ impl BentermWindow {
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
-                    .children(session_dots),
+                    .children(session_marks),
             )
     }
 
@@ -672,6 +748,7 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         self.sidebar.labels.borrow_mut().clear();
+        self.sidebar.forget_drawn();
         if self.sidebar.collapsed {
             return self.collapsed_sidebar(cx).into_any_element();
         }
@@ -744,6 +821,7 @@ impl BentermWindow {
                 SidebarRow::Heading(_) | SidebarRow::Workspace { group: Some(_), .. }
             )
         });
+        let states = self.workspace_states(cx);
         let rows = listed
             .into_iter()
             .map(|row| match row {
@@ -760,7 +838,8 @@ impl BentermWindow {
                         group,
                         gutter,
                     };
-                    self.workspace_row(position - 1, id, place, cx)
+                    let state = states.get(&id).copied();
+                    self.workspace_row(position - 1, id, place, state, cx)
                         .into_any_element()
                 }
                 SidebarRow::Heading(group) => {
@@ -781,6 +860,9 @@ impl BentermWindow {
             .on_action(cx.listener(|this, _: &Choose, window, cx| this.choose(window, cx)))
             .on_action(cx.listener(|this, _: &Fold, _, cx| this.fold_at_cursor(true, cx)))
             .on_action(cx.listener(|this, _: &Unfold, _, cx| this.fold_at_cursor(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenRowMenu, window, cx| this.open_row_menu(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &LeaveSidebar, window, cx| {
                 if this.sidebar.cursor.is_some() {
                     this.leave_sidebar(window, cx);
@@ -863,15 +945,56 @@ impl BentermWindow {
             )
     }
 
-    /// What a workspace is shown by in the frame being drawn. See
-    /// [`workspace_label`](Self::workspace_label).
+    /// The name a workspace is shown by in the frame being drawn. See
+    /// [`shown_workspace`](Self::shown_workspace).
     pub(crate) fn drawn_label(&self, id: WorkspaceId, cx: &App) -> String {
-        if let Some(label) = self.sidebar.labels.borrow().get(&id) {
-            return label.clone();
+        self.drawn_workspace(id, cx).name
+    }
+
+    /// What a workspace is shown by in the frame being drawn.
+    fn drawn_workspace(&self, id: WorkspaceId, cx: &App) -> ShownWorkspace {
+        if self.sidebar.labels.borrow().is_empty() {
+            *self.sidebar.labels.borrow_mut() = self.shown_workspaces(cx);
         }
-        let label = self.workspace_label(id, cx).unwrap_or_default();
-        self.sidebar.labels.borrow_mut().insert(id, label.clone());
-        label
+        self.sidebar
+            .labels
+            .borrow()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// What a workspace is shown by in the sidebar: its
+    /// [`workspace_label`](Self::workspace_label), and the first letter
+    /// of it on its icon. The workspaces shown by one folder have a
+    /// number after both, from 1 in the order of the list.
+    pub fn shown_workspace(&self, id: WorkspaceId, cx: &App) -> Option<ShownWorkspace> {
+        self.shown_workspaces(cx).remove(&id)
+    }
+
+    fn shown_workspaces(&self, cx: &App) -> HashMap<WorkspaceId, ShownWorkspace> {
+        let ids: Vec<WorkspaceId> = self.workspaces.iter().map(|w| w.id()).collect();
+        let folders: Vec<(WorkspaceId, Option<PathBuf>)> = ids
+            .iter()
+            .map(|id| (*id, self.workspace_folder(*id, cx)))
+            .collect();
+        let numbers = folder_numbers(&folders);
+        ids.into_iter()
+            .map(|id| {
+                let label = self.workspace_label(id, cx).unwrap_or_default();
+                let shown = match numbers.get(&id) {
+                    Some(number) => ShownWorkspace {
+                        icon: format!("{}{number}", initial(&label)),
+                        name: format!("{label} {number}"),
+                    },
+                    None => ShownWorkspace {
+                        icon: initial(&label),
+                        name: label,
+                    },
+                };
+                (id, shown)
+            })
+            .collect()
     }
 
     /// The box of the mark that folds a group: what is pressed.
@@ -907,11 +1030,32 @@ impl BentermWindow {
             .child(tasks.to_string())
     }
 
+    /// The state of each workspace with an agent that is at work or asks
+    /// something of the user: that of the one that most needs the user.
+    fn workspace_states(&self, cx: &App) -> HashMap<WorkspaceId, WorkState> {
+        let mut states: HashMap<WorkspaceId, WorkState> = HashMap::new();
+        for entry in self.session_entries(false, cx) {
+            let SessionPlace::Pane { workspace, .. } = entry.place else {
+                continue;
+            };
+            let state = shown_state(&entry).map(SessionState::work);
+            let Some(state) = state.filter(|state| *state != WorkState::Idle) else {
+                continue;
+            };
+            let kept = states.entry(workspace).or_insert(state);
+            if state.urgency() > kept.urgency() {
+                *kept = state;
+            }
+        }
+        states
+    }
+
     fn workspace_row(
         &self,
         position: usize,
         id: WorkspaceId,
         place: RowPlace,
+        state: Option<WorkState>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = &self.settings.theme().sidebar;
@@ -919,7 +1063,7 @@ impl BentermWindow {
             .workspaces
             .get(id)
             .expect("the row is of a workspace in the list");
-        let label = self.drawn_label(id, cx);
+        let ShownWorkspace { name: label, icon } = self.drawn_workspace(id, cx);
         let active = id == self.workspaces.selected();
         let at = self.sidebar.cursor == Some(SidebarItem::Workspace(id));
         let tabs = workspace.content().tabs.read(cx).tabs().len();
@@ -936,7 +1080,7 @@ impl BentermWindow {
             .text_color(hsla(theme.workspace_icon_text))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .font_weight(FontWeight::BOLD)
-            .child(initial(&label));
+            .child(icon);
         // The name gives way to the field while it is being typed.
         let editor = self
             .renaming
@@ -974,9 +1118,19 @@ impl BentermWindow {
                     this.ask_to_close_workspace(id, window, cx);
                 }),
             );
-        // A dot after the name says that a pane of the workspace needs
+        // What the agents of the workspace do, by the one that most needs
         // the user.
-        let attention = workspace.content().tabs.read(cx).needs_attention(cx);
+        let state_mark = state.map(|state| {
+            let color = hsla(state.sidebar_color(theme));
+            div()
+                .debug_selector(move || format!("workspace-state-{position}:{}", state.label()))
+                .flex_none()
+                .child(crate::icons::state(state, color, STATE_MARK))
+        });
+        // A dot after the name says that a pane of the workspace needs
+        // the user, unless the state says it.
+        let attention = workspace.content().tabs.read(cx).needs_attention(cx)
+            && !state.is_some_and(WorkState::needs_user);
         let mark = attention.then(|| {
             div()
                 .debug_selector(move || format!("workspace-attention-{position}"))
@@ -1029,7 +1183,12 @@ impl BentermWindow {
             .child(icon)
             .map(|top| match editor {
                 Some(editor) => top.child(editor),
-                None => top.child(name).children(mark).children(count).child(close),
+                None => top
+                    .child(name)
+                    .children(mark)
+                    .children(state_mark)
+                    .children(count)
+                    .child(close),
             });
         // A task's workspace says its branch, as the mock's tasks do.
         let secondary = match place.branch {
@@ -1060,6 +1219,7 @@ impl BentermWindow {
             .id(("workspace", id.get()))
             .debug_selector(move || format!("workspace-{position}"))
             .group(group)
+            .child(self.sidebar.drawn_at(SidebarItem::Workspace(id)))
             .flex()
             .flex_col()
             .relative()

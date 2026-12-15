@@ -42,6 +42,9 @@ const CLAUDE_MODES: [&str; 6] = [
 /// The policies of `codex --sandbox`.
 const CODEX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 
+/// The modes of `agy --mode`.
+const ANTIGRAVITY_MODES: [&str; 3] = ["accept-edits", "auto", "plan"];
+
 /// The longest name of an agent, as the app takes it.
 const NAME_LIMIT: usize = 64;
 
@@ -50,6 +53,8 @@ const NAME_LIMIT: usize = 64;
 pub enum Agent {
     Claude,
     Codex,
+    /// The CLI of Antigravity, `agy`.
+    Antigravity,
 }
 
 /// One role, as its file says.
@@ -62,7 +67,8 @@ pub struct Role {
     pub agent: Agent,
     /// Without one the agent picks its own.
     pub model: Option<String>,
-    /// Claude Code's `--permission-mode`, or Codex's `--sandbox`. Without
+    /// Claude Code's `--permission-mode`, Codex's `--sandbox`, or
+    /// Antigravity's `--mode`. Without
     /// one the agent's own setting stays.
     pub permission_mode: Option<String>,
     /// The instructions the agent is given first.
@@ -88,12 +94,35 @@ pub struct Roles {
 }
 
 impl Agent {
-    /// The name of its program, which is also how a role file names it.
+    /// How a role file names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Antigravity => "antigravity",
+        }
+    }
+
+    /// The name of its program.
     pub fn program(self) -> &'static str {
         match self {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
+            Agent::Antigravity => "agy",
         }
+    }
+
+    /// The arguments that give the agent its first prompt, after every
+    /// option. Claude Code and Codex take it after `--`, so a prompt that
+    /// starts with `-` is not taken for an option. `agy` takes it with
+    /// `-i`, which goes on with the session after the prompt, and takes
+    /// the word after `-i` whatever it starts with.
+    pub fn prompt_args(self, prompt: &str) -> [String; 2] {
+        let option = match self {
+            Agent::Claude | Agent::Codex => "--",
+            Agent::Antigravity => "-i",
+        };
+        [option.to_owned(), prompt.to_owned()]
     }
 
     /// The program and the options Benterm starts every agent of this
@@ -104,6 +133,7 @@ impl Agent {
         match self {
             Agent::Claude => vec!["claude".to_owned()],
             Agent::Codex => vec!["codex".to_owned(), "--no-daemon".to_owned()],
+            Agent::Antigravity => vec!["agy".to_owned()],
         }
     }
 
@@ -112,6 +142,7 @@ impl Agent {
         match self {
             Agent::Claude => ("--permission-mode", &CLAUDE_MODES),
             Agent::Codex => ("--sandbox", &CODEX_MODES),
+            Agent::Antigravity => ("--mode", &ANTIGRAVITY_MODES),
         }
     }
 }
@@ -134,12 +165,11 @@ impl Role {
     }
 
     /// The program and its arguments that start an agent of this role on
-    /// `task`. The prompt comes after `--`, so a prompt that starts with
-    /// `-` is not taken for an option.
+    /// `task`. The prompt comes last, as [`Agent::prompt_args`] gives it.
     pub fn command(&self, task: &str) -> Vec<String> {
         let mut command = self.agent.launch();
         command.extend(self.launch_options());
-        command.extend(["--".to_owned(), self.first_prompt(task)]);
+        command.extend(self.agent.prompt_args(&self.first_prompt(task)));
         command
     }
 
@@ -398,9 +428,10 @@ fn parse_role(text: &str, worker_rules: Option<PathBuf>) -> Result<Role, Problem
     let agent = match text("agent", true)?.unwrap_or_default().as_str() {
         "claude" => Agent::Claude,
         "codex" => Agent::Codex,
+        "antigravity" => Agent::Antigravity,
         other => {
             return Err(invalid(format!(
-                "agent must be \"claude\" or \"codex\", not {other:?}"
+                "agent must be \"claude\", \"codex\" or \"antigravity\", not {other:?}"
             )));
         }
     };

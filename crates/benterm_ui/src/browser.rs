@@ -780,7 +780,8 @@ impl BrowserView {
         } else {
             self.process_failure = Some(PageFailure {
                 url,
-                reason: "The page process stopped. Click Reload (↻) to try again.".into(),
+                reason: "ページの処理が止まりました。再読み込み（↻）を押すと、もう一度開きます。"
+                    .into(),
             });
             self.read_state(cx);
         }
@@ -911,7 +912,7 @@ impl BrowserView {
                         .debug_selector(|| "browser-loading".into())
                         .flex_none()
                         .text_color(hsla(theme.item_secondary_text))
-                        .child("Loading…"),
+                        .child("読み込み中…"),
                 )
             })
             // Closes this pane, as Cmd-W does the focused one.
@@ -932,7 +933,7 @@ impl BrowserView {
         let Some(failure) = &self.state.failure else {
             return match &self.state.url {
                 Some(url) => url.clone().into_any_element(),
-                None => "Type an address in the bar above".into_any_element(),
+                None => "上の欄にアドレスを入力してください".into_any_element(),
             };
         };
         div()
@@ -946,7 +947,7 @@ impl BrowserView {
             .child(
                 div()
                     .text_color(hsla(self.theme.sidebar.item_text))
-                    .child("This page could not be opened"),
+                    .child("このページを開けませんでした"),
             )
             .child(failure.url.clone())
             .child(failure.reason.clone())

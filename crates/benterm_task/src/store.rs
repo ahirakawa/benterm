@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -78,6 +79,10 @@ pub struct Task {
     /// The role of the agent the task was given to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// The issue the task was made from. Not there for a task that was
+    /// made another way, or before this was written down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<IssueOrigin>,
     /// Milliseconds since 1970.
     pub created_at_ms: u64,
     /// Not there while the task is open.
@@ -85,9 +90,32 @@ pub struct Task {
     pub closed: Option<Closed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request: Option<PullRequestLink>,
+    /// The keys in the agents' history of the panes the task's workspace
+    /// had when it closed. What their agents did ends when the task was
+    /// closed, also after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panes: Vec<String>,
     /// What a newer build wrote, kept as it is.
     #[serde(flatten)]
     pub(crate) other: Map<String, Value>,
+}
+
+/// Where an issue is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSource {
+    Github,
+    /// The local issues file of the repository.
+    Local,
+}
+
+/// The issue a task was made from, of the task's repository. GitHub and
+/// the local file number their issues apart, so a number alone does not
+/// say which issue it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueOrigin {
+    pub source: IssueSource,
+    pub number: u64,
 }
 
 /// The GitHub pull request identified for a task.
@@ -107,10 +135,14 @@ pub struct Recorded {
     pub branch: String,
     pub worktree: PathBuf,
     pub role: Option<String>,
+    pub issue: Option<IssueOrigin>,
 }
 
 /// The version this build writes, and the only one it reads.
-const VERSION: u64 = 1;
+pub(crate) const VERSION: u64 = 1;
+
+/// What a message calls the file.
+const WHAT: &str = "tasks file";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TasksFile {
@@ -163,7 +195,7 @@ pub fn tasks_path_beside(session: &Path) -> PathBuf {
     session.with_file_name("tasks.json")
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -177,23 +209,25 @@ fn name_of(path: &Path) -> String {
         .into_owned()
 }
 
-fn read(path: &Path) -> Result<TasksFile, TaskError> {
+/// Reads the file at `path`, or gives an empty one when there is none.
+/// `what` is what a message calls it, as `tasks file`.
+pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path, what: &str) -> Result<T, TaskError> {
     let name = name_of(path);
     let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(TasksFile::default());
+            return Ok(T::default());
         }
         Err(error) => {
             return Err(TaskError::new(format!(
-                "the tasks file {name} could not be read ({})",
+                "the {what} {name} could not be read ({})",
                 error.kind()
             )));
         }
     };
     let damaged = || {
         TaskError::new(format!(
-            "the tasks file {name} is damaged, so it is left as it is"
+            "the {what} {name} is damaged, so it is left as it is"
         ))
     };
     let value: Value = serde_json::from_slice(&text).map_err(|_| damaged())?;
@@ -201,7 +235,7 @@ fn read(path: &Path) -> Result<TasksFile, TaskError> {
         Some(VERSION) => {}
         Some(version) if version > VERSION => {
             return Err(TaskError::new(format!(
-                "the tasks file {name} is from a newer Benterm (version {version}), so it is left \
+                "the {what} {name} is from a newer Benterm (version {version}), so it is left \
                  as it is"
             )));
         }
@@ -210,7 +244,7 @@ fn read(path: &Path) -> Result<TasksFile, TaskError> {
     serde_json::from_value(value).map_err(|_| damaged())
 }
 
-fn write(path: &Path, file: &TasksFile) -> std::io::Result<()> {
+fn write(path: &Path, file: &impl Serialize) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(file).map_err(std::io::Error::other)?;
     text.push('\n');
     let part = path.with_extension("json.part");
@@ -230,6 +264,44 @@ fn write(path: &Path, file: &TasksFile) -> std::io::Result<()> {
     }
 }
 
+/// Changes the file at `path` under its lock, or changes nothing when
+/// `change` refuses.
+pub(crate) fn update<F: Serialize + DeserializeOwned + Default, T>(
+    path: &Path,
+    what: &str,
+    change: impl FnOnce(&mut F) -> Result<T, TaskError>,
+) -> Result<T, TaskError> {
+    let name = name_of(path);
+    let failed = |error: std::io::Error| {
+        TaskError::new(format!(
+            "the {what} {name} could not be written ({})",
+            error.kind()
+        ))
+    };
+    let lock = (|| {
+        let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        let lock: File = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path.with_extension("lock"))?;
+        // Held for a read and a write of a small file.
+        lock.lock()?;
+        Ok(lock)
+    })()
+    .map_err(failed)?;
+    let mut file = read(path, what)?;
+    let result = change(&mut file)?;
+    write(path, &file).map_err(failed)?;
+    drop(lock);
+    Ok(result)
+}
+
 impl TaskStore {
     /// The store of the tasks file at `path`. Nothing is read or
     /// written until the store is asked. Without a path the tasks are
@@ -244,7 +316,7 @@ impl TaskStore {
     /// All tasks, closed ones too, oldest first.
     pub fn tasks(&self) -> Result<Vec<Task>, TaskError> {
         match &self.path {
-            Some(path) => Ok(read(path)?.tasks),
+            Some(path) => Ok(read::<TasksFile>(path, WHAT)?.tasks),
             None => Ok(self.memory.lock().expect("no holder panics").tasks.clone()),
         }
     }
@@ -259,38 +331,10 @@ impl TaskStore {
         &self,
         change: impl FnOnce(&mut TasksFile) -> Result<T, TaskError>,
     ) -> Result<T, TaskError> {
-        let Some(path) = &self.path else {
-            return change(&mut self.memory.lock().expect("no holder panics"));
-        };
-        let name = name_of(path);
-        let failed = |error: std::io::Error| {
-            TaskError::new(format!(
-                "the tasks file {name} could not be written ({})",
-                error.kind()
-            ))
-        };
-        let lock = (|| {
-            let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(directory)?;
-            let lock: File = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(path.with_extension("lock"))?;
-            // Held for a read and a write of a small file.
-            lock.lock()?;
-            Ok(lock)
-        })()
-        .map_err(failed)?;
-        let mut file = read(path)?;
-        let result = change(&mut file)?;
-        write(path, &file).map_err(failed)?;
-        drop(lock);
-        Ok(result)
+        match &self.path {
+            Some(path) => update(path, WHAT, change),
+            None => change(&mut self.memory.lock().expect("no holder panics")),
+        }
     }
 
     /// Writes a task down and gives it its number.
@@ -305,9 +349,11 @@ impl TaskStore {
                 branch: recorded.branch,
                 worktree: recorded.worktree,
                 role: recorded.role,
+                issue: recorded.issue,
                 created_at_ms: now_ms(),
                 closed: None,
                 pull_request: None,
+                panes: Vec::new(),
                 other: Map::new(),
             };
             file.tasks.push(task.clone());
@@ -334,6 +380,20 @@ impl TaskStore {
             }
             task.pull_request = Some(link.clone());
             Ok(link)
+        })
+    }
+
+    /// Writes down the keys of the panes the workspace of the task `id`
+    /// had when it closed.
+    pub fn set_panes(&self, id: u64, panes: Vec<String>) -> Result<Task, TaskError> {
+        self.update(|file| {
+            let task = file
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == id)
+                .ok_or_else(|| no_task(id))?;
+            task.panes = panes;
+            Ok(task.clone())
         })
     }
 

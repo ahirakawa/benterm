@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use benterm_task::{
-    Closed, RepoId, Task, Worktree, default_issue_branch, issue_branch_for, issue_number_in_branch,
-    tasks_by_issue, tasks_for_issue,
+    Closed, IssueOrigin, IssueSource, RepoId, Task, Worktree, default_issue_branch,
+    issue_branch_for, issue_number_in_branch, tasks_by_issue, tasks_for_issue,
 };
 
 fn task(id: u64, repo: &str, branch: &str, created_at_ms: u64, closed: Option<Closed>) -> Task {
@@ -47,12 +47,12 @@ fn only_issue_7_and_fix_issue_7_login_match_issue_7() {
         task(4, "/r/benterm", "tissue-7", 400, None),
     ];
 
-    let matched = tasks_for_issue(&tasks, 7, |path| path == repo);
+    let matched = tasks_for_issue(&tasks, IssueSource::Github, 7, |path| path == repo);
     let branches: Vec<&str> = matched.open.iter().map(|t| t.branch.as_str()).collect();
     assert_eq!(branches, vec!["fix/issue-7-login", "issue-7"]);
     assert!(matched.closed.is_empty());
 
-    let grouped = tasks_by_issue(&tasks, |path| path == repo);
+    let grouped = tasks_by_issue(&tasks, IssueSource::Github, |path| path == repo);
     assert_eq!(grouped.keys().copied().collect::<Vec<_>>(), vec![7, 70]);
 }
 
@@ -71,7 +71,7 @@ fn open_tasks_are_newest_first_and_closed_tasks_are_separated() {
         task(3, "/r/benterm", "issue-7-retry", 3_000, None),
     ];
 
-    let matched = tasks_for_issue(&tasks, 7, |path| path == repo);
+    let matched = tasks_for_issue(&tasks, IssueSource::Github, 7, |path| path == repo);
     let open_ids: Vec<u64> = matched.open.iter().map(|t| t.id).collect();
     let closed_ids: Vec<u64> = matched.closed.iter().map(|t| t.id).collect();
     assert_eq!(open_ids, vec![3, 1]);
@@ -100,21 +100,66 @@ fn tasks_from_another_repository_do_not_match() {
         task(3, "/r/unknown", "issue-7", 300, None),
     ];
 
-    let matched = tasks_for_issue(&tasks, 7, |path| resolved.get(path) == Some(&epic_repo));
+    let matched = tasks_for_issue(&tasks, IssueSource::Github, 7, |path| {
+        resolved.get(path) == Some(&epic_repo)
+    });
     let ids: Vec<u64> = matched.open.iter().map(|t| t.id).collect();
     assert_eq!(ids, vec![1]);
 }
 
 #[test]
 fn default_issue_branch_and_collision_suffix() {
-    assert_eq!(default_issue_branch(7), "issue-7");
-    assert_eq!(issue_branch_for(7, []), "issue-7");
-    assert_eq!(issue_branch_for(7, ["issue-7"]), "issue-7-2");
-    assert_eq!(issue_branch_for(7, ["issue-7", "issue-7-2"]), "issue-7-3");
+    assert_eq!(default_issue_branch(IssueSource::Github, 7), "issue-7");
+    assert_eq!(issue_branch_for(IssueSource::Github, 7, []), "issue-7");
     assert_eq!(
-        issue_number_in_branch(&issue_branch_for(7, ["issue-7"])),
+        issue_branch_for(IssueSource::Github, 7, ["issue-7"]),
+        "issue-7-2"
+    );
+    assert_eq!(
+        issue_branch_for(IssueSource::Github, 7, ["issue-7", "issue-7-2"]),
+        "issue-7-3"
+    );
+    assert_eq!(
+        issue_number_in_branch(&issue_branch_for(IssueSource::Github, 7, ["issue-7"])),
         Some(7)
     );
+}
+
+#[test]
+fn a_local_issue_has_a_branch_of_its_own() {
+    assert_eq!(default_issue_branch(IssueSource::Local, 7), "local-issue-7");
+    assert_eq!(
+        issue_branch_for(IssueSource::Local, 7, ["issue-7", "local-issue-7"]),
+        "local-issue-7-2"
+    );
+}
+
+#[test]
+fn a_recorded_task_belongs_to_its_issue_alone_and_one_without_a_record_to_its_branch() {
+    let recorded = |id, branch, source, number| {
+        let mut task = task(id, "/r/benterm", branch, id, None);
+        task.issue = Some(IssueOrigin { source, number });
+        task
+    };
+    let tasks = [
+        recorded(1, "issue-3", IssueSource::Github, 3),
+        recorded(2, "local-issue-3", IssueSource::Local, 3),
+        // The record counts, also against a branch named after another.
+        recorded(3, "issue-4", IssueSource::Local, 5),
+        task(4, "/r/benterm", "issue-3", 4, None),
+    ];
+    let of = |source, number| -> Vec<u64> {
+        let matched = tasks_for_issue(&tasks, source, number, |_| true);
+        let grouped = tasks_by_issue(&tasks, source, |_| true);
+        assert_eq!(grouped.get(&number).cloned().unwrap_or_default(), matched);
+        matched.open.iter().map(|task| task.id).collect()
+    };
+    assert_eq!(of(IssueSource::Github, 3), [4, 1]);
+    assert_eq!(of(IssueSource::Local, 3), [4, 2]);
+    assert_eq!(of(IssueSource::Github, 4), Vec::<u64>::new());
+    assert_eq!(of(IssueSource::Local, 4), Vec::<u64>::new());
+    assert_eq!(of(IssueSource::Github, 5), Vec::<u64>::new());
+    assert_eq!(of(IssueSource::Local, 5), [3]);
 }
 
 #[test]

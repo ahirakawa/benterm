@@ -285,6 +285,45 @@ fn the_plus_button_makes_a_workspace(cx: &mut TestAppContext) {
     assert!(has_focus(window, ids[1], &mut cx));
 }
 
+/// Closes the selected workspace, and says yes to the question.
+fn close_shown(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("cmd-shift-w");
+    cx.simulate_prompt_answer("Close Workspace");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn closing_a_workspace_asks_first_and_cancel_keeps_it(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-n cmd-t");
+    let ids = ids(window, &mut cx);
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.rename_workspace(ids[1], "api", cx).unwrap()
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes("cmd-shift-w");
+    let (question, detail) = cx.pending_prompt().expect("the window asks");
+    assert_eq!(question, "Workspace api を閉じますか？");
+    assert!(detail.starts_with("2 個のタブを閉じ"), "{detail}");
+    assert_eq!(self::ids(window, &mut cx), ids);
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(self::ids(window, &mut cx), ids);
+    assert!(has_focus(window, ids[1], &mut cx));
+
+    // The cross on the row asks too.
+    let row = bounds("workspace-1", &mut cx);
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    let cross = bounds("workspace-close-1", &mut cx);
+    cx.simulate_click(cross.center(), Modifiers::none());
+    assert_eq!(self::ids(window, &mut cx), ids);
+    cx.simulate_prompt_answer("Close Workspace");
+    cx.run_until_parked();
+    assert_eq!(self::ids(window, &mut cx), vec![ids[0]]);
+}
+
 #[gpui::test]
 fn cmd_shift_w_closes_the_workspace_then_the_window(cx: &mut TestAppContext) {
     let (window, mut cx) = open("sleep 100", cx);
@@ -293,17 +332,17 @@ fn cmd_shift_w_closes_the_workspace_then_the_window(cx: &mut TestAppContext) {
     // The middle one has two tabs; all of it closes.
     cx.simulate_keystrokes("cmd-t");
 
-    cx.simulate_keystrokes("cmd-shift-w");
+    close_shown(&mut cx);
     assert_eq!(self::ids(window, &mut cx), vec![ids[0], ids[2]]);
     // The one below takes its place.
     assert_eq!(selected(window, &mut cx), ids[2]);
     assert!(has_focus(window, ids[2], &mut cx));
 
-    cx.simulate_keystrokes("cmd-shift-w");
+    close_shown(&mut cx);
     assert_eq!(self::ids(window, &mut cx), vec![ids[0]]);
     assert!(has_focus(window, ids[0], &mut cx));
 
-    cx.simulate_keystrokes("cmd-shift-w");
+    close_shown(&mut cx);
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
 }
@@ -319,6 +358,8 @@ fn the_cross_on_a_row_closes_that_workspace_only(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(row.center(), None, Modifiers::none());
     let cross = bounds("workspace-close-0", &mut cx);
     cx.simulate_click(cross.center(), Modifiers::none());
+    cx.simulate_prompt_answer("Close Workspace");
+    cx.run_until_parked();
 
     assert_eq!(self::ids(window, &mut cx), vec![ids[1], ids[2]]);
     // The click did not select the row it was on.
@@ -594,7 +635,7 @@ fn the_window_title_follows_the_selected_workspace(cx: &mut TestAppContext) {
     assert!(shown(&mut cx).starts_with('u'));
 
     // Closing it shows the title of the one that takes its place.
-    cx.simulate_keystrokes("cmd-shift-w");
+    close_shown(&mut cx);
     assert_eq!(shown(&mut cx), first_title);
 }
 
@@ -647,6 +688,61 @@ fn a_workspace_without_a_name_is_shown_by_its_directory(cx: &mut TestAppContext)
     wait_until(&mut cx, "the shell is in docs", |cx| {
         label(window, cx) == "docs"
     });
+}
+
+/// What the sidebar shows a workspace by: its name and the letters on
+/// its icon.
+fn shown(window: WindowHandle<BentermWindow>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    window
+        .update(cx, |root, _, cx| {
+            root.workspaces()
+                .into_iter()
+                .map(|id| {
+                    let shown = root.shown_workspace(id, cx).unwrap();
+                    (shown.name, shown.icon)
+                })
+                .collect()
+        })
+        .unwrap()
+}
+
+/// Workspaces opened in one folder have the same name and letter but for
+/// a number, in the order of the list; one with a name of its own has
+/// none.
+#[gpui::test]
+fn the_workspaces_of_one_folder_are_numbered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    let script = format!("cd {}/api; sleep 100", root.display());
+    let (window, mut cx) = open(&script, cx);
+    cx.simulate_keystrokes("cmd-n cmd-n");
+    wait_until(&mut cx, "the shells are in api", |cx| {
+        let shown = shown(window, cx);
+        shown.len() == 3 && shown.iter().all(|(name, _)| name.starts_with("api"))
+    });
+
+    let pair = |name: &str, icon: &str| (name.to_owned(), icon.to_owned());
+    assert_eq!(
+        shown(window, &mut cx),
+        [
+            pair("api 1", "A1"),
+            pair("api 2", "A2"),
+            pair("api 3", "A3")
+        ]
+    );
+
+    let second = ids(window, &mut cx)[1];
+    window
+        .update(&mut cx, |root, _, cx| {
+            root.rename_workspace(second, "notes", cx)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        shown(window, &mut cx),
+        [pair("api 1", "A1"), pair("notes", "N"), pair("api 2", "A2")]
+    );
 }
 
 /// A name the user gave stays, wherever the shell goes.

@@ -19,7 +19,7 @@
 //! task's `base_commit` and `worktree`, the sidebar its `repository`, and
 //! the board the whole list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,15 +31,15 @@ use benterm_ipc::{
 };
 use benterm_layout::{PaneId, WorkspaceId};
 use benterm_task::{
-    AtRisk, CloseError, Closing, Git, IssueTasks, LocalIssueChange, LocalIssueState,
-    NewTask as TaskToMake, Task, TaskStore, change_local_issues,
+    AtRisk, CloseError, Closing, Git, IssueOrigin, IssueSource, IssueTasks, LocalIssueChange,
+    LocalIssueState, NewTask as TaskToMake, Task, TaskError, TaskStore, change_local_issues,
 };
 use gpui::{App, AppContext, Context, PromptButton, PromptLevel, Window, actions};
 
 use crate::agent_watch::AgentStatus;
 use crate::ipc::{Shells, api_id, failed};
 use crate::kanban::{BoardTask, Sent};
-use crate::task_form::OpenTaskForm;
+use crate::task_form::{OpenTaskForm, TaskDraft};
 use crate::{BentermWindow, FirstPane, WorkspaceTabs};
 
 actions!(
@@ -55,11 +55,44 @@ actions!(
 const KEEP: &str = "Keep Worktree";
 const REMOVE: &str = "Remove Worktree and Branch";
 const CANCEL: &str = "Cancel";
+const CLOSE_WORKSPACE: &str = "Close Workspace";
 /// The answers to whether the local issue of a task is closed with it.
 const CLOSE_ISSUE: &str = "Close Issue";
 const LEAVE_ISSUE: &str = "Leave Issue Open";
 /// What the counts leave out.
-const IGNORED: &str = "Files that git ignores are not counted and go with the worktree.";
+const IGNORED: &str = "git が無視するファイルは数えておらず、worktree と一緒に消えます。";
+
+/// What removing a worktree and its branch would lose, as the questions
+/// say it.
+fn lost(risk: &AtRisk) -> String {
+    let files = (risk.uncommitted > 0)
+        .then(|| format!("commit していないファイル {} 件", risk.uncommitted));
+    let commits =
+        (risk.commits > 0).then(|| format!("ほかのブランチにない commit {} 件", risk.commits));
+    match (files, commits) {
+        (Some(files), Some(commits)) => format!("{files}と{commits}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => "何も".to_owned(),
+    }
+}
+
+/// What the question about a worktree and a branch says of them: where
+/// they are, and what removing them would lose.
+fn removal_detail(task: &Task, risk: &Result<AtRisk, benterm_task::TaskError>) -> String {
+    let place = format!(
+        "worktree は {}、ブランチは {} です。",
+        task.worktree.display(),
+        task.branch
+    );
+    match risk {
+        Ok(risk) if risk.is_nothing() => format!(
+            "{place}変更はすべて commit してあり、どの commit もほかのブランチにあります。\
+             {IGNORED}"
+        ),
+        Ok(risk) => format!("{place}消すと{}が失われます。{IGNORED}", lost(risk)),
+        Err(error) => format!("{place}いまは残すことしかできません（{error}）。"),
+    }
+}
 
 fn millis(at: std::time::SystemTime) -> u64 {
     at.duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -128,11 +161,12 @@ pub fn issue_agent_state_from_statuses(
 /// repository satisfies `same_repository`.
 pub fn issue_agent_state_for_tasks(
     tasks: &[Task],
+    source: IssueSource,
     issue: u64,
     same_repository: impl FnMut(&Path) -> bool,
     statuses_of_task: impl FnMut(&Task) -> Vec<AgentStatus>,
 ) -> IssueAgentState {
-    let matched = benterm_task::tasks_for_issue(tasks, issue, same_repository);
+    let matched = benterm_task::tasks_for_issue(tasks, source, issue, same_repository);
     let statuses = matched.open.iter().flat_map(statuses_of_task);
     issue_agent_state_from_statuses(statuses)
 }
@@ -141,10 +175,11 @@ pub fn issue_agent_state_for_tasks(
 /// whose repository satisfies `same_repository`.
 pub fn issue_agent_states_for_tasks(
     tasks: &[Task],
+    source: IssueSource,
     same_repository: impl FnMut(&Path) -> bool,
     mut statuses_of_task: impl FnMut(&Task) -> Vec<AgentStatus>,
 ) -> BTreeMap<u64, IssueAgentState> {
-    benterm_task::tasks_by_issue(tasks, same_repository)
+    benterm_task::tasks_by_issue(tasks, source, same_repository)
         .into_iter()
         .map(|(issue, matched)| {
             let statuses = matched.open.iter().flat_map(&mut statuses_of_task);
@@ -163,6 +198,9 @@ pub(crate) struct Tasks {
     /// Why the tasks could not be read, or a task not closed.
     pub(crate) notice: Option<String>,
     pub(crate) form: Option<OpenTaskForm>,
+    /// What was written in the forms that were closed: one at most for
+    /// each issue, and one for no issue.
+    pub(crate) drafts: Vec<TaskDraft>,
 }
 
 impl Default for Tasks {
@@ -180,6 +218,7 @@ impl Tasks {
             readable: false,
             notice: None,
             form: None,
+            drafts: Vec::new(),
         };
         tasks.read();
         tasks
@@ -250,6 +289,8 @@ pub(crate) struct TaskRequest {
     pub(crate) name: String,
     pub(crate) branch: Option<String>,
     pub(crate) role: Option<String>,
+    /// The issue the task is made from.
+    pub(crate) issue: Option<IssueOrigin>,
     pub(crate) agent: Option<TaskAgent>,
     /// What the agent is to do; may be empty.
     pub(crate) work: String,
@@ -357,8 +398,8 @@ impl BentermWindow {
             .iter()
             .filter(|task| task.repository == repository)
             .map(|task| {
-                let panes: Vec<PaneId> = self
-                    .workspace_of_task(task.id)
+                let workspace = self.workspace_of_task(task.id);
+                let panes: Vec<PaneId> = workspace
                     .map(|workspace| self.workspace_panes(workspace, cx))
                     .unwrap_or_default();
                 let key = |pane: PaneId| self.agent_history.key(pane).map(str::to_owned);
@@ -378,11 +419,53 @@ impl BentermWindow {
                         .file_name()
                         .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
                     closed: task.closed.as_ref().map(|closed| closed.worktree),
+                    in_workspace: workspace.is_some(),
                     panes: panes.into_iter().filter_map(key).collect(),
                     sends: sent.collect(),
                 }
             })
             .collect()
+    }
+
+    /// Keeps which panes the workspace `id` has for the task it shows,
+    /// before it closes.
+    pub(crate) fn remember_task_panes(&mut self, id: WorkspaceId, cx: &App) {
+        let Some(task) = self.task_of_workspace(id).map(|task| task.id) else {
+            return;
+        };
+        let panes = self.workspace_panes(id, cx);
+        let keys = panes
+            .into_iter()
+            .filter_map(|pane| self.agent_history.key(pane));
+        let keys = keys.map(str::to_owned).collect();
+        // A file that cannot be written now is not written when the task
+        // closes either, and that says so.
+        let Ok(written) = self.tasks.store.set_panes(task, keys) else {
+            return;
+        };
+        if let Some(listed) = self
+            .tasks
+            .list
+            .iter_mut()
+            .find(|task| task.id == written.id)
+        {
+            *listed = written;
+        }
+    }
+
+    /// When the tasks of the panes that closed with them were closed, by
+    /// the keys of the panes in the agents' history.
+    pub(crate) fn closed_panes(&self) -> HashMap<String, u64> {
+        let mut closed = HashMap::new();
+        for task in &self.tasks.list {
+            let Some(at_ms) = task.closed.as_ref().map(|closed| closed.at_ms) else {
+                continue;
+            };
+            for key in &task.panes {
+                closed.insert(key.clone(), at_ms);
+            }
+        }
+        closed
     }
 
     /// The panes of the workspace `id`, in the order of its tabs.
@@ -396,6 +479,29 @@ impl BentermWindow {
             .filter_map(|tab| tabs.grid(*tab))
             .flat_map(|grid| grid.read(cx).panes())
             .collect()
+    }
+
+    /// The agents in the panes of the workspace `id`, each by the name
+    /// it was started under, or else by the agent the pane runs.
+    fn agents_of_workspace(&self, id: WorkspaceId, cx: &App) -> Vec<String> {
+        let Some(workspace) = self.workspaces.get(id) else {
+            return Vec::new();
+        };
+        let tabs = workspace.content().tabs.read(cx);
+        let mut names: Vec<String> = Vec::new();
+        for grid in tabs.tabs().iter().filter_map(|tab| tabs.grid(*tab)) {
+            let grid = grid.read(cx);
+            for pane in grid.panes() {
+                let detected = grid
+                    .terminal(pane)
+                    .and_then(|view| view.read(cx).agent_status().agent);
+                let name = self.agents.name_of(pane.get()).or(detected);
+                if let Some(name) = name.filter(|name| !names.iter().any(|n| n == name)) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
     }
 
     pub(crate) fn workspace_agent_statuses(&self, id: WorkspaceId, cx: &App) -> Vec<AgentStatus> {
@@ -419,20 +525,22 @@ impl BentermWindow {
     /// The open and closed tasks matching `issue` in the same repository.
     pub fn issue_tasks(
         &self,
+        source: IssueSource,
         issue: u64,
         same_repository: impl FnMut(&Path) -> bool,
     ) -> IssueTasks {
-        benterm_task::tasks_for_issue(&self.tasks.list, issue, same_repository)
+        benterm_task::tasks_for_issue(&self.tasks.list, source, issue, same_repository)
     }
 
     /// The summarised agent state of the open task workspaces for `issue`.
     pub fn issue_agent_state(
         &self,
+        source: IssueSource,
         issue: u64,
         same_repository: impl FnMut(&Path) -> bool,
         cx: &App,
     ) -> IssueAgentState {
-        issue_agent_state_for_tasks(&self.tasks.list, issue, same_repository, |task| {
+        issue_agent_state_for_tasks(&self.tasks.list, source, issue, same_repository, |task| {
             self.workspace_of_task(task.id)
                 .map(|workspace| self.workspace_agent_statuses(workspace, cx))
                 .unwrap_or_default()
@@ -452,10 +560,11 @@ impl BentermWindow {
     /// repository.
     pub fn issue_agent_states(
         &self,
+        source: IssueSource,
         same_repository: impl FnMut(&Path) -> bool,
         cx: &App,
     ) -> BTreeMap<u64, IssueAgentState> {
-        issue_agent_states_for_tasks(&self.tasks.list, same_repository, |task| {
+        issue_agent_states_for_tasks(&self.tasks.list, source, same_repository, |task| {
             self.workspace_of_task(task.id)
                 .map(|workspace| self.workspace_agent_statuses(workspace, cx))
                 .unwrap_or_default()
@@ -493,6 +602,14 @@ impl BentermWindow {
         }
     }
 
+    /// `gh`, looked for on the same `PATH` as [`git`](Self::git).
+    pub(crate) fn github(&self, shells: Option<&Rc<Shells>>) -> benterm_github::Github {
+        benterm_github::Github {
+            path: shells.and_then(|shells| crate::roles::programs_path(shells)),
+            ..benterm_github::Github::default()
+        }
+    }
+
     /// Makes a task: its branch and worktree on a background thread, and
     /// then its workspace, with the role's agent or a shell in the
     /// worktree. `done` is told the task, or why nothing was made.
@@ -502,7 +619,7 @@ impl BentermWindow {
         shells: &Rc<Shells>,
         window: &mut Window,
         cx: &mut Context<Self>,
-        done: Done<TaskStarted, String>,
+        done: Done<TaskStarted, TaskError>,
     ) {
         let prepared = (|| {
             let launch = match &request.role {
@@ -523,7 +640,7 @@ impl BentermWindow {
                         command.extend(["--model".to_owned(), model.clone()]);
                     }
                     if !request.work.is_empty() {
-                        command.extend(["--".to_owned(), request.work.clone()]);
+                        command.extend(agent.agent.prompt_args(&request.work));
                     }
                     TaskAgentLaunch {
                         name,
@@ -547,7 +664,7 @@ impl BentermWindow {
         })();
         let (launch, root) = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => return done(self, Err(error), window, cx),
+            Err(error) => return done(self, Err(TaskError::new(error)), window, cx),
         };
         let git = self.git(Some(shells));
         let store = self.tasks.store.clone();
@@ -556,6 +673,7 @@ impl BentermWindow {
             name: request.name,
             branch: request.branch,
             role: request.role,
+            issue: request.issue,
             root,
         };
         let made = cx.background_spawn({
@@ -569,8 +687,9 @@ impl BentermWindow {
             // A window that has closed leaves the task without a
             // workspace; its worktree is there to be used.
             let _ = this.update_in(cx, |this, window, cx| {
-                let started = made.map_err(|error| error.to_string()).and_then(|task| {
+                let started = made.and_then(|task| {
                     this.start_task(task, launch, select, &shells, &git, window, cx)
+                        .map_err(TaskError::new)
                 });
                 done(this, started, window, cx);
             });
@@ -791,46 +910,52 @@ impl BentermWindow {
 
     /// Closes the workspace `id`. If it shows a task, asks first what
     /// becomes of the task's worktree and branch, and says what removing
-    /// them would lose.
+    /// them would lose. If it shows none, asks whether to close it, as it
+    /// goes with all its terminals and cannot be brought back.
     pub fn ask_to_close_workspace(
         &mut self,
         id: WorkspaceId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(task) = self.task_of_workspace(id).cloned() else {
-            return self.close_workspace(id, window, cx);
+        let open = self
+            .task_of_workspace(id)
+            .filter(|task| task.closed.is_none());
+        let Some(task) = open.cloned() else {
+            return self.ask_to_close_without_task(id, window, cx);
         };
-        if task.closed.is_some() {
-            return self.close_workspace(id, window, cx);
-        }
         let git = self.git(self.shells.as_ref());
         let counted = cx.background_spawn({
             let task = task.clone();
             async move { git.at_risk(&task) }
         });
+        let agents = self.agents_of_workspace(id, cx);
         cx.spawn_in(window, async move |this, cx| {
             let risk = counted.await;
-            let place = format!(
-                "Its worktree is {}, on the branch {}.",
-                task.worktree.display(),
-                task.branch
+            let mut detail = removal_detail(&task, &risk);
+            if !agents.is_empty() {
+                detail = format!(
+                    "閉じると、中のエージェント {} も終わります。\n\n{detail}",
+                    agents.join("、")
+                );
+            }
+            detail.push_str(
+                "\n\nKeep Worktree で残した worktree は、あとで Progress の Done から消せます。",
             );
-            let detail = match &risk {
-                Ok(risk) if risk.is_nothing() => format!(
-                    "{place} Every change in it is in a commit, and every commit is on another \
-                     branch too. {IGNORED}"
-                ),
-                Ok(risk) => format!("{place} Removing them loses {risk}. {IGNORED}"),
-                Err(error) => format!("{place} They can only be kept: {error}."),
-            };
             let mut buttons = vec![PromptButton::new(KEEP)];
             if risk.is_ok() {
                 buttons.push(PromptButton::new(REMOVE));
             }
             buttons.push(PromptButton::cancel(CANCEL));
-            let question = format!("Close the task {}?", task.name);
-            let Ok(answer) = this.update_in(cx, |_, window, cx| {
+            let question = format!("タスク {} を閉じますか？", task.name);
+            let Ok(answer) = this.update_in(cx, |this, window, cx| {
+                let detail = match this.unsent_comments(task.id, cx) {
+                    0 => detail,
+                    unsent => format!(
+                        "送っていない Diff のコメントが{unsent}件あります。\
+                         タスクを閉じると消えます。\n\n{detail}"
+                    ),
+                };
                 window.prompt(PromptLevel::Warning, &question, Some(&detail), &buttons, cx)
             }) else {
                 return;
@@ -841,13 +966,13 @@ impl BentermWindow {
                 (Ok(1), Ok(risk)) => Some(risk),
                 _ => return,
             };
-            // A task on the branch of an issue that the repository
+            // A task of an issue that the repository
             // keeps in its local file, and that is still open there:
             // whether the issue is done with the task is asked too.
             let issue = cx
                 .background_spawn({
                     let repository = task.repository.clone();
-                    let number = benterm_task::issue_number_in_branch(&task.branch);
+                    let number = benterm_task::issue_of_task(&task, IssueSource::Local);
                     async move {
                         let issues = benterm_task::read_local_issues(&repository).ok()?;
                         let issue = issues.issue(number?)?;
@@ -857,9 +982,10 @@ impl BentermWindow {
                 .await;
             let mut close_issue = None;
             if let Some(issue) = issue {
-                let question = format!("Close the local issue #{} too?", issue.number);
+                let question = format!("ローカルの Issue #{} も閉じますか？", issue.number);
                 let detail = format!(
-                    "The task is on the branch of the issue \"{}\", which is open in {}/{}.",
+                    "このタスクは Issue「{}」のもので、{}/{} ではまだ開いています。\
+                     Cancel を選ぶと、タスクも閉じません。",
                     crate::issue_graph_view::one_line(&issue.title),
                     benterm_task::LOCAL_ISSUES_DIRECTORY,
                     benterm_task::LOCAL_ISSUES_FILE
@@ -867,14 +993,17 @@ impl BentermWindow {
                 let buttons = [
                     PromptButton::new(CLOSE_ISSUE),
                     PromptButton::new(LEAVE_ISSUE),
+                    PromptButton::cancel(CANCEL),
                 ];
                 let Ok(answer) = this.update_in(cx, |_, window, cx| {
                     window.prompt(PromptLevel::Info, &question, Some(&detail), &buttons, cx)
                 }) else {
                     return;
                 };
-                if answer.await == Ok(0) {
-                    close_issue = Some(issue.number);
+                match answer.await {
+                    Ok(0) => close_issue = Some(issue.number),
+                    Ok(1) => {}
+                    _ => return,
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
@@ -897,10 +1026,10 @@ impl BentermWindow {
                         }) => Some(format!("The task {name} is closed, but {why}.")),
                         Ok(_) => None,
                         Err(CloseError::AtRisk(now)) => Some(format!(
-                            "The worktree and the branch of the task {name} were not removed: \
-                             since the question, more would be lost with them ({now}). Close \
-                             the task again, or run benterm task close {} --remove.",
-                            task.id
+                            "タスク {name} の worktree とブランチは消していません。確認のあとに\
+                             変更が増え、消すと{}が失われるためです。もう一度タスクを閉じるか、\
+                             Progress の Done から消してください。",
+                            lost(&now)
                         )),
                         Err(CloseError::Failed(error)) => Some(format!(
                             "The worktree and the branch of the task {name} were not removed: \
@@ -911,6 +1040,106 @@ impl BentermWindow {
                 });
                 this.close_task(task.id, remove, window, cx, done);
             });
+        })
+        .detach();
+    }
+
+    /// Asks whether the worktree and the branch that the closed task `id`
+    /// kept are to be removed, saying what that would lose, and removes
+    /// them when that is confirmed.
+    pub(crate) fn ask_to_remove_worktree(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kept = self.tasks.list.iter().find(|task| {
+            task.id == id
+                && task
+                    .closed
+                    .as_ref()
+                    .is_some_and(|closed| closed.worktree == benterm_task::Worktree::Kept)
+        });
+        let Some(task) = kept.cloned() else {
+            return;
+        };
+        let git = self.git(self.shells.as_ref());
+        let counted = cx.background_spawn({
+            let task = task.clone();
+            async move { git.at_risk(&task) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let risk = counted.await;
+            let detail = removal_detail(&task, &risk);
+            let mut buttons = Vec::new();
+            if risk.is_ok() {
+                buttons.push(PromptButton::new(REMOVE));
+            }
+            buttons.push(PromptButton::cancel(CANCEL));
+            let question = format!("タスク {} の worktree とブランチを消しますか？", task.name);
+            let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                window.prompt(PromptLevel::Warning, &question, Some(&detail), &buttons, cx)
+            }) else {
+                return;
+            };
+            let (Ok(0), Ok(risk)) = (answer.await, risk) else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let name = task.name.clone();
+                let done: Closed = Box::new(move |closed| match closed {
+                    Ok(Closing {
+                        branch_left: Some(why),
+                        ..
+                    }) => Some(format!(
+                        "タスク {name} の worktree は消しましたが、ブランチは残っています（{why}）。"
+                    )),
+                    Ok(_) => None,
+                    Err(CloseError::AtRisk(now)) => Some(format!(
+                        "タスク {name} の worktree とブランチは消していません。確認のあとに変更が\
+                         増え、消すと{}が失われるためです。",
+                        lost(&now)
+                    )),
+                    Err(CloseError::Failed(error)) => Some(format!(
+                        "タスク {name} の worktree とブランチを消せませんでした（{error}）。"
+                    )),
+                });
+                this.close_task(task.id, Some(risk), window, cx, done);
+            });
+        })
+        .detach();
+    }
+
+    /// Asks whether the workspace `id`, which shows no open task, is to be
+    /// closed, and closes it when that is confirmed. As the question about
+    /// a task, it is the same whether programs run in it or not.
+    fn ask_to_close_without_task(
+        &mut self,
+        id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(name), Some(tabs)) = (self.workspace_label(id, cx), self.workspace_tabs(id))
+        else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Workspace {name} を閉じますか？"),
+            Some(&format!(
+                "{} 個のタブを閉じ、中で動いているものも終わらせます。閉じると元に戻せません。",
+                tabs.read(cx).tabs().len()
+            )),
+            &[
+                PromptButton::new(CLOSE_WORKSPACE),
+                PromptButton::cancel(CANCEL),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.close_workspace(id, window, cx));
+            }
         })
         .detach();
     }
@@ -938,15 +1167,20 @@ impl BentermWindow {
             name: request.name,
             branch: request.branch,
             role: request.role,
+            issue: None,
             agent: None,
             work: request.work.unwrap_or_default(),
             select: false,
         };
-        let done: Done<TaskStarted, String> = Box::new(move |_, started, _, _| {
-            reply.send(started.map_err(failed).map(|started| TaskCreated {
-                task: info(&started.task, Some(started.workspace)),
-                pane: api_id(started.pane),
-            }));
+        let done: Done<TaskStarted, TaskError> = Box::new(move |_, started, _, _| {
+            reply.send(
+                started
+                    .map_err(|error| failed(error.to_string()))
+                    .map(|started| TaskCreated {
+                        task: info(&started.task, Some(started.workspace)),
+                        pane: api_id(started.pane),
+                    }),
+            );
         });
         self.create_task(request, shells, window, cx, done);
     }
@@ -1045,6 +1279,7 @@ mod tests {
                 branch: branch.to_owned(),
                 worktree: PathBuf::from("/w/benterm").join(branch),
                 role: None,
+                issue: None,
             })
             .unwrap()
     }
@@ -1085,6 +1320,7 @@ mod tests {
 
         let state = issue_agent_state_for_tasks(
             &tasks,
+            IssueSource::Github,
             7,
             |repo| repo == Path::new("/r/benterm"),
             |task| statuses.get(&task.id).cloned().unwrap_or_default(),
@@ -1137,6 +1373,7 @@ mod tests {
 
         let states = issue_agent_states_for_tasks(
             &tasks,
+            IssueSource::Github,
             |repo| repo == Path::new("/r/benterm"),
             |task| {
                 if task.id == closed.id {

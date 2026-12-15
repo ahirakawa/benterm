@@ -385,3 +385,58 @@ fn the_window_title_follows_the_selected_tab(cx: &mut TestAppContext) {
     let label = tabs.read_with(&cx, |tabs, cx| tabs.label(first, cx));
     assert_eq!(label, first_title);
 }
+
+/// The positions of the tabs in full view in the scrolled list of tabs,
+/// after a frame is drawn.
+fn tabs_in_view(count: usize, cx: &mut VisualTestContext) -> Vec<usize> {
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let list = cx
+        .debug_bounds("tab-list")
+        .expect("the list of tabs is shown");
+    (0..count)
+        .filter(|position| {
+            let name = Box::leak(format!("tab-{position}").into_boxed_str());
+            let tab = cx.debug_bounds(name).expect("the tab is laid out");
+            tab.left() >= list.left() - px(0.5) && tab.right() <= list.right() + px(0.5)
+        })
+        .collect()
+}
+
+/// How many tabs the bar says are hidden at its left and at its right.
+fn hidden_tabs(window: WindowHandle<BentermWindow>, cx: &mut VisualTestContext) -> (usize, usize) {
+    tabs(window, cx).read_with(cx, |tabs, _| tabs.hidden_tabs())
+}
+
+#[gpui::test]
+fn the_tab_bar_counts_the_tabs_hidden_at_each_end(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-t");
+    assert_eq!(tabs_in_view(2, &mut cx), vec![0, 1]);
+    assert_eq!(hidden_tabs(window, &mut cx), (0, 0));
+    assert!(cx.debug_bounds("tab-hidden-before").is_none());
+    assert!(cx.debug_bounds("tab-hidden-after").is_none());
+
+    for _ in 0..14 {
+        cx.simulate_keystrokes("cmd-t");
+    }
+    // The tab just opened is at the right end, and those that do not fit
+    // are hidden at the left.
+    let shown = tabs_in_view(16, &mut cx);
+    let (before, after) = hidden_tabs(window, &mut cx);
+    assert!(before > 0, "{shown:?}");
+    assert_eq!(after, 0);
+    assert_eq!(shown, (before..16).collect::<Vec<_>>());
+    assert!(cx.debug_bounds("tab-hidden-before").is_some());
+    assert!(cx.debug_bounds("tab-hidden-after").is_none());
+
+    cx.simulate_keystrokes("cmd-1");
+    let shown = tabs_in_view(16, &mut cx);
+    let (before, after) = hidden_tabs(window, &mut cx);
+    assert_eq!(before, 0);
+    assert!(after > 0, "{shown:?}");
+    assert_eq!(shown, (0..16 - after).collect::<Vec<_>>());
+    assert!(cx.debug_bounds("tab-hidden-before").is_none());
+    assert!(cx.debug_bounds("tab-hidden-after").is_some());
+}

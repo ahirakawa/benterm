@@ -24,6 +24,7 @@ use gpui::{
 
 use crate::command_match::key_label;
 use crate::session_list::CloseSession;
+use crate::sidebar::SidebarItem;
 use crate::terminal_view::hsla;
 use crate::theme::MenuTheme;
 use crate::{
@@ -266,6 +267,10 @@ pub(crate) struct OpenContextMenu {
     target: MenuTarget,
     actions: Vec<Box<dyn Action>>,
     position: Point<Pixels>,
+    /// The row of the sidebar the menu was opened from with the
+    /// keyboard, which gets the keyboard back when the menu is closed
+    /// without running anything.
+    back: Option<SidebarItem>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -332,6 +337,7 @@ impl BentermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let back = self.sidebar_cursor(window);
         self.context_menu = None;
         let Some(items) = self.menu_items(target, cx) else {
             return;
@@ -353,7 +359,7 @@ impl BentermWindow {
         let view = cx.new(|cx| ContextMenu::new(shown, theme, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             ContextMenuEvent::Run(index) => this.run_menu_item(*index, window, cx),
-            ContextMenuEvent::Dismissed => this.close_context_menu(window, cx),
+            ContextMenuEvent::Dismissed => this.dismiss_context_menu(window, cx),
         });
         let focus = view.read(cx).focus.clone();
         let menu = view.entity_id();
@@ -373,6 +379,7 @@ impl BentermWindow {
             target,
             actions,
             position,
+            back,
             _subscriptions: [events, blur],
         });
         window.focus(&focus, cx);
@@ -389,6 +396,22 @@ impl BentermWindow {
             self.focus_selected(window, cx);
         }
         cx.notify();
+    }
+
+    /// Closes the menu without running anything, and gives the keyboard
+    /// back to the row of the sidebar it was opened from, if it was.
+    fn dismiss_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self
+            .context_menu
+            .as_ref()
+            .and_then(|open| open.back.clone());
+        match back {
+            Some(item) => {
+                self.context_menu = None;
+                self.focus_sidebar_at(item, window, cx);
+            }
+            None => self.close_context_menu(window, cx),
+        }
     }
 
     /// Closes the menu and runs the operation of its item at `index` on
@@ -437,7 +460,7 @@ impl BentermWindow {
                 } else if action.is::<PeekNextAgent>() {
                     self.peek(pane, window, cx);
                 } else if action.is::<CloseSession>() {
-                    self.close_session(pane, window, cx);
+                    self.ask_to_close_session(pane, window, cx);
                 }
             }
             MenuTarget::Pane(pane) => {
@@ -482,7 +505,7 @@ impl BentermWindow {
             .occlude()
             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.close_context_menu(window, cx);
+                this.dismiss_context_menu(window, cx);
             }))
             .child(
                 anchored()

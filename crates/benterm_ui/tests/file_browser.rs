@@ -139,7 +139,7 @@ fn the_key_opens_the_tree_of_the_focused_pane_and_closes_it(cx: &mut TestAppCont
     let browser = browser(window, &mut cx);
     assert_eq!(
         names(&browser, &cx),
-        [".git", "a", "src", "big.log", "image.bin", "notes.md"]
+        ["a", "src", "big.log", "image.bin", "notes.md"]
     );
     // The keyboard is in the tree.
     let terminal = focused(window, &mut cx);
@@ -153,6 +153,35 @@ fn the_key_opens_the_tree_of_the_focused_pane_and_closes_it(cx: &mut TestAppCont
             .unwrap()
             .is_none()
     );
+    assert!(cx.update(|window, cx| terminal.read(cx).focus_handle().is_focused(window)));
+}
+
+/// The button at the top of the tree closes the panel, and gives the
+/// keyboard back to the pane.
+#[gpui::test]
+fn the_close_button_closes_the_panel(cx: &mut TestAppContext) {
+    let (_dir, root) = sample();
+    let (window, mut cx) = open(&root, "echo ready; sleep 100", cx);
+    wait_for_text(window, &mut cx, "ready");
+    cx.simulate_keystrokes("cmd-shift-e");
+    wait_until(window, &mut cx, "the tree shows the root", |w, cx| {
+        shown_root(w, cx).as_deref() == Some(&root)
+    });
+    cx.run_until_parked();
+
+    let close = cx
+        .debug_bounds("file-browser-close")
+        .expect("the close button is drawn")
+        .center();
+    cx.simulate_click(close, Modifiers::none());
+
+    assert!(
+        window
+            .read_with(&cx, |w, _| w.file_browser())
+            .unwrap()
+            .is_none()
+    );
+    let terminal = focused(window, &mut cx);
     assert!(cx.update(|window, cx| terminal.read(cx).focus_handle().is_focused(window)));
 }
 
@@ -235,8 +264,8 @@ fn the_arrows_and_enter_open_folders_and_files(cx: &mut TestAppContext) {
     });
     let browser = browser(window, &mut cx);
 
-    // .git, a, src: open src, wait for its entries, then move into it.
-    cx.simulate_keystrokes("down down down right");
+    // a, src: open src, wait for its entries, then move into it.
+    cx.simulate_keystrokes("down down right");
     wait_until(window, &mut cx, "src opens", |w, cx| {
         w.file_browser()
             .is_some_and(|b| b.read(cx).rows().iter().any(|r| r.name == "main.rs"))
@@ -259,14 +288,14 @@ fn the_arrows_and_enter_open_folders_and_files(cx: &mut TestAppContext) {
 
     // Left goes up to src, and again closes it.
     cx.simulate_keystrokes("left left");
-    assert_eq!(names(&browser, &cx).len(), 6);
+    assert_eq!(names(&browser, &cx).len(), 5);
     // Enter on a folder opens it too.
     cx.simulate_keystrokes("enter");
     wait_until(window, &mut cx, "src reopens", |w, cx| {
         w.file_browser()
-            .is_some_and(|b| b.read(cx).rows().len() == 7)
+            .is_some_and(|b| b.read(cx).rows().len() == 6)
     });
-    assert_eq!(names(&browser, &cx).len(), 7);
+    assert_eq!(names(&browser, &cx).len(), 6);
 }
 
 #[gpui::test]
@@ -286,16 +315,16 @@ fn a_click_opens_a_folder_and_a_file(cx: &mut TestAppContext) {
             .expect("the row is drawn")
             .center()
     };
-    let src = row(2, &mut cx);
+    let src = row(1, &mut cx);
     cx.simulate_click(src, Modifiers::none());
     wait_until(window, &mut cx, "src opens on click", |w, cx| {
         w.file_browser()
             .is_some_and(|b| b.read(cx).rows().iter().any(|r| r.name == "main.rs"))
     });
-    assert_eq!(names(&browser, &cx)[3], "main.rs");
+    assert_eq!(names(&browser, &cx)[2], "main.rs");
 
     let main_path = root.join("src/main.rs");
-    let main = row(3, &mut cx);
+    let main = row(2, &mut cx);
     cx.simulate_click(main, Modifiers::none());
     wait_until(window, &mut cx, "main.rs opens on click", |w, cx| {
         w.file_browser()
@@ -621,7 +650,7 @@ fn opening_a_folder_returns_immediately_and_shows_entries_when_the_reader_finish
         browser.read_with(cx, |b, _| {
             b.rows().into_iter().map(|r| r.name).collect::<Vec<_>>()
         }),
-        [".git", "a", "src", "big.log", "image.bin", "notes.md"]
+        ["a", "src", "big.log", "image.bin", "notes.md"]
     );
 
     // Opening a subfolder also returns immediately and keeps previous rows until done.
@@ -629,7 +658,7 @@ fn opening_a_folder_returns_immediately_and_shows_entries_when_the_reader_finish
     let src_gate = reader.block_folder(&src);
     browser.update(cx, |b, cx| b.open_path(&src, cx));
     assert!(src_gate.wait_entered(Duration::from_secs(2)));
-    assert_eq!(browser.read_with(cx, |b, _| b.rows().len()), 6);
+    assert_eq!(browser.read_with(cx, |b, _| b.rows().len()), 5);
 
     src_gate.release();
     wait_browser(&browser, cx, "src rows appear", |b| {

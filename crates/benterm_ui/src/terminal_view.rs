@@ -77,6 +77,19 @@ actions!(
 /// The key context of a terminal, which its bindings are limited to.
 pub(crate) const KEY_CONTEXT: &str = "Terminal";
 
+/// The keys of copy mode listed at the bottom of the pane, and what they
+/// do; see [`copy_mode::command`].
+const COPY_MODE_KEYS: &[(&str, &str)] = &[
+    ("h j k l", "Move"),
+    ("w b", "Word"),
+    ("v", "Select"),
+    ("⇧V", "Lines"),
+    ("⌃V", "Block"),
+    ("y", "Copy"),
+    ("/", "Search"),
+    ("Esc", "Exit"),
+];
+
 /// Binds the terminal keys, which follow Ghostty's macOS defaults.
 pub fn bind_keys(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
@@ -2113,6 +2126,13 @@ impl TerminalView {
             .map_or_else(String::new, |search| search.state.status_label())
     }
 
+    /// The sentence the search bar shows under its field, if any.
+    pub fn search_message(&self) -> Option<&'static str> {
+        self.search
+            .as_ref()
+            .and_then(|search| search.state.message())
+    }
+
     pub fn search_matches(&self) -> &[SearchMatch] {
         self.search
             .as_ref()
@@ -2444,7 +2464,8 @@ impl TerminalView {
         self.copy_mode.map(|mode| mode.cursor())
     }
 
-    /// The label that tells that the pane is in copy mode, and how it
+    /// The row at the bottom of a pane in copy mode: the keys it takes,
+    /// and the label that tells that the pane is in copy mode, and how it
     /// selects.
     fn render_copy_mode_label(&self) -> Option<impl IntoElement + use<>> {
         let mode = self.copy_mode?;
@@ -2455,21 +2476,63 @@ impl TerminalView {
             Some(Shape::Block) => "Copy mode: block",
         };
         let theme = &self.theme.search;
+        let font_size = crate::theme::small_text(theme.font_size);
+        let hint = |keys: &str, name: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .children(crate::design::kbd_group(
+                    keys,
+                    theme.input_background,
+                    theme.border,
+                    theme.secondary_text,
+                    theme.font_size,
+                ))
+                .child(name)
+        };
+        let keys = div()
+            .debug_selector(|| "terminal-copy-mode-keys".into())
+            .flex()
+            .flex_wrap()
+            .min_w_0()
+            .items_center()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .px_2()
+            .py_0p5()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(hsla(theme.background))
+            .border_1()
+            .border_color(hsla(theme.border))
+            .text_size(px(font_size))
+            .text_color(hsla(theme.secondary_text))
+            .children(COPY_MODE_KEYS.iter().map(|(keys, name)| hint(keys, name)));
+        let label = div()
+            .debug_selector(|| "terminal-copy-mode".into())
+            .flex_none()
+            .px_2()
+            .py_0p5()
+            .rounded(px(RADIUS_CONTROL))
+            .bg(hsla(theme.background))
+            .border_1()
+            .border_color(hsla(theme.accent))
+            .text_size(px(theme.font_size))
+            .text_color(hsla(theme.text))
+            .child(label);
         Some(
             div()
-                .debug_selector(|| "terminal-copy-mode".into())
                 .absolute()
+                .left_2()
                 .right_2()
                 .bottom_2()
-                .px_2()
-                .py_0p5()
-                .rounded(px(RADIUS_CONTROL))
-                .bg(hsla(theme.background))
-                .border_1()
-                .border_color(hsla(theme.accent))
+                .flex()
+                .justify_end()
+                .items_end()
+                .gap_2()
                 .font_family(SharedString::from(theme.font_family.clone()))
-                .text_size(px(theme.font_size))
-                .text_color(hsla(theme.text))
+                .child(keys)
                 .child(label),
         )
     }
@@ -2540,18 +2603,20 @@ impl TerminalView {
         } else {
             self.all_rows()
         };
+        let visible_bottom = self.visible_lines().end.saturating_sub(1);
         let target = {
             let Some(search) = &mut self.search else {
                 return;
             };
             search.state.update(query, &rows, 0, scroll_to_current);
-            // In copy mode the search starts from the match nearest above
-            // the cursor.
-            if let (true, Some(mode)) = (scroll_to_current, self.copy_mode) {
-                let cursor = mode.cursor();
-                search
-                    .state
-                    .select_last_at_or_before(cursor.line, cursor.col);
+            // The search starts from the match nearest above the cursor in
+            // copy mode, and from the bottom of the view otherwise.
+            if scroll_to_current {
+                let (line, col) = match self.copy_mode {
+                    Some(mode) => (mode.cursor().line, mode.cursor().col),
+                    None => (visible_bottom, u16::MAX),
+                };
+                search.state.select_last_at_or_before(line, col);
             }
             scroll_to_current
                 .then(|| search.state.current_match().map(|m| m.start_line))
@@ -2576,20 +2641,10 @@ impl TerminalView {
         let search = self.search.as_ref()?;
         let theme = &self.theme.search;
         let label = search.state.status_label();
+        let message = search.state.message();
         let no_match = !search.state.query().is_empty() && search.state.matches().is_empty();
-        let case_sensitive = search.state.case_sensitive();
         let counter_color = if no_match {
             hsla(theme.no_match_text)
-        } else {
-            hsla(theme.secondary_text)
-        };
-        let case_bg = if case_sensitive {
-            hsla(theme.accent)
-        } else {
-            hsla(theme.input_background)
-        };
-        let case_fg = if case_sensitive {
-            hsla(theme.input_background)
         } else {
             hsla(theme.secondary_text)
         };
@@ -2620,101 +2675,131 @@ impl TerminalView {
                 .text_size(px(theme.font_size))
                 .text_color(hsla(theme.text))
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_1()
                 .child(crate::design::top_highlight_bar(theme.background))
-                .child(crate::icons::search(hsla(theme.secondary_text), 13.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(hsla(theme.input_background))
-                        .border_1()
-                        .border_color(hsla(theme.input_border))
-                        .child(search.editor.clone()),
-                )
-                .when(!label.is_empty(), |bar| {
-                    bar.child(
-                        div()
-                            .flex_none()
-                            .px_1()
-                            .text_color(counter_color)
-                            .child(label),
-                    )
-                })
-                .child(
-                    div()
-                        .id("terminal-search-case")
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(RADIUS_CONTROL))
-                        .bg(case_bg)
-                        .text_color(case_fg)
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_search_case(cx);
-                            }),
-                        )
-                        .child("Aa"),
-                )
-                .child(
-                    div()
-                        .id("terminal-search-prev")
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(RADIUS_CONTROL))
-                        .text_color(hsla(theme.secondary_text))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.find_previous(cx);
-                            }),
-                        )
-                        .child("↑"),
-                )
-                .child(
-                    div()
-                        .id("terminal-search-next")
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(RADIUS_CONTROL))
-                        .text_color(hsla(theme.secondary_text))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.find_next(cx);
-                            }),
-                        )
-                        .child("↓"),
-                )
-                .child(
-                    div()
-                        .id("terminal-search-close")
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(RADIUS_CONTROL))
-                        .text_color(hsla(theme.secondary_text))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_search(window, cx);
-                            }),
-                        )
-                        .child("×"),
-                ),
+                .child(self.render_search_row(search, label, counter_color, cx))
+                .when_some(message, |bar, message| {
+                    bar.child(div().px_1().text_color(counter_color).child(message))
+                }),
         )
+    }
+
+    /// The row of the search bar: its field, the counter and the buttons.
+    fn render_search_row(
+        &self,
+        search: &OpenSearchBar,
+        label: String,
+        counter_color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = &self.theme.search;
+        let case_sensitive = search.state.case_sensitive();
+        let case_bg = if case_sensitive {
+            hsla(theme.accent)
+        } else {
+            hsla(theme.input_background)
+        };
+        let case_fg = if case_sensitive {
+            hsla(theme.input_background)
+        } else {
+            hsla(theme.secondary_text)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(crate::icons::search(hsla(theme.secondary_text), 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(hsla(theme.input_background))
+                    .border_1()
+                    .border_color(hsla(theme.input_border))
+                    .child(search.editor.clone()),
+            )
+            .when(!label.is_empty(), |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .text_color(counter_color)
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .id("terminal-search-case")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(case_bg)
+                    .text_color(case_fg)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_search_case(cx);
+                        }),
+                    )
+                    .child("Aa"),
+            )
+            .child(
+                div()
+                    .id("terminal-search-prev")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .text_color(hsla(theme.secondary_text))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.find_previous(cx);
+                        }),
+                    )
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("terminal-search-next")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .text_color(hsla(theme.secondary_text))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.find_next(cx);
+                        }),
+                    )
+                    .child("↓"),
+            )
+            .child(
+                div()
+                    .id("terminal-search-close")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(RADIUS_CONTROL))
+                    .text_color(hsla(theme.secondary_text))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.close_search(window, cx);
+                        }),
+                    )
+                    .child("×"),
+            )
     }
 
     /// Sends input to the program.
