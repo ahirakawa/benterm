@@ -12,13 +12,16 @@ use std::time::{Duration, Instant};
 
 use benterm_agent::WaitReason;
 use benterm_layout::PaneId;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
 use crate::attention::{AttentionEvent, AttentionKind, PROGRAM_SOURCE, agent_name};
+use crate::session_list::STATE_MARK;
 use crate::terminal_view::hsla;
+use crate::work_state::WorkState;
 use crate::{APP_NAME, BentermWindow};
 
 /// How many are shown at once. An older one goes when a newer one would
@@ -40,7 +43,7 @@ pub const COMMAND_NOT_FOUND_EXIT_CODE: i32 = 127;
 /// output shown in a startup failure notification.
 pub const FAILURE_OUTPUT_LINES: usize = 5;
 
-/// What happened, which gives the notification the color of its dot.
+/// What happened, which gives the notification its mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Done,
@@ -390,6 +393,7 @@ impl BentermWindow {
     fn toast_of(&self, event: &AttentionEvent, cx: &App) -> Toast {
         let (kind, agent, title, body) = match &event.kind {
             AttentionKind::Done { agent } => (ToastKind::Done, *agent, "Finished".into(), None),
+            AttentionKind::Failed { agent } => (ToastKind::Error, *agent, "Error".into(), None),
             AttentionKind::Waiting { agent, reason } => {
                 let title = match reason {
                     WaitReason::Permission | WaitReason::Trust => "Asks for permission",
@@ -467,12 +471,24 @@ impl BentermWindow {
             .into_iter()
             .enumerate()
             .map(|(index, toast)| {
-                let dot = match toast.kind {
-                    ToastKind::Done => theme.done,
-                    ToastKind::Waiting => theme.waiting,
-                    ToastKind::Osc => theme.message,
-                    ToastKind::Error => theme.error,
+                let (state, color) = match toast.kind {
+                    ToastKind::Done => (Some(WorkState::AwaitingReview), theme.done),
+                    ToastKind::Waiting => (Some(WorkState::Waiting), theme.waiting),
+                    // What a program asked to say is no state.
+                    ToastKind::Osc => (None, theme.message),
+                    ToastKind::Error => (Some(WorkState::Error), theme.error),
                 };
+                let mark = div()
+                    .flex_none()
+                    .mt(px(theme.font_size * 0.5 - 2.))
+                    .map(|mark| match state {
+                        Some(state) => {
+                            mark.child(crate::icons::state(state, hsla(color), STATE_MARK))
+                        }
+                        None => mark
+                            .p(px(2.))
+                            .child(div().size(px(8.)).rounded_full().bg(hsla(color))),
+                    });
                 let secondary = hsla(theme.secondary_text);
                 let pane = toast.pane;
                 let close = div()
@@ -515,14 +531,7 @@ impl BentermWindow {
                         cx.listener(move |this, _, window, cx| this.open_toast(pane, window, cx)),
                     )
                     .child(crate::design::top_highlight_bar(theme.background))
-                    .child(
-                        div()
-                            .flex_none()
-                            .mt(px(theme.font_size * 0.5))
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(hsla(dot)),
-                    )
+                    .child(mark)
                     .child(
                         div()
                             .flex()
@@ -561,7 +570,7 @@ impl BentermWindow {
                             })),
                     )
                     .child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(
-                        crate::design::with_alpha(dot, if paused { 0.85 } else { 0.45 }),
+                        crate::design::with_alpha(color, if paused { 0.85 } else { 0.45 }),
                     ))
             })
             .collect();

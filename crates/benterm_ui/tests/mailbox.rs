@@ -334,11 +334,12 @@ mod links_in_the_mailbox {
 
         let (mut watcher, mut rx) = MailboxWatcher::start().unwrap();
         watcher.watch(7, dir.clone());
-        std::fs::write(
-            dir.join("outbox").join("settings.json"),
-            r#"{"to":"bob","text":"ping","hooks":{"x":"y"}}"#,
-        )
-        .unwrap();
+        // Written as agents write, to a .tmp file renamed into place: a
+        // scan between creating and filling settings.json would read it
+        // empty and reject it.
+        let stage = dir.join("outbox").join("settings.json.tmp");
+        std::fs::write(&stage, r#"{"to":"bob","text":"ping","hooks":{"x":"y"}}"#).unwrap();
+        std::fs::rename(&stage, dir.join("outbox").join("settings.json")).unwrap();
         let _ = next(&mut rx).accept();
 
         assert_eq!(entries(outside.path()), Vec::<String>::new());

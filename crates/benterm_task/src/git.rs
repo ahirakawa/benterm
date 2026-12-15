@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::TaskError;
 use crate::diff::{DIFF_OUTPUT_LIMIT, NEW_FILES_COUNT_LIMIT, NEW_FILES_TOTAL_LIMIT};
 use crate::store::Task;
+use crate::{TaskError, TaskErrorKind};
 
 /// How long a git command is allowed to run before it is stopped.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,6 +173,16 @@ pub struct Source {
     pub commit: String,
 }
 
+/// What git does with a file of a checkout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InGit {
+    /// It is in the index, so a commit can have it already.
+    Tracked,
+    /// It is not in the index, and `git add` would put it there.
+    NotIgnored,
+    Ignored,
+}
+
 /// What removing a task's worktree and branch would lose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtRisk {
@@ -287,6 +297,30 @@ impl Git {
             Ok(output.stdout)
         } else {
             Err(TaskError::new(said(&output)))
+        }
+    }
+
+    /// What git does with the file at `file`, a path under the top
+    /// directory `checkout`. The file need not be there.
+    pub fn in_git(&self, checkout: &Path, file: &Path) -> Result<InGit, TaskError> {
+        // Taken as a name and not as a pattern.
+        let literal = OsStr::new("--literal-pathspecs");
+        let listed = args(["ls-files", "-z", "--"]);
+        let listed = [&[literal], listed.as_slice(), &[file.as_os_str()]].concat();
+        let output = self.run(checkout, &listed)?;
+        if !output.status.success() {
+            return Err(TaskError::new(said(&output)));
+        }
+        if !output.stdout.is_empty() {
+            return Ok(InGit::Tracked);
+        }
+        let ignored = args(["check-ignore", "--quiet", "--"]);
+        let ignored = [ignored.as_slice(), &[file.as_os_str()]].concat();
+        let output = self.run(checkout, &ignored)?;
+        match output.status.code() {
+            Some(0) => Ok(InGit::Ignored),
+            Some(1) => Ok(InGit::NotIgnored),
+            _ => Err(TaskError::new(said(&output))),
         }
     }
 
@@ -676,10 +710,13 @@ impl Git {
                 if error.is_timed_out() || error.is_too_large() {
                     return error;
                 }
-                TaskError::new(format!(
-                    "{} is not in the checkout of a git repository",
-                    directory.display()
-                ))
+                TaskError::of_kind(
+                    TaskErrorKind::NotARepository,
+                    format!(
+                        "{} is not in the checkout of a git repository",
+                        directory.display()
+                    ),
+                )
             })?;
         // git names the checkout by the path without links.
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -757,17 +794,19 @@ impl Git {
         // `refs/heads/HEAD` is a ref git can make and nothing can use.
         let word = !branch.is_empty() && !branch.starts_with('-') && branch != "HEAD";
         if !word || !self.holds(repository, &args(["check-ref-format", &name]))? {
-            return Err(TaskError::new(format!(
-                "{branch:?} cannot be the name of a branch"
-            )));
+            return Err(TaskError::of_kind(
+                TaskErrorKind::BadBranchName,
+                format!("{branch:?} cannot be the name of a branch"),
+            ));
         }
         if self.holds(
             repository,
             &args(["show-ref", "--verify", "--quiet", &name]),
         )? {
-            return Err(TaskError::new(format!(
-                "the branch {branch} already exists"
-            )));
+            return Err(TaskError::of_kind(
+                TaskErrorKind::BranchExists,
+                format!("the branch {branch} already exists"),
+            ));
         }
         let not_made = |path: &Path, error: std::io::Error| {
             TaskError::new(format!(
@@ -786,9 +825,10 @@ impl Git {
         private_dirs(false)
             .create(path)
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    TaskError::new(format!("{} already exists", path.display()))
-                }
+                std::io::ErrorKind::AlreadyExists => TaskError::of_kind(
+                    TaskErrorKind::WorktreeExists,
+                    format!("{} already exists", path.display()),
+                ),
                 _ => not_made(path, error),
             })?;
         let add = [

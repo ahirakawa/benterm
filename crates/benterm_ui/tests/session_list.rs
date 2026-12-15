@@ -686,7 +686,7 @@ fn open_done_in_order_of_attention(
             .unwrap()
             .pane;
         benterm.hook(pane, "codex", "Stop");
-        benterm.wait_for_state_of(pane, SessionState::Done);
+        benterm.wait_for_state_of(pane, SessionState::AwaitingReview);
         agents.push(pane);
     }
     benterm
@@ -853,6 +853,31 @@ fn the_row_of_an_agent_shows_the_status_of_its_last_report(cx: &mut TestAppConte
     assert!(benterm.drawn("session-report-0"));
 }
 
+/// The status of the last report is on the second line of the row, with
+/// the state, so that the name on the first line keeps its room.
+#[gpui::test]
+fn the_status_of_a_report_is_on_the_second_line_of_the_row(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let parent = benterm.focused();
+    let child = benterm.spawn_behind("w1", parent);
+    let from = ApiPaneId::new(child.get());
+    benterm
+        .call(ReportToParent {
+            from,
+            text: "cannot build".into(),
+            status: Some(ReportStatus::Issues),
+        })
+        .unwrap();
+    assert!(benterm.drawn("session-report-0"));
+
+    let title = benterm.cx.debug_bounds("session-title-0").unwrap();
+    let report = benterm.cx.debug_bounds("session-report-0").unwrap();
+    assert!(
+        report.top() >= title.bottom(),
+        "the status {report:?} is under the name {title:?}"
+    );
+}
+
 /// A made-up program that is no agent tells with OSC 7501 that it
 /// cannot go on without an answer, and no hook tells anything.
 #[gpui::test]
@@ -906,6 +931,64 @@ fn a_waiting_row_shows_its_osc_7501_msg_and_drops_it_when_working(cx: &mut TestA
     });
     assert_eq!(benterm.rows()[0].msg, None);
     assert!(!benterm.drawn("session-msg-0"));
+}
+
+/// What a permission allows is cut to one line in its row, and the row
+/// shows all of it once the user chooses the row, so that it is read
+/// before Allow is pressed.
+#[gpui::test]
+fn a_chosen_row_that_asks_permission_shows_all_of_what_it_allows(cx: &mut TestAppContext) {
+    // "Allow Bash: cargo test --workspace --no-fail-fast -- --test-threads 1
+    // && cargo clippy --all-targets" in base64.
+    let mut benterm = open_program(
+        cx,
+        "deploy",
+        r"stty raw -echo; printf '\033]7501;state=blocked:kind=permission:msg=QWxsb3cgQmFzaDogY2FyZ28gdGVzdCAtLXdvcmtzcGFjZSAtLW5vLWZhaWwtZmFzdCAtLSAtLXRlc3QtdGhyZWFkcyAxICYmIGNhcmdvIGNsaXBweSAtLWFsbC10YXJnZXRz\033\\'; sleep 30",
+    );
+    let pane = benterm.focused();
+    benterm.wait_until("the waiting row with msg", |benterm| {
+        benterm.rows().len() == 1 && benterm.rows()[0].msg.is_some()
+    });
+    benterm.draw();
+    let one_line = benterm
+        .cx
+        .debug_bounds("session-msg-0")
+        .unwrap()
+        .size
+        .height;
+    assert!(!benterm.drawn("session-allow-hint-0"));
+
+    // From the workspace to the row of the agent.
+    benterm.cx.simulate_keystrokes("cmd-shift-s down");
+    assert_eq!(
+        benterm.root(|root, _| root.session_at_sidebar_cursor()),
+        Some(pane)
+    );
+
+    benterm.draw();
+    let whole = benterm
+        .cx
+        .debug_bounds("session-msg-0")
+        .unwrap()
+        .size
+        .height;
+    assert!(
+        whole > one_line * 1.5,
+        "the text takes more than one line: {whole:?} against {one_line:?}"
+    );
+}
+
+/// A permission whose agent did not tell what it allows has a line that
+/// says to look in the terminal.
+#[gpui::test]
+fn a_permission_without_its_text_says_to_look_in_the_terminal(cx: &mut TestAppContext) {
+    let mut benterm = open_asking(cx, "claude", CLAUDE_PERMISSION);
+    let agent = benterm.focused();
+    benterm.wait_for_state(agent, SessionState::Waiting(WaitReason::Permission));
+
+    assert_eq!(benterm.rows()[0].msg, None);
+    assert!(benterm.drawn("session-allow-hint-0"));
+    assert!(benterm.drawn("session-allow-0"));
 }
 
 /// A made-up program tells with OSC 7501 how far its work is, and how
@@ -1228,7 +1311,7 @@ fn a_turn_that_ended_out_of_view_is_done_until_its_pane_is_looked_at(cx: &mut Te
     benterm.hook(agent, "claude", "Stop");
 
     benterm.wait_until("the turn to end", |benterm| {
-        benterm.states() == vec![(agent, SessionState::Done)]
+        benterm.states() == vec![(agent, SessionState::AwaitingReview)]
     });
     benterm.click("session-0");
     assert_eq!(benterm.states(), vec![(agent, SessionState::Idle)]);
@@ -1327,7 +1410,8 @@ fn an_agent_behind_the_window_that_is_done_marks_its_row_and_nothing_else(cx: &m
     benterm.hook(w1, "claude", "Stop");
 
     benterm.wait_until("the mark", |benterm| benterm.marked_rows() == vec![w1]);
-    assert!(benterm.drawn("session-attention-0"));
+    assert!(benterm.drawn("session-state-0:Awaiting review"));
+    assert!(!benterm.drawn("session-attention-0"));
     assert!(!benterm.tab_or_workspace_marked());
 }
 
@@ -1349,7 +1433,7 @@ fn the_mark_of_an_agent_behind_the_window_goes_when_its_tab_is_looked_at(cx: &mu
 
     assert_eq!(benterm.focused(), w1);
     assert_eq!(benterm.marked_rows(), Vec::<PaneId>::new());
-    assert!(!benterm.drawn("session-attention-0"));
+    assert!(!benterm.drawn("session-state-0:Awaiting review"));
     assert!(!benterm.tab_or_workspace_marked());
 }
 
@@ -1367,7 +1451,8 @@ fn an_agent_in_a_pane_has_its_row_and_its_tab_marked_and_unmarked_together(
     benterm.wait_until("the marks", |benterm| benterm.marked_rows() == vec![agent]);
     let tab = benterm.root(|root, cx| root.tabs().read(cx).tabs()[0]);
     assert!(benterm.root(|root, cx| root.tabs().read(cx).tab_needs_attention(tab, cx)));
-    assert!(benterm.drawn("session-attention-0"));
+    assert!(benterm.drawn("session-state-0:Awaiting review"));
+    assert!(!benterm.drawn("session-attention-0"));
 
     benterm.click("session-0");
 
@@ -1682,4 +1767,18 @@ fn the_cursor_of_the_sidebar_shows_the_field_of_its_row_and_tab_goes_into_it(
     assert_eq!(benterm.given(agent), "6e6578740d");
     assert!(!benterm.drawn("session-reply-0"));
     assert!(benterm.pane_has_keyboard());
+}
+
+/// Without an agent the list says what its rows would be, and the line
+/// goes once an agent is there.
+#[gpui::test]
+fn the_list_without_an_agent_says_what_comes_there(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    assert!(benterm.drawn("session-list-empty"));
+
+    let claude = benterm.focused();
+    benterm.hook(claude, "claude", "UserPromptSubmit");
+    benterm.wait_until("the row", |benterm| benterm.rows().len() == 1);
+
+    assert!(!benterm.drawn("session-list-empty"));
 }

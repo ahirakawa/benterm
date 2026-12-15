@@ -12,8 +12,9 @@ use std::time::{Duration, SystemTime};
 use benterm_github::{Epic, Github, IssueState, PullRequestState, Repository, RepositoryIssues};
 use benterm_layout::WorkspaceId;
 use benterm_task::{
-    LocalIssue, LocalIssueChange, LocalIssueState, LocalIssuesChanged, LocalIssuesError,
-    NewLocalIssue,
+    Git, InGit, IssueOrigin, IssueSource, LOCAL_ISSUES_DIRECTORY, LOCAL_ISSUES_FILE, LocalIssue,
+    LocalIssueChange, LocalIssueState, LocalIssuesChanged, LocalIssuesError, Mark, MarkStore,
+    MarkedIssue, NewLocalIssue, Task as BentermTask, TaskError,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -26,19 +27,26 @@ use gpui::{
 
 use crate::graph::clock;
 use crate::issue_graph::{
-    IssueGraphLayout, IssueGraphModel, IssueGraphScope, IssueNode, IssueNodeStatus, IssueReadError,
-    NavDirection, build_model, build_repository_model, layout_graph, move_selection,
+    IssueAction, IssueGraphLayout, IssueGraphModel, IssueGraphScope, IssueGroup, IssueNode,
+    IssueNodeStatus, IssueReadError, NavDirection, build_model, build_repository_model,
+    epic_progress, epics, issue_note, layout_graph, list_rows, move_selection, next_action,
     parse_epic_number, read_error_guidance,
 };
-use crate::local_issue_form::{IssueFormEvent, IssueFormKind, LocalIssueForm};
+use crate::local_issue_form::{IssueDraft, IssueFormEvent, IssueFormKind, LocalIssueForm};
+use crate::local_issue_marks::{
+    LEFT_OUT, LocalIssueMarkForm, MarkFormEvent, MarksToConfirm, NOT_LISTED, had_tasks,
+    line_to_list, names, part_name, short_name, shown_whole,
+};
 use crate::local_issues::{
     local_epic, local_repository_issues, local_root, repository_label, same_repository,
 };
 use crate::name_editor::{NameEditor, NameEditorEvent};
+use crate::session_list::STATE_MARK;
 use crate::tasks::IssueAgentState;
 use crate::terminal_view::hsla;
 use crate::theme::{BoardTheme, CommandPaletteTheme, MenuTheme};
 use crate::tooltip::Tooltip;
+use crate::work_state::WorkState;
 
 actions!(
     issues,
@@ -61,6 +69,8 @@ actions!(
         NewChildOnGraph,
         EditLocalIssue,
         ToggleLocalIssueState,
+        /// Moves the keyboard to the marks of the selected local issue.
+        FocusIssueMarks,
         SelectLeftNode,
         SelectRightNode,
         SelectUpNode,
@@ -83,9 +93,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 pub const KEY_CONTEXT: &str = "IssueGraphView";
 
-/// Compact node dimensions and spacing so issue numbers stay crisp even on wide Epics.
-const NODE_WIDTH: f32 = 104.;
-const NODE_HEIGHT: f32 = 40.;
+/// A node is wide enough for the start of its title, and high enough
+/// for its state under it.
+const NODE_WIDTH: f32 = 180.;
+const NODE_HEIGHT: f32 = 52.;
 const GAP_X: f32 = 24.;
 const GAP_Y: f32 = 56.;
 const MARGIN: f32 = 36.;
@@ -100,10 +111,15 @@ const MIN_SCALE: f32 = 0.6;
 const MAX_SCALE: f32 = 2.0;
 const ZOOM_STEP: f32 = 1.2;
 const STATUSBAR_HEIGHT: f32 = 24.;
+/// A window narrower than this has the list or the details of an issue,
+/// and not both.
+const NARROW_WINDOW: f32 = 1000.;
 
 /// Prompt overlay dimensions.
 const PROMPT_WIDTH: f32 = 420.;
 const PROMPT_TOP: f32 = 48.;
+/// The space above and below the question whether an issue is marked.
+const MARK_FORM_MARGIN: f32 = 24.;
 
 /// Binds keyboard shortcuts active while the Issues graph view has focus.
 pub fn bind_keys(cx: &mut App) {
@@ -131,6 +147,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("a", NewChildOnGraph, context),
         KeyBinding::new("e", EditLocalIssue, context),
         KeyBinding::new("c", ToggleLocalIssueState, context),
+        KeyBinding::new("m", FocusIssueMarks, context),
     ]);
 }
 
@@ -224,6 +241,8 @@ pub enum IssueGraphEvent {
     OpenLocalIssues,
     TaskRepositoriesChanged,
     OpenUrl(String),
+    /// Asks to open the local issues file in the app the system opens it with.
+    OpenFile(PathBuf),
     ShowTask(WorkspaceId, bool),
     NewTask(crate::task_form::TaskFormValues),
 }
@@ -238,6 +257,9 @@ pub(crate) struct IssueTaskDetails {
 #[derive(Clone)]
 enum DetailAction {
     Select(u64),
+    /// Goes from the details back to the list, in a narrow window.
+    BackToList,
+    OpenFile(PathBuf),
     OpenUrl(String),
     ShowTask(WorkspaceId, bool),
     NewTask(u64),
@@ -252,12 +274,44 @@ enum DetailAction {
         blocker: u64,
     },
     Delete(u64),
+    /// The rest change the marks of a local issue, which are not in its
+    /// file.
+    ToggleMark(u64, Mark),
+    /// Asks to confirm the marks an issue had before it changed.
+    MarkAgain(u64),
+    ClearMarks(u64),
 }
 
 /// The form for a local issue, while it is open over the graph.
 struct OpenIssueForm {
     view: Entity<LocalIssueForm>,
     _subscription: Subscription,
+}
+
+/// The form a draft is of: what it is for, and where its issues are. The
+/// repository is known once they were read, and is the same from another
+/// directory in it.
+#[derive(Clone)]
+struct DraftOf {
+    kind: IssueFormKind,
+    place: PathBuf,
+    repository: Option<Repository>,
+}
+
+impl DraftOf {
+    fn is(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && (self.place == other.place
+                || (self.repository.is_some() && self.repository == other.repository))
+    }
+}
+
+/// The question whether a local issue is marked, while it is open over
+/// the graph.
+struct OpenMarkForm {
+    view: Entity<LocalIssueMarkForm>,
+    _subscription: Subscription,
+    _in_git: Task<()>,
 }
 
 /// Target issues being viewed: either a specific Epic or all issues in a repository.
@@ -342,7 +396,18 @@ pub struct IssueGraphView {
     utc_offset: i64,
     shown: bool,
     hide_done: bool,
+    /// Whether the list is shown, and not the graph.
+    list: bool,
+    /// The Epic whose children alone the list shows.
+    epic_filter: Option<u64>,
+    /// Whether the window was too narrow, when last drawn, for the
+    /// details beside the list.
+    narrow: bool,
+    /// Whether the details are in place of the list, in a narrow window.
+    detail_open: bool,
     selected: Option<u64>,
+    /// The issue to select once the target has been read.
+    select_once_read: Option<u64>,
     /// `None` means fit-to-view; `Some(scale)` is a fixed scale.
     zoom: Option<f32>,
     /// Canvas pan offset in pixels from the default centered position.
@@ -354,6 +419,22 @@ pub struct IssueGraphView {
     /// How the form for a local issue is drawn.
     form_theme: Option<CommandPaletteTheme>,
     form: Option<OpenIssueForm>,
+    /// What was written in the forms that were closed without saving.
+    drafts: Vec<(DraftOf, IssueDraft)>,
+    /// Where the marks of the local issues are kept, outside of their
+    /// repositories.
+    mark_store: Arc<MarkStore>,
+    /// The marked issues of the repository shown, or why the marks could
+    /// not be read.
+    marked: Result<Vec<MarkedIssue>, TaskError>,
+    mark_form: Option<OpenMarkForm>,
+    /// The main checkouts of the repositories of `[auto_issues]`.
+    auto_repositories: Vec<PathBuf>,
+    /// The first of the buttons for the marks.
+    marks_focus: FocusHandle,
+    /// Every task, closed ones too: an issue that had one is not taken
+    /// up again.
+    tasks: Vec<BentermTask>,
     /// Why a change to the local issues was not made.
     notice: Option<String>,
     focus: FocusHandle,
@@ -382,7 +463,12 @@ impl IssueGraphView {
             utc_offset: utc_offset(),
             shown: false,
             hide_done: false,
+            list: true,
+            epic_filter: None,
+            narrow: false,
+            detail_open: false,
             selected: None,
+            select_once_read: None,
             zoom: None,
             pan: (0., 0.),
             drag_anchor: None,
@@ -390,6 +476,13 @@ impl IssueGraphView {
             theme,
             form_theme: None,
             form: None,
+            drafts: Vec::new(),
+            mark_store: Arc::default(),
+            marked: Ok(Vec::new()),
+            mark_form: None,
+            auto_repositories: Vec::new(),
+            marks_focus: cx.focus_handle().tab_stop(true).tab_index(0),
+            tasks: Vec::new(),
             notice: None,
             focus: cx.focus_handle(),
             _poll: None,
@@ -422,6 +515,33 @@ impl IssueGraphView {
         self.form_theme = Some(theme);
     }
 
+    pub(crate) fn set_mark_store(&mut self, store: Arc<MarkStore>) {
+        self.mark_store = store;
+    }
+
+    /// Takes the main checkouts of the repositories of `[auto_issues]`,
+    /// whose issues can be marked.
+    pub(crate) fn set_auto_repositories(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.auto_repositories != roots {
+            self.auto_repositories = roots;
+            cx.notify();
+        }
+    }
+
+    /// Whether the local issues shown are of a repository of
+    /// `[auto_issues]`.
+    fn listed(&self) -> bool {
+        let root = self.resolved_repo.as_ref().and_then(local_root);
+        root.is_some_and(|root| self.auto_repositories.iter().any(|listed| listed == root))
+    }
+
+    pub(crate) fn set_tasks(&mut self, tasks: Vec<BentermTask>, cx: &mut Context<Self>) {
+        if self.tasks != tasks {
+            self.tasks = tasks;
+            cx.notify();
+        }
+    }
+
     /// Whether the issues shown can be changed from here: those of a
     /// local file of a repository, and never those of GitHub.
     pub fn can_edit(&self) -> bool {
@@ -447,6 +567,204 @@ impl IssueGraphView {
             .local_issue(self.resolved_repo.as_ref()?, number)
     }
 
+    /// The question whether a local issue is marked, while it is open.
+    pub fn mark_form(&self) -> Option<Entity<LocalIssueMarkForm>> {
+        self.mark_form.as_ref().map(|form| form.view.clone())
+    }
+
+    /// The marks of the local issue `number` as they were confirmed,
+    /// also when they no longer hold.
+    fn marked(&self, number: u64) -> Option<&MarkedIssue> {
+        let marked = self.marked.as_ref().ok()?;
+        marked.iter().find(|marked| marked.issue.number == number)
+    }
+
+    /// The marks that hold for the local issue `number`.
+    pub fn marks(&self, number: u64) -> Vec<Mark> {
+        self.marked(number)
+            .zip(self.local_issue(number))
+            .map(|(marked, issue)| marked.marks_for(&issue).to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The ids of the tasks the local issue `number` has or had.
+    fn tasks_of(&self, number: u64) -> Vec<u64> {
+        let Some(root) = self.resolved_repo.as_ref().and_then(local_root) else {
+            return Vec::new();
+        };
+        let tasks =
+            benterm_task::tasks_for_issue(&self.tasks, IssueSource::Local, number, |repository| {
+                repository == root
+            });
+        let tasks = tasks.open.iter().chain(&tasks.closed);
+        tasks.map(|task| task.id).collect()
+    }
+
+    /// Puts `mark` on the local issue `number` or takes it away. What is
+    /// left is confirmed like a new mark, as an issue without its plan
+    /// or proposal mark may go further than with it.
+    fn toggle_mark(
+        &mut self,
+        number: u64,
+        mark: Mark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.marks(number);
+        let marks: Vec<Mark> = Mark::ALL
+            .into_iter()
+            .filter(|other| before.contains(other) != (*other == mark))
+            .collect();
+        if marks.is_empty() {
+            self.clear_marks(number, window, cx);
+        } else {
+            self.ask_to_mark(number, marks, window, cx);
+        }
+    }
+
+    fn clear_marks(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(issue) = self.local_issue(number) {
+            self.save_marks(issue, Vec::new(), window, cx);
+        }
+    }
+
+    /// Shows all that the local issue `number` says and asks whether it
+    /// is to have `marks`.
+    fn ask_to_mark(
+        &mut self,
+        number: u64,
+        marks: Vec<Mark>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = &self.marked {
+            self.notice = Some(error.to_string());
+            return cx.notify();
+        }
+        if !self.listed() {
+            return;
+        }
+        let (Some(issue), Some(root), Some(theme)) = (
+            self.local_issue(number),
+            self.resolved_repo.as_ref().and_then(local_root),
+            self.form_theme.clone(),
+        ) else {
+            return;
+        };
+        let root = root.to_owned();
+        let blockers = issue
+            .blocked_by
+            .iter()
+            .map(|number| match self.local_issue(*number) {
+                Some(blocker) => {
+                    let state = match blocker.state {
+                        LocalIssueState::Open => "Open",
+                        LocalIssueState::Closed => "Closed",
+                    };
+                    format!("#{number} · {state} {}", shown_whole(&blocker.title))
+                }
+                None => format!("#{number}"),
+            })
+            .collect();
+        let asked = MarksToConfirm {
+            before: self
+                .marked(number)
+                .filter(|marked| !marked.changed(&issue).is_empty())
+                .cloned(),
+            tasks: self.tasks_of(number),
+            issue,
+            marks,
+            blockers,
+        };
+        let warning = self.theme.waiting;
+        let view = cx.new(|cx| LocalIssueMarkForm::new(asked, theme, warning, cx));
+        let events = cx.subscribe_in(&view, window, |this, view, event, window, cx| match event {
+            MarkFormEvent::Confirmed => {
+                // What was shown, whatever the file says by now.
+                let form = view.read(cx);
+                let (issue, marks) = (form.issue().clone(), form.marks().to_vec());
+                this.save_marks(issue, marks, window, cx);
+            }
+            MarkFormEvent::Cancelled => this.close_mark_form(window, cx),
+        });
+        let in_git = cx.background_spawn(async move {
+            let file = Path::new(LOCAL_ISSUES_DIRECTORY).join(LOCAL_ISSUES_FILE);
+            Git::default().in_git(&root, &file)
+        });
+        let form = view.downgrade();
+        let in_git = cx.spawn(async move |_, cx| {
+            let found: Result<InGit, TaskError> = in_git.await;
+            let _ = form.update(cx, |form, cx| {
+                form.set_in_git(found.map_err(|error| error.to_string()), cx)
+            });
+        });
+        let focus = view.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.notice = None;
+        self.mark_form = Some(OpenMarkForm {
+            view,
+            _subscription: events,
+            _in_git: in_git,
+        });
+        cx.notify();
+    }
+
+    fn close_mark_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mark_form.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Writes the marks of `issue`, as the user was shown it, on a
+    /// background thread.
+    fn save_marks(
+        &mut self,
+        issue: LocalIssue,
+        marks: Vec<Mark>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.resolved_repo.clone() else {
+            return;
+        };
+        let Some(root) = local_root(&repository).map(Path::to_owned) else {
+            return;
+        };
+        let store = self.mark_store.clone();
+        let saved = cx.background_spawn(async move {
+            store.set(&root, &issue, &marks)?;
+            store.local_issues(&root)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = saved.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another repository may be shown by now.
+                if this.resolved_repo.as_ref() != Some(&repository) {
+                    return;
+                }
+                match saved {
+                    Ok(marked) => {
+                        this.marked = Ok(marked);
+                        // A read that began before would put the old marks back.
+                        this._fetch = None;
+                        this.loading = false;
+                        this.notice = None;
+                        this.close_mark_form(window, cx);
+                    }
+                    Err(error) => match &this.mark_form {
+                        Some(form) => form
+                            .view
+                            .update(cx, |form, cx| form.failed(error.to_string(), cx)),
+                        None => this.notice = Some(error.to_string()),
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens the form for a new local issue: a child of the selected
     /// issue when `child`, and an issue of no other otherwise.
     pub fn open_new_issue_form(
@@ -461,7 +779,8 @@ impl IssueGraphView {
         match self.selected.filter(|_| self.model.is_some()) {
             Some(parent) => self.open_issue_form(IssueFormKind::NewChild(parent), window, cx),
             None if self.can_edit() => {
-                self.notice = Some("子 Issue を追加する Issue を選択してください。".to_owned());
+                self.notice =
+                    Some("子 Issue を作るには、先に親にする Issue を選んでください。".to_owned());
                 cx.notify();
             }
             None => {}
@@ -504,7 +823,11 @@ impl IssueGraphView {
                 }
             }
         };
-        let view = cx.new(|cx| LocalIssueForm::new(kind, &issue, theme, cx));
+        let draft = self.draft_of(kind).and_then(|of| {
+            let at = self.drafts.iter().position(|(other, _)| other.is(&of))?;
+            Some(self.drafts.remove(at).1)
+        });
+        let view = cx.new(|cx| LocalIssueForm::new(kind, &issue, draft, theme, cx));
         let events = cx.subscribe_in(
             &view,
             window,
@@ -520,7 +843,7 @@ impl IssueGraphView {
                     this.change(change, window, cx);
                 }
                 IssueFormEvent::Cancelled => {
-                    this.form = None;
+                    this.close_form(Some(window), cx);
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }
@@ -536,6 +859,34 @@ impl IssueGraphView {
         cx.notify();
     }
 
+    /// Which draft the form for `kind` has on the issues shown.
+    fn draft_of(&self, kind: IssueFormKind) -> Option<DraftOf> {
+        let place = match self.target.as_ref()? {
+            EpicTarget::Directory { directory, .. }
+            | EpicTarget::RepositoryDirectory { directory } => directory.clone(),
+            EpicTarget::Repository { repository, .. }
+            | EpicTarget::RepositoryAll { repository } => PathBuf::from(&repository.name),
+        };
+        Some(DraftOf {
+            kind,
+            place,
+            repository: self.resolved_repo.clone(),
+        })
+    }
+
+    /// Closes the form and keeps what was written in it. Returns whether
+    /// one was open.
+    fn close_form(&mut self, window: Option<&Window>, cx: &App) -> bool {
+        let Some(form) = self.form.take() else {
+            return false;
+        };
+        let form = form.view.read(cx);
+        if let Some(draft) = self.draft_of(form.kind()).zip(form.draft(window, cx)) {
+            self.drafts.push(draft);
+        }
+        true
+    }
+
     /// Makes a change to the local issues file on a background thread,
     /// and puts the issues as they are afterwards on the graph without
     /// waiting for the file to be read again.
@@ -549,6 +900,12 @@ impl IssueGraphView {
         let reader = self.reader.clone();
         let cached = self.resolved_repo.clone();
         let creates = matches!(change, LocalIssueChange::Create(_));
+        // What the form that asks holds is no draft once it is saved,
+        // even if the form is closed by then.
+        let sent = self.form.as_ref().and_then(|form| {
+            let form = form.view.read(cx);
+            self.draft_of(form.kind()).zip(form.draft(None, cx))
+        });
         let changed = cx.background_spawn(async move {
             let repository = match (cached, target) {
                 (Some(repository), _) => repository,
@@ -571,7 +928,12 @@ impl IssueGraphView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match changed {
                     Ok((repository, changed)) => {
-                        this.take_changed(repository, changed, creates, window, cx)
+                        this.take_changed(repository, changed, creates, window, cx);
+                        if let Some((of, sent)) = sent {
+                            this.drafts.retain(|(other, draft)| {
+                                !(other.is(&of) && draft.says_the_same(&sent))
+                            });
+                        }
                     }
                     Err(error) => {
                         let (why, _) = read_error_guidance(&error);
@@ -647,7 +1009,7 @@ impl IssueGraphView {
         if created && self.layout().spot(number).is_some() {
             self.selected = Some(number);
         }
-        if self.form.take().is_some() {
+        if self.close_form(Some(window), cx) {
             window.focus(&self.focus, cx);
         }
     }
@@ -665,8 +1027,8 @@ impl IssueGraphView {
             PromptLevel::Warning,
             &format!("Issue #{number} を削除しますか？"),
             Some(&format!(
-                "「{title}」をローカルの Issue ファイルから消します。この Issue を親や依存に\
-                 指定している Issue からは、その指定を外します。番号 #{number} は再利用しません。"
+                "「{title}」をローカルの Issue ファイルから消します。ほかの Issue が親や\
+                 「先に終える Issue」に指定しているときは、その指定を外します。番号 #{number} は再利用しません。"
             )),
             &[
                 PromptButton::new("削除"),
@@ -732,8 +1094,10 @@ impl IssueGraphView {
 
     /// Points the view at a new target (Epic or repository). Fetches immediately if currently shown.
     pub fn open_target(&mut self, target: EpicTarget, cx: &mut Context<Self>) {
+        self.close_form(None, cx);
         self.target = Some(target);
-        self.form = None;
+        self.mark_form = None;
+        self.marked = Ok(Vec::new());
         self.notice = None;
         self.resolved_repo = None;
         self._match_tasks = None;
@@ -744,6 +1108,7 @@ impl IssueGraphView {
         self.model = None;
         self.last_fetched_ms = None;
         self.selected = None;
+        self.select_once_read = None;
         self.error = None;
         self.zoom = None;
         self.pan = (0., 0.);
@@ -908,16 +1273,46 @@ impl IssueGraphView {
         });
         if let Some(model) = &mut self.model {
             for node in &mut model.nodes {
-                if node.status == IssueNodeStatus::Todo
-                    && self.task_details.contains_key(&node.number)
+                if matches!(
+                    node.status,
+                    IssueNodeStatus::Ready | IssueNodeStatus::NotReady
+                ) && self.task_details.contains_key(&node.number)
                 {
-                    node.status = IssueNodeStatus::Assigned;
-                    model.summary.todo -= 1;
-                    model.summary.assigned += 1;
+                    model.summary.uncount(node.status);
+                    node.status = IssueNodeStatus::NoAgent;
+                    model.summary.no_agent += 1;
                 }
             }
         }
+        let filter_there = self
+            .epic_filter
+            .is_some_and(|epic| self.model.as_ref().is_some_and(|m| m.node(epic).is_some()));
+        if !filter_there {
+            self.epic_filter = None;
+        }
         self.keep_selection_valid();
+    }
+
+    /// Selects the issue `number` once the target has been read. Another
+    /// target opened before that forgets it.
+    pub(crate) fn select_once_read(&mut self, number: u64) {
+        self.select_once_read = Some(number);
+    }
+
+    /// Selects the issue asked for, also a closed one while those are
+    /// hidden. One that is gone selects nothing.
+    fn select_wanted(&mut self) {
+        let Some(number) = self.select_once_read.take() else {
+            return;
+        };
+        let there = self
+            .model
+            .as_ref()
+            .is_some_and(|m| m.node(number).is_some());
+        self.selected = there.then_some(number);
+        if there && self.layout().spot(number).is_none() {
+            self.hide_done = false;
+        }
     }
 
     fn keep_selection_valid(&mut self) {
@@ -952,6 +1347,7 @@ impl IssueGraphView {
             return;
         };
         let reader = self.reader.clone();
+        let mark_store = self.mark_store.clone();
         let cached_repo = self.resolved_repo.clone();
         self.loading = true;
         cx.notify();
@@ -989,7 +1385,11 @@ impl IssueGraphView {
                     (repo, LoadedIssues::Repository(issues))
                 }
             };
-            Ok::<_, IssueReadError>((repo, loaded))
+            let marked = match local_root(&repo) {
+                Some(root) => mark_store.local_issues(root),
+                None => Ok(Vec::new()),
+            };
+            Ok::<_, IssueReadError>((repo, loaded, marked))
         });
 
         self._fetch = Some(cx.spawn(async move |this, cx| {
@@ -1000,13 +1400,15 @@ impl IssueGraphView {
                 }
                 this.loading = false;
                 match result {
-                    Ok((repo, loaded)) => {
+                    Ok((repo, loaded, marked)) => {
+                        this.marked = marked;
                         this.resolved_repo = Some(repo);
                         this.refresh_matching_task_repositories(cx);
                         this.loaded = Some(loaded);
                         this.error = None;
                         this.last_fetched_ms = Some(now_ms());
                         this.rebuild_model();
+                        this.select_wanted();
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -1048,6 +1450,25 @@ impl IssueGraphView {
     }
 
     fn navigate(&mut self, direction: NavDirection, cx: &mut Context<Self>) {
+        if self.list {
+            match direction {
+                NavDirection::Up => self.navigate_rows(false, cx),
+                NavDirection::Down => self.navigate_rows(true, cx),
+                // In a narrow window, the details take the place of the
+                // list and give it back.
+                NavDirection::Right => {
+                    if self.narrow && self.selected.is_some() {
+                        self.detail_open = true;
+                        cx.notify();
+                    }
+                }
+                NavDirection::Left => {
+                    self.detail_open = false;
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let layout = self.layout();
         if let Some(next) = move_selection(&layout, self.selected, direction) {
             self.selected = Some(next);
@@ -1230,7 +1651,10 @@ impl IssueGraphView {
     ) -> AnyElement {
         let theme = &self.theme;
         let number = node.number;
-        let color = hsla(node.status.color(theme));
+        let color = hsla(node_color(node, theme));
+        let label = node_label(node);
+        let title = one_line(&node.title);
+        let title_selector = format!("issue-node-title-{number}:{title}");
         let selected = self.selected == Some(number);
         let nw = NODE_WIDTH * scale;
         let nh = NODE_HEIGHT * scale;
@@ -1239,43 +1663,31 @@ impl IssueGraphView {
         let tooltip_label = format!("#{number} · {} — {}", node.status.label(), node.title);
         let tooltip_theme = self.tooltip_theme();
 
-        let status_dot = match node.status {
-            IssueNodeStatus::Working => {
-                let dot = div()
-                    .flex_none()
-                    .mr(px((8. * scale).max(5.)))
-                    .size(px((8. * scale).max(6.)))
-                    .rounded_full()
-                    .bg(color);
-                if self.shown {
-                    let anim_id = SharedString::from(format!("issue-pulse-{number}"));
-                    Some(
-                        dot.with_animation(
-                            ElementId::Name(anim_id),
-                            Animation::new(PULSE).repeat(),
-                            |el, delta| {
-                                // Smooth pulse between 1.0 and 0.3 matching mock keyframes.
-                                let wave = 0.5 + 0.5 * (TAU * delta).cos();
-                                el.opacity(0.3 + 0.7 * wave)
-                            },
-                        )
-                        .into_any_element(),
-                    )
-                } else {
-                    Some(dot.into_any_element())
-                }
+        let status_mark = node.status.work().map(|state| {
+            let mark = div()
+                .debug_selector(move || format!("issue-state-{number}:{}", state.label()))
+                .flex_none()
+                .mr(px((8. * scale).max(5.)))
+                .child(crate::icons::state(
+                    state,
+                    color,
+                    (STATE_MARK * scale).max(9.),
+                ));
+            if state != WorkState::Working || !self.shown {
+                return mark.into_any_element();
             }
-            IssueNodeStatus::Waiting => Some(
-                div()
-                    .flex_none()
-                    .mr(px((8. * scale).max(5.)))
-                    .size(px((8. * scale).max(6.)))
-                    .rounded_full()
-                    .bg(color)
-                    .into_any_element(),
-            ),
-            _ => None,
-        };
+            let anim_id = SharedString::from(format!("issue-pulse-{number}"));
+            mark.with_animation(
+                ElementId::Name(anim_id),
+                Animation::new(PULSE).repeat(),
+                |el, delta| {
+                    // Smooth pulse between 1.0 and 0.3 matching mock keyframes.
+                    let wave = 0.5 + 0.5 * (TAU * delta).cos();
+                    el.opacity(0.3 + 0.7 * wave)
+                },
+            )
+            .into_any_element()
+        });
 
         div()
             .id(ElementId::Name(format!("issue-node-{number}").into()))
@@ -1305,15 +1717,49 @@ impl IssueGraphView {
                     .min_w_0()
                     .px(px((8. * scale).max(4.)))
                     .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_col()
+                    .gap(px((2. * scale).max(1.)))
                     .text_size(px(number_font))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(theme.title_text))
-                    .truncate()
-                    .child(format!("#{number}")),
+                    .child(
+                        div()
+                            .debug_selector(move || title_selector.clone())
+                            .flex()
+                            .gap(px((5. * scale).max(3.)))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(theme.title_text))
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(hsla(theme.title_text))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("issue-node-label-{number}:{label}"))
+                            .text_size(px((number_font * 0.85).max(9.)))
+                            .text_color(color)
+                            .truncate()
+                            .child(label),
+                    ),
             )
-            .children(status_dot)
+            .children(status_mark)
+            // The states without a mark are said in the box's tooltip.
+            .when(node.status.work().is_none() && !node.is_epic, |el| {
+                let label = node.status.label();
+                el.child(
+                    div()
+                        .absolute()
+                        .debug_selector(move || format!("issue-state-{number}:{label}")),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1329,7 +1775,10 @@ impl IssueGraphView {
     fn task_values(&self, number: u64) -> Option<crate::task_form::TaskFormValues> {
         let model = self.model.as_ref()?;
         let node = model.node(number)?;
-        if node.status != IssueNodeStatus::Todo {
+        if !matches!(
+            node.status,
+            IssueNodeStatus::Ready | IssueNodeStatus::NotReady
+        ) {
             return None;
         }
         // A local issue has no URL and is of the repository of its file.
@@ -1349,6 +1798,11 @@ impl IssueGraphView {
                 self.matching_repositories.first()?
             }
         };
+        let source = if local {
+            IssueSource::Local
+        } else {
+            IssueSource::Github
+        };
         Some(crate::task_form::TaskFormValues {
             repository: directory.to_str()?.to_owned(),
             // The title of a local issue is the file's, which the
@@ -1358,14 +1812,17 @@ impl IssueGraphView {
             } else {
                 node.title.clone()
             },
-            branch: benterm_task::default_issue_branch(number),
+            branch: benterm_task::default_issue_branch(source, number),
             role: None,
+            issue: Some(IssueOrigin { source, number }),
             work: self
                 .reader
                 .issue_work(&model.repository, number, &node.title, &node.url),
         })
     }
 
+    /// The ready issue with the least number. An issue with sub-issues is
+    /// no piece of work of its own, so it is left out.
     fn next_issue_to_assign(&self) -> Option<u64> {
         let issues = match self.loaded.as_ref()? {
             LoadedIssues::Epic(epic) => epic.sub_issues.as_slice(),
@@ -1373,6 +1830,7 @@ impl IssueGraphView {
         };
         issues
             .iter()
+            .filter(|issue| !issue.has_sub_issues)
             .filter(|issue| {
                 issue
                     .blocked_by
@@ -1384,7 +1842,9 @@ impl IssueGraphView {
             .min()
     }
 
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The buttons over the graph when `floating`, or at the top of the
+    /// list without those that move the graph.
+    fn toolbar(&self, floating: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = &self.theme;
         let btn = |id: &'static str, label: &'static str, active: bool| {
             div()
@@ -1412,7 +1872,7 @@ impl IssueGraphView {
         };
 
         let next = self.next_issue_to_assign();
-        let label = "未着手から1件をエージェントに渡す";
+        let label = "Ready の Issue を1件、エージェントに渡す";
         let assign = match next {
             Some(number) => self
                 .detail_button(
@@ -1429,9 +1889,9 @@ impl IssueGraphView {
                 .py(px(3.))
                 .text_color(hsla(theme.label_text))
                 .child(if self.target.is_none() {
-                    "タスクを作成するにはローカルのリポジトリからEpicを開いてください"
+                    "タスクを作るには、ローカルのリポジトリから Epic を開いてください"
                 } else {
-                    "依存がすべて完了した未着手Issueがありません"
+                    "Ready の Issue がありません"
                 })
                 .into_any_element(),
         };
@@ -1442,9 +1902,9 @@ impl IssueGraphView {
             .is_some_and(|m| matches!(m.scope, IssueGraphScope::Epic { .. }));
 
         div()
-            .absolute()
-            .left(px(12.))
-            .bottom(px(12.))
+            .when(floating, |el| el.absolute().left(px(12.)).bottom(px(12.)))
+            // Clear of the switch between the list and the graph.
+            .when(!floating, |el| el.p(px(12.)).pr(px(140.)))
             .flex()
             .gap(px(6.))
             .flex_wrap()
@@ -1453,41 +1913,43 @@ impl IssueGraphView {
             .when(self.can_edit(), |el| {
                 el.child(self.detail_button(
                     "issue-graph-new-epic".into(),
-                    "新規 Epic".into(),
+                    "Epic を作る".into(),
                     DetailAction::NewEpic,
                     cx,
                 ))
             })
-            .child(btn("issue-graph-zoom-out", "−", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.zoom_out(cx);
-                }),
-            ))
-            .child(btn("issue-graph-zoom-in", "＋", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.zoom_in(cx);
-                }),
-            ))
-            .child(btn("issue-graph-fit", "全体表示", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.fit_view(cx);
-                }),
-            ))
-            .child(
-                btn("issue-graph-hide-done", "完了を隠す", self.hide_done).on_mouse_down(
+            .when(floating, |el| {
+                el.child(btn("issue-graph-zoom-out", "−", false).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
-                        this.toggle_hide_done(cx);
+                        this.zoom_out(cx);
                     }),
-                ),
-            )
+                ))
+                .child(btn("issue-graph-zoom-in", "＋", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.zoom_in(cx);
+                    }),
+                ))
+                .child(btn("issue-graph-fit", "全体表示", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.fit_view(cx);
+                    }),
+                ))
+                .child(
+                    btn("issue-graph-hide-done", "Hide Done", self.hide_done).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_hide_done(cx);
+                        }),
+                    ),
+                )
+            })
             .when(is_epic_view, |el| {
                 el.child(
                     btn("issue-graph-open-repo", "リポジトリ全体", false).on_mouse_down(
@@ -1512,35 +1974,46 @@ impl IssueGraphView {
 
     fn statusbar(&self) -> impl IntoElement + use<> {
         let theme = &self.theme;
+        let counted = self.model.as_ref().map(|model| {
+            IssueGroup::ALL
+                .into_iter()
+                .map(|group| {
+                    let count = model
+                        .nodes
+                        .iter()
+                        .filter(|node| node.group() == Some(group))
+                        .count();
+                    (group, count)
+                })
+                .filter(|(_, count)| *count > 0)
+                .collect::<Vec<_>>()
+        });
         let left_text = match &self.model {
             Some(model) => {
                 let s = model.summary;
+                let counts = counted
+                    .iter()
+                    .flatten()
+                    .map(|(group, count)| format!(" · {} {count}", group.label()))
+                    .collect::<String>();
                 match &model.scope {
                     IssueGraphScope::Epic { number, title } => format!(
-                        "Epic #{} {} — {} · 子 Issue {} · 完了 {} · 入力待ち {} · 作業中 {} · タスク作成済み {} · 未着手 {}",
+                        "Epic #{} {} — {} · 子 Issue {}{}",
                         number,
                         title,
                         repository_label(&model.repository),
                         s.total_children,
-                        s.done,
-                        s.waiting,
-                        s.working,
-                        s.assigned,
-                        s.todo,
+                        counts,
                     ),
                     IssueGraphScope::Repository => format!(
-                        "{} — Issue {} · 完了 {} · 入力待ち {} · 作業中 {} · タスク作成済み {} · 未着手 {}",
+                        "{} — Issue {}{}",
                         repository_label(&model.repository),
                         s.total_children,
-                        s.done,
-                        s.waiting,
-                        s.working,
-                        s.assigned,
-                        s.todo,
+                        counts,
                     ),
                 }
             }
-            None => "Issue 未読み込み".to_owned(),
+            None => "Issue をまだ読み込んでいません".to_owned(),
         };
         // A local file is read again every few seconds, which is not
         // said each time once there is a graph.
@@ -1568,7 +2041,16 @@ impl IssueGraphView {
             .gap(px(12.))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.label_text))
-            .child(div().truncate().child(left_text))
+            .child(
+                div()
+                    .truncate()
+                    .children(counted.into_iter().flatten().map(|(group, count)| {
+                        div().absolute().debug_selector(move || {
+                            format!("issue-graph-count:{}:{count}", group.label())
+                        })
+                    }))
+                    .child(left_text),
+            )
             .child(div().flex_none().child(right_text))
     }
 
@@ -1577,10 +2059,10 @@ impl IssueGraphView {
         let (reason, hint) = read_error_guidance(error);
         let targeting_epic = self.target.as_ref().is_some_and(EpicTarget::is_epic);
         let heading = match (error, targeting_epic) {
-            (IssueReadError::Github(_), true) => "GitHub から Epic を読み取れませんでした",
-            (IssueReadError::Github(_), false) => "GitHub から Issue を読み取れませんでした",
-            (IssueReadError::Local(_), true) => "ローカルの Epic を読み取れませんでした",
-            (IssueReadError::Local(_), false) => "ローカルの Issue を読み取れませんでした",
+            (IssueReadError::Github(_), true) => "GitHub から Epic を読めませんでした",
+            (IssueReadError::Github(_), false) => "GitHub から Issue を読めませんでした",
+            (IssueReadError::Local(_), true) => "ローカルの Epic を読めませんでした",
+            (IssueReadError::Local(_), false) => "ローカルの Issue を読めませんでした",
         };
         // Without GitHub to read from, the repository may have a local file.
         let offers_local = matches!(
@@ -1588,8 +2070,13 @@ impl IssueGraphView {
             IssueReadError::Github(benterm_github::GithubError::NotGithubRepository(_))
         );
         // The first issue of a repository makes its file.
-        let offers_first =
-            self.can_edit() && matches!(error, IssueReadError::Local(LocalIssuesError::Missing));
+        // A broken file is mended in it.
+        let file = match error {
+            IssueReadError::Local(_) => self
+                .current_directory()
+                .map(|directory| benterm_task::local_issues_path(&directory)),
+            IssueReadError::Github(_) => None,
+        };
         div()
             .id("issue-graph-error")
             .debug_selector(|| "issue-graph-error".into())
@@ -1634,7 +2121,7 @@ impl IssueGraphView {
                                     .border_color(hsla(theme.border))
                                     .text_color(hsla(theme.title_text))
                                     .cursor_pointer()
-                                    .child("再試行")
+                                    .child("もう一度試す")
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| this.fetch_now(cx)),
@@ -1661,14 +2148,14 @@ impl IssueGraphView {
                                         ),
                                 )
                             })
-                            .when(offers_first, |el| {
-                                el.child(self.detail_button(
-                                    "issue-graph-first-epic".into(),
-                                    "最初の Epic を作る".into(),
-                                    DetailAction::NewEpic,
+                            .children(file.map(|file| {
+                                self.detail_button(
+                                    "issue-graph-open-file".into(),
+                                    "ファイルを開く".into(),
+                                    DetailAction::OpenFile(file),
                                     cx,
-                                ))
-                            })
+                                )
+                            }))
                             .when(offers_local, |el| {
                                 el.child(
                                     div()
@@ -1734,7 +2221,7 @@ impl IssueGraphView {
                     .child(
                         div()
                             .text_color(hsla(theme.label_text))
-                            .child("表示する Issue を選択してください。リポジトリ全体の Issue を開くか、Epic 番号を指定できます。"),
+                            .child("表示する Issue を選んでください。リポジトリ全体の Issue を開くか、Epic 番号を指定できます。"),
                     )
                     .child(
                         div()
@@ -1811,6 +2298,12 @@ impl IssueGraphView {
                 }
             }
             DetailAction::OpenUrl(url) => cx.emit(IssueGraphEvent::OpenUrl(url.clone())),
+            DetailAction::OpenFile(path) => cx.emit(IssueGraphEvent::OpenFile(path.clone())),
+            DetailAction::BackToList => {
+                self.detail_open = false;
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
             DetailAction::ShowTask(workspace, diff) => {
                 cx.emit(IssueGraphEvent::ShowTask(*workspace, *diff))
             }
@@ -1846,6 +2339,13 @@ impl IssueGraphView {
                 cx,
             ),
             DetailAction::Delete(number) => self.ask_to_delete(*number, window, cx),
+            DetailAction::ToggleMark(number, mark) => self.toggle_mark(*number, *mark, window, cx),
+            DetailAction::MarkAgain(number) => {
+                if let Some(marks) = self.marked(*number).map(|marked| marked.marks.clone()) {
+                    self.ask_to_mark(*number, marks, window, cx);
+                }
+            }
+            DetailAction::ClearMarks(number) => self.clear_marks(*number, window, cx),
         }
     }
 
@@ -1866,57 +2366,203 @@ impl IssueGraphView {
             .child(
                 div()
                     .flex_none()
-                    .child(self.detail_button(id, "解除".into(), action, cx)),
+                    .child(self.detail_button(id, "外す".into(), action, cx)),
             )
     }
 
-    /// The buttons that change the selected local issue, and what the
-    /// file says of it besides its title.
+    /// The buttons that change the selected local issue.
     fn local_controls(&self, issue: &LocalIssue, cx: &mut Context<Self>) -> gpui::Div {
         let number = issue.number;
         let (toggle, state) = match issue.state {
-            LocalIssueState::Open => ("Closed にする", LocalIssueState::Closed),
-            LocalIssueState::Closed => ("Open に戻す", LocalIssueState::Open),
+            LocalIssueState::Open => ("閉じる", LocalIssueState::Closed),
+            LocalIssueState::Closed => ("開き直す", LocalIssueState::Open),
         };
+        div().flex().flex_col().gap(px(8.)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .child(self.detail_button(
+                    "issue-graph-edit".into(),
+                    "編集".into(),
+                    DetailAction::Edit(number),
+                    cx,
+                ))
+                .child(self.detail_button(
+                    "issue-graph-toggle-state".into(),
+                    toggle.into(),
+                    DetailAction::SetState(number, state),
+                    cx,
+                ))
+                .child(self.detail_button(
+                    "issue-graph-add-child".into(),
+                    "子 Issue を作る".into(),
+                    DetailAction::AddChild(number),
+                    cx,
+                ))
+                .child(self.detail_button(
+                    "issue-graph-delete".into(),
+                    "削除".into(),
+                    DetailAction::Delete(number),
+                    cx,
+                )),
+        )
+    }
+
+    /// What the file says of a local issue besides its title.
+    fn description(&self, issue: &LocalIssue) -> Option<gpui::Div> {
+        let description = issue.description.clone()?;
+        Some(
+            div()
+                .debug_selector(|| "issue-graph-description".into())
+                .child(description),
+        )
+    }
+
+    /// The marks of a local issue, each a button that puts it on or
+    /// takes it away, and why they do not hold.
+    fn mark_controls(&self, issue: &LocalIssue, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = &self.theme;
+        let number = issue.number;
+        let heading = div().child("Benterm に任せるラベル");
+        let section = div().flex().flex_col().gap(px(4.)).child(heading);
+        if let Err(error) = &self.marked {
+            return section.child(
+                div()
+                    .debug_selector(|| "issue-marks-unreadable".into())
+                    .text_color(hsla(theme.error))
+                    .child(format!("ラベルの記録を読めませんでした（{error}）。")),
+            );
+        }
+        let Some(root) = self.resolved_repo.as_ref().and_then(local_root) else {
+            return section;
+        };
+        if !self.listed() {
+            return section.child(self.not_listed(root, number, cx));
+        }
+        let section = section.child(
+            div()
+                .debug_selector(|| "issue-marks-listed".into())
+                .text_color(hsla(theme.label_text))
+                .child("このリポジトリは自動で着手する対象です。"),
+        );
+        let marks = self.marks(number);
+        let mut buttons = div().flex().flex_wrap().gap(px(4.));
+        for mark in Mark::ALL {
+            let name = short_name(mark);
+            let on = marks.contains(&mark);
+            buttons = buttons.child(
+                self.detail_button(
+                    format!("issue-mark-{name}"),
+                    if on {
+                        format!("✓ {name}")
+                    } else {
+                        name.to_owned()
+                    },
+                    DetailAction::ToggleMark(number, mark),
+                    cx,
+                )
+                .when(mark == Mark::ALL[0], |button| {
+                    button.track_focus(&self.marks_focus)
+                })
+                .when(on, |button| {
+                    button
+                        .bg(hsla(theme.range_active_background))
+                        .font_weight(FontWeight::SEMIBOLD)
+                }),
+            );
+        }
+        let changed = self
+            .marked(number)
+            .map(|marked| (marked, marked.changed(issue)))
+            .filter(|(_, changed)| !changed.is_empty());
+        let stale = changed.map(|(marked, changed)| {
+            let changed: Vec<&str> = changed.into_iter().map(part_name).collect();
+            div()
+                .debug_selector(|| "issue-marks-stale".into())
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(div().text_color(hsla(theme.waiting)).child(format!(
+                    "「{}」が変わったので、付けたラベル（{}）は無効です。",
+                    changed.join("」「"),
+                    names(&marked.marks)
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(self.detail_button(
+                            "issue-marks-again".into(),
+                            "確かめて付け直す".into(),
+                            DetailAction::MarkAgain(number),
+                            cx,
+                        ))
+                        .child(self.detail_button(
+                            "issue-marks-clear".into(),
+                            "ラベルを外す".into(),
+                            DetailAction::ClearMarks(number),
+                            cx,
+                        )),
+                )
+        });
+        let tasks = self.tasks_of(number);
+        section
+            .child(buttons)
+            .children(stale)
+            .when(!tasks.is_empty(), |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "issue-marks-had-tasks".into())
+                        .text_color(hsla(theme.waiting))
+                        .child(had_tasks(&tasks)),
+                )
+            })
+    }
+
+    /// How to put the repository at `root` in `[auto_issues]`, in place
+    /// of the buttons of the marks, and a button to take off the marks
+    /// the issue `number` had from before.
+    fn not_listed(&self, root: &Path, number: u64, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = &self.theme;
+        let had = self.marked(number).map(|marked| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.))
+                .text_color(hsla(theme.waiting))
+                .child(format!(
+                    "付いているラベル（{}）は効いていません。",
+                    names(&marked.marks)
+                ))
+                .child(self.detail_button(
+                    "issue-marks-clear".into(),
+                    "ラベルを外す".into(),
+                    DetailAction::ClearMarks(number),
+                    cx,
+                ))
+        });
         div()
+            .debug_selector(|| "issue-marks-not-listed".into())
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .children(issue.description.as_ref().map(|description| {
-                div()
-                    .debug_selector(|| "issue-graph-description".into())
-                    .child(description.clone())
-            }))
+            .gap(px(4.))
+            .child(div().text_color(hsla(theme.label_text)).child(NOT_LISTED))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .child(self.detail_button(
-                        "issue-graph-edit".into(),
-                        "編集".into(),
-                        DetailAction::Edit(number),
-                        cx,
-                    ))
-                    .child(self.detail_button(
-                        "issue-graph-toggle-state".into(),
-                        toggle.into(),
-                        DetailAction::SetState(number, state),
-                        cx,
-                    ))
-                    .child(self.detail_button(
-                        "issue-graph-add-child".into(),
-                        "子 Issue を追加".into(),
-                        DetailAction::AddChild(number),
-                        cx,
-                    ))
-                    .child(self.detail_button(
-                        "issue-graph-delete".into(),
-                        "削除".into(),
-                        DetailAction::Delete(number),
-                        cx,
-                    )),
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(crate::theme::RADIUS_CONTROL))
+                    .bg(hsla(theme.panel))
+                    .border_1()
+                    .border_color(hsla(theme.border))
+                    .text_color(hsla(theme.title_text))
+                    .child(line_to_list(root)),
             )
+            .child(div().text_color(hsla(theme.label_text)).child(LEFT_OUT))
+            .children(had)
     }
 
     fn detail_button(
@@ -1925,7 +2571,7 @@ impl IssueGraphView {
         label: String,
         action: DetailAction,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = &self.theme;
         let selector = id.clone();
         let click = action.clone();
@@ -1957,7 +2603,9 @@ impl IssueGraphView {
             .child(label)
     }
 
-    fn details(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// The details of the selected issue: beside the list, or in its
+    /// place when `in_place`, with a button back to the list.
+    fn details(&self, in_place: bool, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         if self.error.is_some() {
             return None;
         }
@@ -1966,33 +2614,43 @@ impl IssueGraphView {
         let theme = &self.theme;
         // What the file says of a local issue, and nothing for GitHub.
         let local = self.local_issue(node.number);
+        // In the order: the next step, the description, the children, the
+        // dependencies, the parent, the marks and the buttons to change it.
         let mut content = div().flex().flex_col().gap(px(8.));
-        if let Some(issue) = &local {
-            content = content.child(self.local_controls(issue, cx));
+        let (done, all) = epic_progress(model, node.number);
+        if all > 0 {
+            content = content.child(
+                div()
+                    .debug_selector(move || format!("issue-graph-detail-progress:{done}/{all}"))
+                    .child(format!("子 Issue {all}件のうち {done}件が Done")),
+            );
         }
-        if node.is_epic {
-            content = content.child(format!(
-                "子Issue {}件 · 完了 {}/{}",
-                model.summary.total_children, model.summary.done, model.summary.total_children
-            ));
-        } else {
+        if !node.is_epic {
             if let Some(task) = self.task_details.get(&node.number) {
                 content = content
                     .child(format!("ブランチ {}", task.branch))
                     .children(task.agents.iter().filter_map(|status| {
                         let name = status.agent?;
                         let state = match status.state {
-                            benterm_agent::AgentState::Working => "作業中",
-                            benterm_agent::AgentState::Waiting(_) => "入力待ち",
-                            benterm_agent::AgentState::Done => "完了",
-                            benterm_agent::AgentState::Error => "エラー",
-                            benterm_agent::AgentState::Unknown => "状態不明",
+                            benterm_agent::AgentState::Working => WorkState::Working,
+                            benterm_agent::AgentState::Waiting(_) => WorkState::Waiting,
+                            benterm_agent::AgentState::Done => WorkState::AwaitingReview,
+                            benterm_agent::AgentState::Error => WorkState::Error,
+                            benterm_agent::AgentState::Unknown => WorkState::Idle,
                         };
-                        Some(div().child(format!("{name} · {state}")))
+                        let color = hsla(state.board_color(theme));
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(crate::icons::state(state, color, STATE_MARK))
+                                .child(format!("{name} · {}", state.label())),
+                        )
                     }))
                     .child(self.detail_button(
                         "issue-graph-show-terminal".into(),
-                        "ターミナルへ移動".into(),
+                        "ターミナルに移る".into(),
                         DetailAction::ShowTask(task.workspace, false),
                         cx,
                     ))
@@ -2036,40 +2694,10 @@ impl IssueGraphView {
                     .child(crate::design::pill(state, color, theme.font_size, false))
             }));
         }
-        if !node.is_epic {
-            let parents: Vec<&IssueNode> = model
-                .parent_edges
-                .iter()
-                .filter(|&&(_, child)| child == node.number)
-                .filter_map(|&(parent, _)| model.node(parent))
-                .collect();
-            if !parents.is_empty() {
-                let mut rows = div().flex().flex_col().gap(px(4.)).child("親 Issue");
-                for parent in parents {
-                    let row = self.detail_button(
-                        format!("issue-graph-parent-{}", parent.number),
-                        format!(
-                            "#{} · {} {}",
-                            parent.number,
-                            parent.status.label(),
-                            parent.title
-                        ),
-                        DetailAction::Select(parent.number),
-                        cx,
-                    );
-                    rows = match &local {
-                        Some(_) => rows.child(self.with_removal(
-                            row,
-                            "issue-graph-clear-parent".into(),
-                            DetailAction::ClearParent(node.number),
-                            cx,
-                        )),
-                        None => rows.child(row),
-                    };
-                }
-                content = content.child(rows);
-            }
-
+        if let Some(issue) = &local {
+            content = content.children(self.description(issue));
+        }
+        {
             let children: Vec<&IssueNode> = model
                 .parent_edges
                 .iter()
@@ -2081,12 +2709,7 @@ impl IssueGraphView {
                 for child in children {
                     rows = rows.child(self.detail_button(
                         format!("issue-graph-child-{}", child.number),
-                        format!(
-                            "#{} · {} {}",
-                            child.number,
-                            child.status.label(),
-                            child.title
-                        ),
+                        format!("#{} · {} {}", child.number, node_label(child), child.title),
                         DetailAction::Select(child.number),
                         cx,
                     ));
@@ -2095,19 +2718,19 @@ impl IssueGraphView {
             }
         }
         let external_tag = match model.scope {
-            IssueGraphScope::Epic { .. } => "Epic外",
-            IssueGraphScope::Repository => "リポジトリ外",
+            IssueGraphScope::Epic { .. } => "Epic の外",
+            IssueGraphScope::Repository => "リポジトリの外",
         };
         for (group, label, internal, external) in [
             (
                 "blocked-by",
-                "先に終わる必要があるIssue",
+                "先に終える Issue",
                 &node.blocked_by_in_epic,
                 &node.external_blocked_by,
             ),
             (
                 "blocking",
-                "このIssueを待っているIssue",
+                "この Issue を待っている Issue",
                 &node.blocking_in_epic,
                 &node.external_blocking,
             ),
@@ -2134,7 +2757,7 @@ impl IssueGraphView {
             for dep in internal.iter().filter_map(|number| model.node(*number)) {
                 let row = self.detail_button(
                     format!("issue-graph-{group}-{}", dep.number),
-                    format!("#{} · {} {}", dep.number, dep.status.label(), dep.title),
+                    format!("#{} · {} {}", dep.number, node_label(dep), dep.title),
                     DetailAction::Select(dep.number),
                     cx,
                 );
@@ -2167,25 +2790,85 @@ impl IssueGraphView {
             }
             content = content.child(rows);
         }
+        if !node.is_epic {
+            let parents: Vec<&IssueNode> = model
+                .parent_edges
+                .iter()
+                .filter(|&&(_, child)| child == node.number)
+                .filter_map(|&(parent, _)| model.node(parent))
+                .collect();
+            if !parents.is_empty() {
+                let mut rows = div().flex().flex_col().gap(px(4.)).child("親 Issue");
+                for parent in parents {
+                    let row = self.detail_button(
+                        format!("issue-graph-parent-{}", parent.number),
+                        format!(
+                            "#{} · {} {}",
+                            parent.number,
+                            node_label(parent),
+                            parent.title
+                        ),
+                        DetailAction::Select(parent.number),
+                        cx,
+                    );
+                    rows = match &local {
+                        Some(_) => rows.child(self.with_removal(
+                            row,
+                            "issue-graph-clear-parent".into(),
+                            DetailAction::ClearParent(node.number),
+                            cx,
+                        )),
+                        None => rows.child(row),
+                    };
+                }
+                content = content.child(rows);
+            }
+        }
+        if let Some(issue) = &local {
+            // The guide to the settings is long, and comes after what is
+            // used more.
+            content = if self.listed() {
+                content
+                    .child(self.mark_controls(issue, cx))
+                    .child(self.local_controls(issue, cx))
+            } else {
+                content
+                    .child(self.local_controls(issue, cx))
+                    .child(self.mark_controls(issue, cx))
+            };
+        }
+        let note = issue_note(model, node).map(|note| {
+            div()
+                .debug_selector(|| "issue-graph-detail-note".into())
+                .text_color(hsla(theme.title_text))
+                .child(note)
+        });
         Some(
             div()
                 .id("issue-graph-details")
                 .debug_selector(|| "issue-graph-details".into())
-                .flex_none()
-                .w(px(230.))
+                .when(in_place, |el| el.flex_1().min_w_0())
+                .when(!in_place, |el| el.flex_none().w(px(230.)).border_l_1())
                 .h_full()
                 .overflow_y_scroll()
-                .border_l_1()
                 .border_color(hsla(theme.border))
                 .p(px(12.))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .text_color(hsla(theme.label_text))
+                .when(in_place, |el| {
+                    el.child(div().flex().child(self.detail_button(
+                        "issue-graph-back".into(),
+                        "一覧に戻る".into(),
+                        DetailAction::BackToList,
+                        cx,
+                    )))
+                })
                 .child(
                     div()
-                        .text_color(hsla(node.status.color(theme)))
-                        .child(format!("#{} · {}", node.number, node.status.label())),
+                        .text_color(hsla(node_color(node, theme)))
+                        .child(format!("#{} · {}", node.number, node_label(node))),
                 )
                 .child(
                     div()
@@ -2193,13 +2876,28 @@ impl IssueGraphView {
                         .text_color(hsla(theme.title_text))
                         .child(node.title.clone()),
                 )
+                .children(note)
                 .child(content),
         )
     }
 
-    fn graph_area(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// What is shown instead of the list or the graph: the error, the
+    /// reading, or what to open.
+    fn state_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let no_file = matches!(
+            self.error,
+            Some(IssueReadError::Local(LocalIssuesError::Missing))
+        );
+        let no_issues = self.error.is_none()
+            && self
+                .model
+                .as_ref()
+                .is_some_and(|model| model.nodes.is_empty());
+        if no_file || no_issues {
+            return Some(self.first_epic_guide(cx));
+        }
         if let Some(error) = &self.error {
-            return self.error_panel(error, cx);
+            return Some(self.error_panel(error, cx));
         }
         if self.model.is_none() {
             if self.loading {
@@ -2208,25 +2906,486 @@ impl IssueGraphView {
                 } else {
                     "Issue を読み込んでいます…"
                 };
-                return div()
-                    .size_full()
+                return Some(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(hsla(self.theme.label_text))
+                        .child(loading_text)
+                        .into_any_element(),
+                );
+            }
+            return Some(self.empty_panel(cx));
+        }
+        None
+    }
+
+    /// What is shown while there is no issue: how to make the first Epic.
+    /// It is no error, and is not in red.
+    fn first_epic_guide(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let text = if self.can_edit() {
+            "最初の Epic を作ると、ここに状態ごとに並びます。"
+        } else {
+            "このリポジトリには Issue がありません。"
+        };
+        div()
+            .id("issue-graph-empty-guide")
+            .debug_selector(|| "issue-graph-empty-guide".into())
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(
+                div()
+                    .max_w(px(520.))
+                    .p(px(16.))
+                    .rounded(px(crate::theme::RADIUS_PANEL))
+                    .bg(hsla(theme.panel))
+                    .border_1()
+                    .border_color(hsla(theme.border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(theme.title_text))
+                            .child("まだ Issue がありません"),
+                    )
+                    .child(div().text_color(hsla(theme.label_text)).child(text))
+                    .when(self.can_edit(), |el| {
+                        el.child(div().mt(px(6.)).flex().child(self.detail_button(
+                            "issue-graph-first-epic".into(),
+                            "最初の Epic を作る".into(),
+                            DetailAction::NewEpic,
+                            cx,
+                        )))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The list or the graph, with the switch between them.
+    fn main_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(panel) = self.state_panel(cx) {
+            return panel;
+        }
+        let shown = if self.list {
+            self.list_area(cx)
+        } else {
+            self.graph_area(cx)
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(shown)
+            .child(self.mode_switch(cx))
+            .into_any_element()
+    }
+
+    fn mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = &self.theme;
+        let button = |id: &'static str, label: &'static str, list: bool| {
+            let on = self.list == list;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(crate::theme::RADIUS_CONTROL))
+                .bg(hsla(if on {
+                    theme.range_active_background
+                } else {
+                    theme.node_background
+                }))
+                .text_color(hsla(if on {
+                    theme.title_text
+                } else {
+                    theme.label_text
+                }))
+                .cursor_pointer()
+                .hover(|el| el.text_color(hsla(theme.title_text)))
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.focus(&this.focus, cx);
+                        this.set_list(list, cx);
+                    }),
+                )
+        };
+        div()
+            .absolute()
+            .top(px(10.))
+            .right(px(12.))
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .border_1()
+            .border_color(hsla(theme.border))
+            .bg(hsla(theme.node_background))
+            .text_size(px(crate::theme::small_text(theme.font_size)))
+            .child(button("issue-graph-mode-list", "List", true))
+            .child(button("issue-graph-mode-graph", "Graph", false))
+    }
+
+    /// The issues under the five headings, and above them what is done
+    /// to all of them.
+    fn list_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let Some(model) = self.model.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut list = div()
+            .id("issue-list")
+            .debug_selector(|| "issue-list".into())
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(14.));
+        for (group, numbers) in list_rows(model, self.epic_filter) {
+            let label = group.label();
+            let heading = div()
+                .debug_selector(move || format!("issue-group-{label}"))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(theme.title_text))
+                .child(label)
+                .child(
+                    div()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(hsla(theme.label_text))
+                        .child(numbers.len().to_string()),
+                );
+            let mut section = div().flex().flex_col().gap(px(4.)).child(heading);
+            if numbers.is_empty() {
+                section = section.child(
+                    div()
+                        .debug_selector(move || format!("issue-group-none-{label}"))
+                        .pl(px(2.))
+                        .text_color(hsla(theme.label_text))
+                        .child("なし"),
+                );
+            }
+            for node in numbers.iter().filter_map(|&number| model.node(number)) {
+                section = section.child(self.row(model, node, cx));
+            }
+            list = list.child(section);
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.toolbar(false, cx))
+            .children(self.epic_bar(model, cx))
+            .child(div().flex_1().min_h_0().child(list))
+            .into_any_element()
+    }
+
+    /// A button for each Epic, with how many of its children are done,
+    /// that narrows the list to them; pressed again, it shows all.
+    fn epic_bar(&self, model: &IssueGraphModel, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let theme = &self.theme;
+        let numbers = epics(model);
+        if numbers.is_empty() {
+            return None;
+        }
+        let mut bar = div().flex().flex_wrap().gap(px(6.)).px(px(12.)).pb(px(12.));
+        for node in numbers.iter().filter_map(|&number| model.node(number)) {
+            let number = node.number;
+            let (done, all) = epic_progress(model, number);
+            let on = self.epic_filter == Some(number);
+            bar = bar.child(
+                div()
+                    .id(ElementId::Name(format!("issue-epic-{number}").into()))
+                    .debug_selector(move || format!("issue-epic-{number}"))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .text_color(hsla(self.theme.label_text))
-                    .child(loading_text)
-                    .into_any_element();
-            }
-            return self.empty_panel(cx);
+                    .gap(px(6.))
+                    .max_w(px(320.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(crate::theme::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(hsla(if on {
+                        theme.selected_border
+                    } else {
+                        theme.border
+                    }))
+                    .bg(hsla(if on {
+                        theme.range_active_background
+                    } else {
+                        theme.node_background
+                    }))
+                    .text_size(px(crate::theme::small_text(theme.font_size)))
+                    .text_color(hsla(theme.title_text))
+                    .cursor_pointer()
+                    .hover(|el| el.border_color(hsla(theme.selected_border)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("#{number} {}", one_line(&node.title))),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || {
+                                format!("issue-epic-progress-{number}:{done}/{all}")
+                            })
+                            .flex_none()
+                            .text_color(hsla(theme.label_text))
+                            .child(format!("{done}/{all}")),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            window.focus(&this.focus, cx);
+                            let again = this.epic_filter == Some(number);
+                            this.narrow_to_epic((!again).then_some(number), cx);
+                        }),
+                    ),
+            );
         }
+        Some(bar)
+    }
 
+    /// The row of an issue: its title, its Epic, what is going on and the
+    /// one thing to do next.
+    fn row(&self, model: &IssueGraphModel, node: &IssueNode, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let number = node.number;
+        let color = hsla(node.status.color(theme));
+        let selected = self.selected == Some(number);
+        let note = issue_note(model, node).unwrap_or_default();
+        let mark = node
+            .status
+            .work()
+            .map(|state| crate::icons::state(state, color, STATE_MARK));
+        let action = self
+            .row_action(number)
+            .map(|(label, action)| self.row_button(number, label, action, cx));
+        let epic = node.epic_title.clone().map(|epic| {
+            let selector = format!("issue-row-epic-{number}:{epic}");
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .max_w(px(220.))
+                .truncate()
+                .child(one_line(&epic))
+        });
+        let note_selector = format!("issue-row-note-{number}:{note}");
+        div()
+            .id(ElementId::Name(format!("issue-row-{number}").into()))
+            .debug_selector(move || format!("issue-row-{number}"))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .bg(hsla(theme.node_background))
+            .border_1()
+            .border_color(hsla(if selected {
+                theme.selected_border
+            } else {
+                theme.border
+            }))
+            .cursor_pointer()
+            .hover(|el| el.border_color(hsla(theme.selected_border)))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(3.))
+                    .h(px(30.))
+                    .rounded(px(2.))
+                    .bg(color),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(hsla(theme.label_text))
+                                    .child(format!("#{number}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(hsla(theme.title_text))
+                                    .child(one_line(&node.title)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .text_color(hsla(theme.label_text))
+                            .children(epic)
+                            .when(node.epic_title.is_some(), |el| el.child("·"))
+                            .child(
+                                div()
+                                    .debug_selector(move || note_selector.clone())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(note),
+                            ),
+                    ),
+            )
+            .children(mark)
+            .children(action)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.selected = Some(number);
+                    this.detail_open = this.narrow;
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The button of a row. It is not on the way of Tab, which goes from
+    /// the list to the details; Enter presses the one of the chosen row.
+    fn row_button(
+        &self,
+        number: u64,
+        label: String,
+        action: DetailAction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = &self.theme;
+        div()
+            .id(ElementId::Name(format!("issue-row-action-{number}").into()))
+            .debug_selector(move || format!("issue-row-action-{number}"))
+            .flex_none()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .bg(hsla(theme.panel))
+            .border_1()
+            .border_color(hsla(theme.border))
+            .text_size(px(crate::theme::small_text(theme.font_size)))
+            .text_color(hsla(theme.title_text))
+            .cursor_pointer()
+            .hover(|el| el.border_color(hsla(theme.selected_border)))
+            .child(label)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.activate_detail(&action, window, cx)),
+            )
+    }
+
+    /// What the button of the row of `number` says and does.
+    fn row_action(&self, number: u64) -> Option<(String, DetailAction)> {
+        let model = self.model.as_ref()?;
+        let node = model.node(number)?;
+        match next_action(model, node)? {
+            IssueAction::ShowTerminal => {
+                let task = self.task_details.get(&number)?;
+                Some((
+                    "ターミナルに移る".to_owned(),
+                    DetailAction::ShowTask(task.workspace, false),
+                ))
+            }
+            IssueAction::NewTask => {
+                self.task_values(number)?;
+                Some((
+                    "エージェントに渡す".to_owned(),
+                    DetailAction::NewTask(number),
+                ))
+            }
+            IssueAction::Select(other) => {
+                Some((format!("#{other} を見る"), DetailAction::Select(other)))
+            }
+        }
+    }
+
+    /// The numbers of the rows of the list, from the top.
+    fn row_order(&self) -> Vec<u64> {
+        self.model
+            .as_ref()
+            .map(|model| {
+                list_rows(model, self.epic_filter)
+                    .into_iter()
+                    .flat_map(|(_, numbers)| numbers)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn navigate_rows(&mut self, down: bool, cx: &mut Context<Self>) {
+        let rows = self.row_order();
+        let at = self
+            .selected
+            .and_then(|selected| rows.iter().position(|&number| number == selected));
+        let next = match at {
+            Some(at) if down => rows.get(at + 1).or(rows.get(at)),
+            Some(at) => rows.get(at.saturating_sub(1)),
+            None => rows.first(),
+        };
+        if let Some(&next) = next {
+            self.selected = Some(next);
+            cx.notify();
+        }
+    }
+
+    /// Shows in the list the children of `epic` alone, which is then
+    /// selected, or every issue.
+    pub fn narrow_to_epic(&mut self, epic: Option<u64>, cx: &mut Context<Self>) {
+        self.epic_filter = epic;
+        if epic.is_some() {
+            self.selected = epic;
+        }
+        cx.notify();
+    }
+
+    /// Whether the details are drawn in place of the list.
+    fn shows_details_in_place(&self) -> bool {
+        self.narrow && self.list && self.detail_open && self.selected.is_some()
+    }
+
+    pub fn shows_list(&self) -> bool {
+        self.list
+    }
+
+    /// Shows the list, or the graph when `list` is false.
+    pub fn set_list(&mut self, list: bool, cx: &mut Context<Self>) {
+        self.list = list;
+        cx.notify();
+    }
+
+    fn graph_area(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let drawing = self.drawing();
         let empty_canvas_note = if drawing.nodes.is_empty() {
             let text = if self.model.as_ref().is_some_and(|m| m.nodes.is_empty()) {
                 "このリポジトリには表示できる Issue がありません。"
             } else {
-                "未完了の Issue はありません（「完了を隠す」を解除すると表示されます）。"
+                "未完了の Issue はありません（「Hide Done」を外すと表示されます）。"
             };
             Some(
                 div()
@@ -2395,13 +3554,14 @@ impl IssueGraphView {
                     .child(layer)
                     .children(empty_canvas_note),
             )
-            .child(self.toolbar(cx))
+            .child(self.toolbar(true, cx))
             .into_any_element()
     }
 }
 
 impl Render for IssueGraphView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.narrow = window.viewport_size().width < px(NARROW_WINDOW);
         let theme = &self.theme;
         // The form is beside the graph and not in it, so that the keys
         // of the graph, which are letters, are typed into its fields.
@@ -2419,6 +3579,25 @@ impl Render for IssueGraphView {
                         .w_full()
                         .flex()
                         .justify_center()
+                        .child(form.view.clone()),
+                )
+        });
+        // So is the question whether an issue is marked. It is as high as
+        // the view at most, and scrolls what does not fit.
+        let mark_form = self.mark_form.as_ref().map(|form| {
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .child(crate::design::modal_scrim(theme.background))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .py(px(MARK_FORM_MARGIN))
+                        .flex()
+                        .justify_center()
+                        .items_start()
                         .child(form.view.clone()),
                 )
         });
@@ -2462,11 +3641,28 @@ impl Render for IssueGraphView {
                     this.navigate(NavDirection::Down, cx)
                 }),
             )
+            // A button with the keyboard takes Enter before this.
+            .on_action(cx.listener(|this, _: &ActivateIssueControl, window, cx| {
+                let action = this
+                    .selected
+                    .filter(|_| this.list)
+                    .and_then(|number| this.row_action(number));
+                if let Some((_, action)) = action {
+                    this.activate_detail(&action, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ToggleHideDone, _, cx| this.toggle_hide_done(cx)))
             .on_action(cx.listener(|this, _: &FitView, _, cx| this.fit_view(cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in(cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_out(cx)))
-            .on_action(cx.listener(|_, _: &LeaveIssues, _, cx| cx.emit(IssueGraphEvent::Leave)))
+            .on_action(cx.listener(|this, _: &LeaveIssues, _, cx| {
+                if this.shows_details_in_place() {
+                    this.detail_open = false;
+                    cx.notify();
+                } else {
+                    cx.emit(IssueGraphEvent::Leave);
+                }
+            }))
             // Each does nothing over the issues of GitHub.
             .on_action(cx.listener(|this, _: &NewEpicOnGraph, window, cx| {
                 this.open_new_issue_form(false, window, cx)
@@ -2482,26 +3678,42 @@ impl Render for IssueGraphView {
             .on_action(cx.listener(|this, _: &ToggleLocalIssueState, window, cx| {
                 this.toggle_selected_state(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &FocusIssueMarks, window, cx| {
+                let selected = this.selected.and_then(|number| this.local_issue(number));
+                if selected.is_some() {
+                    window.focus(&this.marks_focus, cx);
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
             .bg(hsla(theme.background))
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
+            .child(div().flex().flex_1().min_h_0().map(|row| {
+                // A narrow window has the list or the details.
+                let narrow_list = self.narrow && self.list;
+                let in_place = narrow_list && self.detail_open;
+                let details = if in_place {
+                    self.details(true, cx)
+                } else if narrow_list {
+                    None
+                } else {
+                    self.details(false, cx)
+                };
+                let in_place = in_place && details.is_some();
+                row.when(!in_place, |row| {
+                    row.child(
                         div()
                             .relative()
                             .flex_1()
                             .min_w_0()
-                            .child(self.graph_area(cx)),
+                            .child(self.main_area(cx)),
                     )
-                    .children(self.details(cx)),
-            )
+                })
+                .children(details)
+            }))
             .child(self.statusbar());
         div()
             .relative()
@@ -2511,6 +3723,7 @@ impl Render for IssueGraphView {
             .child(graph)
             .children(notice)
             .children(form)
+            .children(mark_form)
     }
 }
 
@@ -2640,6 +3853,23 @@ impl Render for EpicPrompt {
 /// `text` on one line: a control character or a line break in it is a
 /// blank, and the characters that set the direction of the text are left
 /// out.
+/// The state said of a node: an Epic or a parent is said to be one.
+fn node_label(node: &IssueNode) -> &'static str {
+    if node.group().is_none() {
+        IssueNodeStatus::Epic.label()
+    } else {
+        node.status.label()
+    }
+}
+
+fn node_color(node: &IssueNode, theme: &BoardTheme) -> benterm_core::Rgb {
+    if node.group().is_none() {
+        theme.epic
+    } else {
+        node.status.color(theme)
+    }
+}
+
 pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .filter(|ch| !crate::agents::changes_direction(*ch))

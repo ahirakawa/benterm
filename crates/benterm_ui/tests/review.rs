@@ -139,6 +139,39 @@ fn the_at_at_line_and_notes_are_no_lines() {
     assert_eq!(Lines::of_rows(&[]), None);
 }
 
+/// A draft is no comment to send, and counts among what was not sent. A
+/// change to a comment counts with its comment.
+#[test]
+fn a_draft_is_not_sent_and_is_counted_once() {
+    let mut review = Review::default();
+    let id = review.add(new_lines("a.rs", 1, 1), "one");
+    review.add_draft(new_lines("a.rs", 2, 2), None, "begun");
+    review.add_draft(new_lines("a.rs", 1, 1), Some(id), "one, changed");
+    assert_eq!(review.add_draft(new_lines("a.rs", 3, 3), None, " "), None);
+
+    let outgoing = review.outgoing().unwrap();
+    assert_eq!(outgoing.text, "a.rs:1 one");
+    assert_eq!(review.unsent_count(), 2);
+
+    // Once the comment has gone, the change to it is a comment to be.
+    review.mark_sent(&outgoing.ids);
+    assert_eq!(review.unsent_count(), 2);
+    assert!(review.drafts().iter().all(|draft| draft.of.is_none()));
+}
+
+#[test]
+fn a_comment_taken_away_takes_the_draft_of_its_change_with_it() {
+    let mut review = Review::default();
+    let id = review.add(new_lines("a.rs", 1, 1), "one");
+    review.add_draft(new_lines("a.rs", 1, 1), Some(id), "changed");
+    let begun = review.add_draft(new_lines("a.rs", 2, 2), None, "begun");
+
+    assert!(review.remove(id));
+    assert_eq!(review.drafts().len(), 1);
+    assert!(review.remove(begun.unwrap()));
+    assert_eq!(review.unsent_count(), 0);
+}
+
 #[test]
 fn a_comment_without_text_is_not_kept() {
     let mut review = Review::default();

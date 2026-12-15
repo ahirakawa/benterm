@@ -22,6 +22,7 @@ use benterm_layout::{PaneId, TabId, WorkspaceId};
 pub use benterm_session::SessionOrder;
 
 use crate::checked_reports::{CheckedReport, shown_line};
+use crate::work_state::WorkState;
 
 /// Where the terminal of an agent is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +84,7 @@ pub enum SessionState {
     Working,
     Waiting(WaitReason),
     /// A turn has ended that the user has not looked at yet.
-    Done,
+    AwaitingReview,
     /// At its prompt, with nothing new for the user.
     Idle,
     /// The last turn did not finish.
@@ -94,12 +95,26 @@ impl SessionState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Starting => "Starting",
-            Self::Working => "Working",
-            Self::Waiting(WaitReason::Permission | WaitReason::Trust) => "Needs approval",
-            Self::Waiting(_) => "Waiting",
-            Self::Done => "Done",
-            Self::Idle => "Idle",
-            Self::Error => "Error",
+            _ => self.work().label(),
+        }
+    }
+
+    /// What the state's word leaves open, if anything.
+    pub fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Waiting(WaitReason::Permission | WaitReason::Trust) => Some("Needs approval"),
+            _ => None,
+        }
+    }
+
+    /// The state as every screen has it.
+    pub fn work(self) -> WorkState {
+        match self {
+            Self::Starting | Self::Idle => WorkState::Idle,
+            Self::Working => WorkState::Working,
+            Self::Waiting(_) => WorkState::Waiting,
+            Self::AwaitingReview => WorkState::AwaitingReview,
+            Self::Error => WorkState::Error,
         }
     }
 }
@@ -252,6 +267,17 @@ pub enum AgentIcon {
     Program,
 }
 
+/// The word for the status of a report, in its row and in its panel. A
+/// report with problems is not called Issues, the name of the tab of
+/// the issues.
+pub fn report_label(status: ReportStatus) -> &'static str {
+    match status {
+        ReportStatus::Pass => "Pass",
+        ReportStatus::Issues => "Problems",
+        ReportStatus::Blocked => "Blocked",
+    }
+}
+
 impl SessionRow {
     /// The status of the agent's work as the row shows it: the
     /// conclusion of its checked report, as the panel of the report
@@ -266,12 +292,11 @@ impl SessionRow {
     /// The status of the agent's work, if it has one; see
     /// [`SessionRow::report_status`].
     pub fn report_mark(&self) -> Option<ReportMark> {
-        let (label, stands_out) = match self.report_status()? {
-            ReportStatus::Pass => ("Pass", false),
-            ReportStatus::Issues => ("Issues", true),
-            ReportStatus::Blocked => ("Blocked", true),
-        };
-        Some(ReportMark { label, stands_out })
+        let status = self.report_status()?;
+        Some(ReportMark {
+            label: report_label(status),
+            stands_out: status != ReportStatus::Pass,
+        })
     }
 
     /// The line that opens the agent's checked report, if it has one.
@@ -360,7 +385,7 @@ impl SessionRow {
     /// list of many agents at their prompts is not filled with fields.
     pub fn shows_field(&self, chosen: bool) -> bool {
         let waits = match self.state {
-            SessionState::Waiting(_) | SessionState::Done => true,
+            SessionState::Waiting(_) | SessionState::AwaitingReview => true,
             SessionState::Error => self.unseen,
             _ => false,
         };
@@ -388,7 +413,7 @@ impl SessionRow {
             SessionState::Waiting(WaitReason::Permission) => (false, &[Allow, Deny, Go]),
             SessionState::Waiting(WaitReason::Trust | WaitReason::Choice) => (false, &[Go]),
             SessionState::Waiting(WaitReason::Question) => (true, &[Go]),
-            SessionState::Done | SessionState::Idle | SessionState::Error => (true, &[]),
+            SessionState::AwaitingReview | SessionState::Idle | SessionState::Error => (true, &[]),
             SessionState::Starting | SessionState::Working => (false, &[]),
         };
         SessionControls { field, buttons }
@@ -466,13 +491,13 @@ impl SessionRow {
 /// A program that is no agent has a state when it tells one itself
 /// (OSC 7501). At rest it has no row: an agent then waits at its prompt
 /// for the next turn, and a program asks for nothing.
-fn shown_state(entry: &SessionEntry) -> Option<SessionState> {
+pub(crate) fn shown_state(entry: &SessionEntry) -> Option<SessionState> {
     let recognised = entry.agent.is_some();
     match entry.state {
         AgentState::Working => Some(SessionState::Working),
         AgentState::Waiting(reason) => Some(SessionState::Waiting(reason)),
         AgentState::Error => Some(SessionState::Error),
-        AgentState::Done if recognised && entry.unseen => Some(SessionState::Done),
+        AgentState::Done if recognised && entry.unseen => Some(SessionState::AwaitingReview),
         AgentState::Done if recognised => Some(SessionState::Idle),
         _ => entry.name.is_some().then_some(SessionState::Starting),
     }
@@ -651,7 +676,7 @@ fn attention_rank(state: SessionState) -> u8 {
         SessionState::Waiting(_) => 0,
         SessionState::Error => 1,
         SessionState::Working => 2,
-        SessionState::Done => 3,
+        SessionState::AwaitingReview => 3,
         SessionState::Starting | SessionState::Idle => 4,
     }
 }

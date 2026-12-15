@@ -2166,7 +2166,15 @@ fn send_to_agent_refuses_with_input_queue_full_when_the_program_does_not_read(
     cx: &mut TestAppContext,
 ) {
     let mut app = open(cx);
-    app.spawn("w1", Some(app.pane), "stty -echo; printf ready; sleep 100");
+    // Raw, so that a write blocks once the kernel's input queue is full.
+    // A terminal in canonical mode with no whole line in it drops what
+    // does not fit instead, and the queue empties in a fraction of a
+    // second though nothing reads.
+    app.spawn(
+        "w1",
+        Some(app.pane),
+        "stty raw -echo; printf ready; sleep 100",
+    );
     app.wait_until("ready", |app| app.read("w1").contains("ready"));
 
     // `enter_message` appends `\r` to the text, so `WRITE_QUEUE_LIMIT - 1`

@@ -7,8 +7,8 @@ mod common;
 use std::path::Path;
 
 use benterm_task::{
-    Git, LOCAL_ISSUES_LIMIT, LocalIssueState, LocalIssuesError, NewTask, TaskStore, create,
-    local_issues_path, parse_local_issues, read_local_issues, tasks_by_issue,
+    Git, IssueSource, LOCAL_ISSUES_LIMIT, LocalIssueState, LocalIssuesError, NewTask, TaskStore,
+    create, local_issues_path, parse_local_issues, read_local_issues, tasks_by_issue,
 };
 use common::{git, repo};
 
@@ -220,6 +220,7 @@ fn tasks_of_a_repository_without_a_remote_match_its_local_issues_by_branch() {
                 name: branch.to_owned(),
                 branch: Some(branch.to_owned()),
                 role: None,
+                issue: None,
                 root: repo.root.clone(),
             },
         )
@@ -238,7 +239,7 @@ fn tasks_of_a_repository_without_a_remote_match_its_local_issues_by_branch() {
 
     let issues = read_local_issues(&root).unwrap();
     let tasks = [seven.clone(), unrelated, elsewhere];
-    let matched = tasks_by_issue(&tasks, |repository| {
+    let matched = tasks_by_issue(&tasks, IssueSource::Local, |repository| {
         git_runner
             .main_checkout(repository)
             .is_ok_and(|checkout| checkout == root)

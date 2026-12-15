@@ -227,14 +227,16 @@ impl BentermWindow {
         let places = self.lane_places(cx);
         let repository = self.board_repository(cx);
         let tasks = self.board_tasks(repository.as_deref(), cx);
+        let closed = self.closed_panes();
         let branches = repository
             .as_deref()
             .map_or_else(Vec::new, |repo| self.board_branches(repo));
         let store = self.board_task_store();
+        let github = self.github(self.shells.as_ref());
         board.update(cx, |board, cx| {
             board.take_records(records, places, cx);
-            board.take_tasks(tasks, cx);
-            board.sync_pull_requests(repository, branches, store, cx);
+            board.take_tasks(tasks, closed, cx);
+            board.sync_pull_requests(repository, branches, store, github, cx);
         });
     }
 

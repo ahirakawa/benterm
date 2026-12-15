@@ -7,7 +7,8 @@ use benterm_ui::graph::{
     prominence, shown, shrink,
 };
 use benterm_ui::theme::Theme;
-use benterm_ui::timeline::BandState;
+use benterm_ui::timeline::LEGEND;
+use benterm_ui::work_state::WorkState;
 
 const CONDUCTOR: u64 = 1;
 const A: u64 = 2;
@@ -32,7 +33,7 @@ fn column(layout: &Layout, id: u64) -> f32 {
     layout.spot(id).expect("the node has a place").column
 }
 
-fn node(id: u64, parent: Option<u64>, state: Option<BandState>) -> Node {
+fn node(id: u64, parent: Option<u64>, state: Option<WorkState>) -> Node {
     Node {
         id,
         parent,
@@ -124,30 +125,36 @@ fn the_places_do_not_depend_on_the_states_of_the_agents() {
 }
 
 #[test]
-fn the_four_states_of_a_node_have_the_four_colors_of_the_timeline() {
+fn the_states_of_a_node_have_the_colors_of_the_timeline() {
     let theme = Theme::default().board;
-    let colors: Vec<Rgb> = BandState::ALL
+    let colors: Vec<Rgb> = LEGEND
         .into_iter()
         .map(|state| node(1, None, Some(state)).color(&theme))
         .collect();
 
     assert_eq!(
         colors,
-        [theme.working, theme.waiting, theme.done, theme.error]
+        [
+            theme.working,
+            theme.waiting,
+            theme.review,
+            theme.error,
+            theme.done
+        ]
     );
-    // Four colors, none of them twice.
+    // None of them twice.
     for (position, color) in colors.iter().enumerate() {
         assert!(!colors[position + 1..].contains(color));
     }
-    // A terminal with no agent in a state has none of the four.
+    // A terminal with no agent in a state has none of them.
     assert!(!colors.contains(&node(1, None, None).color(&theme)));
 }
 
 #[test]
 fn ended_agents_are_left_out_when_asked_unless_a_shown_agent_hangs_under_them() {
-    let done = Some(BandState::Done);
-    let working = Some(BandState::Working);
-    let mut closed = node(6, Some(1), Some(BandState::Error));
+    let done = Some(WorkState::AwaitingReview);
+    let working = Some(WorkState::Working);
+    let mut closed = node(6, Some(1), Some(WorkState::Error));
     closed.closed = true;
     let nodes = [
         node(1, None, done),
@@ -166,12 +173,12 @@ fn ended_agents_are_left_out_when_asked_unless_a_shown_agent_hangs_under_them() 
 
 #[test]
 fn an_agent_is_ended_when_it_is_done_or_its_terminal_has_closed() {
-    assert!(node(1, None, Some(BandState::Done)).ended());
-    assert!(!node(1, None, Some(BandState::Working)).ended());
-    assert!(!node(1, None, Some(BandState::Waiting)).ended());
-    assert!(!node(1, None, Some(BandState::Error)).ended());
+    assert!(node(1, None, Some(WorkState::AwaitingReview)).ended());
+    assert!(!node(1, None, Some(WorkState::Working)).ended());
+    assert!(!node(1, None, Some(WorkState::Waiting)).ended());
+    assert!(!node(1, None, Some(WorkState::Error)).ended());
     assert!(!node(1, None, None).ended());
-    let mut closed = node(1, None, Some(BandState::Working));
+    let mut closed = node(1, None, Some(WorkState::Working));
     closed.closed = true;
     assert!(closed.ended());
 }

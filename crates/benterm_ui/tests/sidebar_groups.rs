@@ -306,6 +306,8 @@ fn the_tasks_stay_under_the_name_of_benterm_when_its_workspace_closes(cx: &mut T
 
     app.select(first);
     app.dispatch(benterm_ui::CloseWorkspace);
+    app.cx.simulate_prompt_answer("Close Workspace");
+    app.cx.run_until_parked();
 
     let rows = app.rows();
     assert_eq!(rows.len(), 3, "{rows:?}");

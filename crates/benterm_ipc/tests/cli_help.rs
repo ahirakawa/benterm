@@ -514,3 +514,40 @@ fn agent_wait_help_options_timeout_and_wait_are_parsed_with_values() {
         })]
     );
 }
+
+/// Only the user marks an issue for Benterm to take up, in the window.
+#[test]
+fn no_command_marks_an_issue() {
+    let server = start_server();
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("roles");
+    fs::create_dir_all(&roles).unwrap();
+    let env = CliEnv {
+        socket: Some(server.path.clone().into_os_string()),
+        pane: Some("3".into()),
+        ..CliEnv::default()
+    };
+
+    let help = run_cli(&roles, &env, &["--help".to_string()]);
+    let help = parse_main_help(&help.stdout);
+    let options = help.commands.iter().flat_map(|command| &command.options);
+    let options = options.chain(&help.global_options);
+    let words = help.commands.iter().flat_map(|command| &command.path);
+    for word in words.chain(options.map(|option| &option.name)) {
+        assert!(!word.contains("mark"), "{word} is in the help");
+    }
+
+    for line in [
+        "mark 3 auto",
+        "issue mark 3 auto",
+        "issues mark 3 --mark auto",
+        "task mark 3 auto",
+        "task create login --mark auto",
+        "agent mark w1 auto",
+    ] {
+        let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        let run = run_cli(&roles, &env, &args);
+        assert_eq!(run.code, 2, "benterm {line}: {}", run.stderr);
+    }
+    assert_eq!(server.app.requests(), []);
+}

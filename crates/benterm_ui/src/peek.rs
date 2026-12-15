@@ -67,6 +67,8 @@ const BAR_HEIGHT: f32 = 32.;
 const BAR_PADDING: f32 = 14.;
 /// The thickness of the line under the bar.
 const INDICATOR: f32 = 2.;
+/// The width of the frame around the terminal of the peek.
+const FRAME: f32 = 2.;
 
 /// Binds Cmd-P, which works anywhere in the window, and the keys of the
 /// open peek. Escape is not among them: it is the agent's.
@@ -502,6 +504,14 @@ impl BentermWindow {
                     .size_full()
                     .child(view),
             );
+        // A frame in the color of the peek's mark, in the room around
+        // the terminal, tells the peek from a pane.
+        let frame = div()
+            .debug_selector(|| "peek-frame".into())
+            .absolute()
+            .inset_0()
+            .border(px(FRAME))
+            .border_color(hsla(tabs.active_indicator));
         // What is under the peek takes no click and no scroll. The
         // panes take a press wherever it is in their place, so it is
         // stopped here, after the terminal of the peek had it.
@@ -537,8 +547,10 @@ impl BentermWindow {
             )
             .child(
                 cover(div().flex_1().min_h_0().min_w_0())
+                    .relative()
                     .overflow_hidden()
-                    .child(terminal),
+                    .child(terminal)
+                    .child(frame),
             );
         Some(overlay.into_any_element())
     }

@@ -1,4 +1,5 @@
-//! `cargo xtask bundle` builds Benterm.app, and `cargo xtask latency`
+//! `cargo xtask bundle` builds Benterm.app, `cargo xtask install` puts it
+//! in /Applications, and `cargo xtask latency`
 //! measures Benterm against Ghostty, and `cargo xtask redraws` counts the
 //! redraws inside Benterm. See [`xtask::USAGE`].
 
@@ -21,7 +22,27 @@ fn main() -> ExitCode {
             identity,
             runtime_shaders,
             dmg,
-        } => bundle(&identity, runtime_shaders, dmg),
+        } => {
+            let app = build_app(&identity, runtime_shaders)?;
+            let output = if dmg {
+                let image = app.with_file_name("Benterm.dmg");
+                xtask::create_dmg(&app, &image)?;
+                image
+            } else {
+                app
+            };
+            println!("{}", output.display());
+            Ok(())
+        }
+        Task::Install {
+            runtime_shaders,
+            dest,
+        } => {
+            let app = build_app(xtask::AD_HOC, runtime_shaders)?;
+            let installed = xtask::install_app(&app, &dest)?;
+            println!("{}", xtask::installed_message(&installed));
+            Ok(())
+        }
         Task::Flood {
             rate,
             pane,
@@ -47,7 +68,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn bundle(identity: &str, runtime_shaders: bool, dmg: bool) -> Result<()> {
+/// Builds and signs Benterm.app in the release directory and returns its path.
+fn build_app(identity: &str, runtime_shaders: bool) -> Result<PathBuf> {
     let workspace = workspace();
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
@@ -86,15 +108,7 @@ fn bundle(identity: &str, runtime_shaders: bool, dmg: bool) -> Result<()> {
     xtask::add_skill(&app, &workspace.join(xtask::SKILL_DIR))?;
     xtask::sign(&app, identity)?;
     xtask::verify(&app)?;
-    let output = if dmg {
-        let image = release.join("Benterm.dmg");
-        xtask::create_dmg(&app, &image)?;
-        image
-    } else {
-        app
-    };
-    println!("{}", output.display());
-    Ok(())
+    Ok(app)
 }
 
 /// The workspace root, two levels above this crate.

@@ -11,7 +11,11 @@ use benterm_config::Role;
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, PromptButton, PromptLevel, actions};
 
 use crate::browser::OpenBrowser;
+use crate::command_palette::ToggleCommandPalette;
+use crate::main_view::{ToggleDiff, ToggleIssues, ToggleProgressBoard};
 use crate::roles::role_label;
+use crate::terminal_search::OpenSearch;
+use crate::terminal_view::EnterCopyMode;
 use crate::{
     APP_NAME, Close, CloseOtherTabs, CloseSession, CloseWorkspace, Copy, LaunchRole, NewTab,
     NewTask, NewWorkspace, Paste, RenameTab, RenameWorkspace, SelectNextTab, SelectNextWorkspace,
@@ -85,8 +89,19 @@ pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", OpenSearch),
+            MenuItem::action("Copy Mode", EnterCopyMode),
         ]),
-        Menu::new("View").items([MenuItem::action("File Browser", ToggleFileBrowser)]),
+        Menu::new("View").items([
+            MenuItem::action("Command Palette", ToggleCommandPalette),
+            MenuItem::separator(),
+            MenuItem::action("Diff", ToggleDiff),
+            MenuItem::action("Progress", ToggleProgressBoard),
+            MenuItem::action("Issues", ToggleIssues),
+            MenuItem::separator(),
+            MenuItem::action("File Browser", ToggleFileBrowser),
+        ]),
         Menu::new("Tab").items(tab),
         Menu::new("Pane").items([
             MenuItem::action("Split Right", SplitRight),
@@ -111,7 +126,8 @@ pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
 /// Sets the menu bar and handles the app's own commands. Call it after the
 /// keys are bound, as each item shows the keys bound to its action then.
 pub fn install(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Once the window the key was pressed in is free to ask.
+    cx.on_action(|_: &Quit, cx| cx.defer(crate::quit::quit));
     cx.on_action(|_: &About, cx| show_about(cx));
     cx.set_menus(menus());
 }

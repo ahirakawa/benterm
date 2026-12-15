@@ -11,6 +11,14 @@
 //! Enter chooses the choice at the cursor, and Cmd-Enter sends the
 //! answers, as the button at the end of the questions does.
 //!
+//! Under the questions, or under the conclusion of a report without
+//! any, is a field for a reply, which goes in place of the answers when
+//! something is written in it. The button at the top shows the diff of
+//! the workspace of the report's agent.
+//!
+//! The answers chosen and the reply written stay when the panel closes,
+//! until they are sent or the agent has a new report.
+//!
 //! The panel takes the keyboard while it is open. Escape closes it and
 //! gives the keyboard back to where it was: the row in the sidebar it was
 //! opened from, or whatever had it before. When the keyboard goes
@@ -20,15 +28,18 @@
 
 use benterm_layout::PaneId;
 use benterm_report::ReportStatus;
+use gpui::AppContext as _;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled,
-    Subscription, Window, actions, div, px,
+    AnyElement, App, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, ParentElement, ScrollHandle, StatefulInteractiveElement,
+    Styled, Subscription, Window, actions, div, px,
 };
 
 use crate::checked_reports::{CheckedReport, shown_line, shown_text};
+use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::terminal_view::hsla;
+use crate::theme::SidebarTheme;
 use crate::theme::{RADIUS_CARD, RADIUS_CONTROL, Theme, small_text};
 use crate::{BentermWindow, MainView, sidebar};
 
@@ -86,6 +97,13 @@ enum Back {
     Focus(Option<FocusHandle>),
 }
 
+/// What the panel of a report keeps while it is closed: the answers
+/// chosen and the reply written.
+pub(crate) struct KeptAnswers {
+    choices: std::collections::HashMap<usize, String>,
+    reply: String,
+}
+
 /// The panel while it is open.
 pub(crate) struct OpenPanel {
     pane: PaneId,
@@ -93,6 +111,8 @@ pub(crate) struct OpenPanel {
     back: Back,
     /// Selected option label per decision index, initialized from `recommend`.
     choices: std::collections::HashMap<usize, String>,
+    /// The field for a reply in place of the answers.
+    reply: Entity<NameEditor>,
     /// Why the answers did not go, beside the send button, until a
     /// choice changes.
     note: Option<String>,
@@ -103,7 +123,7 @@ pub(crate) struct OpenPanel {
     scroll: ScrollHandle,
     /// Of each question, which knows where its choices were drawn.
     questions: Vec<ScrollHandle>,
-    _blur: Subscription,
+    _subscriptions: [Subscription; 3],
 }
 
 impl BentermWindow {
@@ -123,6 +143,12 @@ impl BentermWindow {
         self.report_panel.as_ref()?.cursor
     }
 
+    /// What is written in the field for a reply of the open panel.
+    pub fn report_panel_reply(&self, cx: &App) -> Option<String> {
+        let open = self.report_panel.as_ref()?;
+        Some(open.reply.read(cx).text().to_owned())
+    }
+
     pub fn report_panel_title(&self, _: &App) -> Option<String> {
         let checked = self.checked_report(self.report_panel()?)?;
         Some(shown_line(&checked.report.title))
@@ -139,7 +165,7 @@ impl BentermWindow {
         let Some(checked) = self.checked_report(pane) else {
             return false;
         };
-        let (choices, cursor) = first_answers(checked);
+        let (first, cursor) = first_answers(checked);
         let questions = checked
             .report
             .decisions
@@ -149,23 +175,44 @@ impl BentermWindow {
         let back = match self.report_panel.take() {
             // Another report was open: the keyboard goes back to where
             // it was before that one.
-            Some(open) => open.back,
+            Some(open) => {
+                self.keep_report_answers(&open, cx);
+                open.back
+            }
             None => match self.sidebar.session_at_cursor() {
                 Some(at) if self.sidebar_has_keyboard(window) => Back::Sidebar(at),
                 _ => Back::Focus(window.focused(cx)),
             },
         };
+        let kept = self.report_answers.get(&pane);
+        let choices = kept.map_or(first, |kept| kept.choices.clone());
+        let text = kept.map_or("", |kept| kept.reply.as_str());
+        let theme = self.settings.theme().sidebar.clone();
+        let reply = cx.new(|cx| {
+            NameEditor::new(text, theme, cx)
+                .with_placeholder("Reply")
+                .without_underline()
+                .with_caret_at_end()
+        });
+        let events = cx.subscribe_in(&reply, window, |this, _, event, window, cx| match event {
+            NameEditorEvent::Confirmed(_) => this.send_report_answers(window, cx),
+            NameEditorEvent::Cancelled => this.close_report(window, cx),
+        });
+        // The label of the send button follows what is written.
+        let typed = cx.observe(&reply, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         let watched = focus.clone();
-        let blur = cx.on_blur(&focus, window, move |this, _, cx| {
+        // Out of the panel, its field too.
+        let blur = cx.on_focus_out(&focus, window, move |this, _, _, cx| {
             // The keyboard went somewhere else; a panel closed already is
             // not this one.
             if this
                 .report_panel
                 .as_ref()
                 .is_some_and(|open| open.focus == watched)
+                && let Some(open) = this.report_panel.take()
             {
-                this.report_panel = None;
+                this.keep_report_answers(&open, cx);
                 cx.notify();
             }
         });
@@ -174,11 +221,12 @@ impl BentermWindow {
             focus: focus.clone(),
             back,
             choices,
+            reply,
             note: None,
             cursor,
             scroll: ScrollHandle::new(),
             questions,
-            _blur: blur,
+            _subscriptions: [events, typed, blur],
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -188,7 +236,7 @@ impl BentermWindow {
     /// Gives the questions of a new report in the open panel the answers
     /// and the cursor a report starts with, so that no choice made for a
     /// question of the old report is taken for one of the new.
-    pub(crate) fn start_report_answers_anew(&mut self) {
+    pub(crate) fn start_report_answers_anew(&mut self, cx: &mut Context<Self>) {
         let Some(pane) = self.report_panel() else {
             return;
         };
@@ -202,7 +250,48 @@ impl BentermWindow {
             open.cursor = cursor;
             open.note = None;
             open.questions = (0..questions).map(|_| ScrollHandle::new()).collect();
+            open.reply.update(cx, |reply, cx| reply.clear(cx));
         }
+    }
+
+    /// Keeps what was chosen and written in `open` for the next time the
+    /// panel of its report opens.
+    fn keep_report_answers(&mut self, open: &OpenPanel, cx: &App) {
+        let kept = KeptAnswers {
+            choices: open.choices.clone(),
+            reply: open.reply.read(cx).text().to_owned(),
+        };
+        self.report_answers.insert(open.pane, kept);
+    }
+
+    /// Forgets what was chosen and written for the report of `pane`.
+    pub(crate) fn forget_report_answers(&mut self, pane: PaneId) {
+        self.report_answers.remove(&pane);
+    }
+
+    /// Gives the field of the open panel the look of `theme`.
+    pub(crate) fn set_report_panel_theme(&self, theme: &SidebarTheme, cx: &mut App) {
+        if let Some(open) = &self.report_panel {
+            let theme = theme.clone();
+            open.reply
+                .update(cx, |reply, cx| reply.set_theme(theme, cx));
+        }
+    }
+
+    /// Closes the panel and shows the diff of the workspace of the
+    /// report's agent.
+    fn open_report_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.report_panel() else {
+            return;
+        };
+        let Some((workspace, _)) = self.place_of(pane, cx) else {
+            return;
+        };
+        if let Some(open) = self.report_panel.take() {
+            self.keep_report_answers(&open, cx);
+        }
+        let _ = self.workspaces.select(workspace);
+        self.show_view(MainView::Diff, window, cx);
     }
 
     /// Closes the panel, and gives the keyboard back to where it was
@@ -211,6 +300,7 @@ impl BentermWindow {
         let Some(open) = self.report_panel.take() else {
             return;
         };
+        self.keep_report_answers(&open, cx);
         match open.back {
             Back::Sidebar(pane) => self.focus_sidebar_at_session(pane, window, cx),
             Back::Focus(Some(focus)) => window.focus(&focus, cx),
@@ -335,11 +425,12 @@ impl BentermWindow {
         }
     }
 
-    /// Sends the answers to all the questions of the report in one
-    /// message, a line for each in the order of the questions, and
-    /// closes the panel. While a question has no answer nothing goes,
-    /// and the panel names the questions without one; when the agent
-    /// takes no answer now, the panel says why.
+    /// Sends the reply written in the field, or else the answers to all
+    /// the questions of the report in one message, a line for each in
+    /// the order of the questions, and closes the panel. While a
+    /// question has no answer nothing goes, and the panel names the
+    /// questions without one; when the agent takes no answer now, the
+    /// panel says why. What was sent is not kept.
     fn send_report_answers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.report_panel else {
             return;
@@ -348,6 +439,14 @@ impl BentermWindow {
         let Some(checked) = self.checked_report(pane) else {
             return;
         };
+        let reply = open.reply.read(cx).text().trim().to_owned();
+        if !reply.is_empty() || checked.report.decisions.is_empty() {
+            match self.reply_to_session(pane, &reply, cx) {
+                Ok(()) => self.close_report_sent(window, cx),
+                Err(unsent) => self.set_report_note(Some(unsent.reason().to_owned()), cx),
+            }
+            return;
+        }
         let mut lines = Vec::new();
         let mut unanswered = Vec::new();
         for (at, decision) in checked.report.decisions.iter().enumerate() {
@@ -385,8 +484,17 @@ impl BentermWindow {
         // On one line: a terminal that takes no bracketed paste would
         // take a line break for Enter, and send the first answer alone.
         match self.reply_to_session(pane, &lines.join(" "), cx) {
-            Ok(()) => self.close_report(window, cx),
+            Ok(()) => self.close_report_sent(window, cx),
             Err(unsent) => self.set_report_note(Some(unsent.reason().to_owned()), cx),
+        }
+    }
+
+    /// Closes the panel of answers that were sent, and forgets them.
+    fn close_report_sent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.report_panel();
+        self.close_report(window, cx);
+        if let Some(pane) = pane {
+            self.forget_report_answers(pane);
         }
     }
 
@@ -395,7 +503,7 @@ impl BentermWindow {
         let send_row = self
             .report_panel()
             .and_then(|pane| self.checked_report(pane))
-            .map(|checked| first_decision_child(checked) + checked.report.decisions.len());
+            .map(reply_child);
         if let Some(open) = &mut self.report_panel {
             open.note = note;
             if let Some(send_row) = send_row {
@@ -457,7 +565,7 @@ impl BentermWindow {
             .child(crate::design::top_highlight_bar(
                 theme.command_palette.background,
             ))
-            .child(self.report_head(checked, theme, cx))
+            .child(self.report_head(open.pane, checked, theme, cx))
             .child(
                 div()
                     .id("report-panel-body")
@@ -515,12 +623,40 @@ impl BentermWindow {
     /// the button that closes it.
     fn report_head(
         &self,
+        pane: PaneId,
         checked: &CheckedReport,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = &theme.sidebar;
         let report = &checked.report;
+        // An agent behind the window has no workspace to show the diff of.
+        let diff = self.place_of(pane, cx).is_some().then(|| {
+            div()
+                .id("report-panel-diff")
+                .debug_selector(|| "report-panel-diff".into())
+                .flex_none()
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .border_color(crate::design::subtle_border(
+                    colors.border,
+                    theme.command_palette.background,
+                ))
+                .text_size(px(small_text(colors.font_size)))
+                .text_color(hsla(colors.item_text))
+                .cursor_pointer()
+                .hover(|button| button.bg(hsla(colors.item_hover_background)))
+                .child("Open Diff")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_report_diff(window, cx);
+                    }),
+                )
+        });
         let close = div()
             .id("report-panel-close")
             .debug_selector(|| "report-panel-close".into())
@@ -542,11 +678,12 @@ impl BentermWindow {
                 cx.listener(|this, _, window, cx| this.close_report(window, cx)),
             );
         let status = report.status().map(|status| {
-            let (label, color) = match status {
-                ReportStatus::Pass => ("Pass", colors.session_done),
-                ReportStatus::Issues => ("Issues", colors.session_waiting),
-                ReportStatus::Blocked => ("Blocked", colors.session_error),
+            let color = match status {
+                ReportStatus::Pass => colors.session_done,
+                ReportStatus::Issues => colors.session_waiting,
+                ReportStatus::Blocked => colors.session_error,
             };
+            let label = crate::session_rows::report_label(status);
             badge(label, hsla(color), small_text(colors.font_size))
         });
         let goal = (!report.goal.trim().is_empty()).then(|| {
@@ -579,6 +716,7 @@ impl BentermWindow {
                     )
                     .children(status)
                     .child(div().flex_1())
+                    .children(diff)
                     .child(close),
             )
             .child(
@@ -667,6 +805,15 @@ fn first_decision_child(checked: &CheckedReport) -> usize {
         + 1
 }
 
+/// Which part of the body the field for a reply and the send button
+/// are: after the questions, or after the conclusion without any.
+fn reply_child(checked: &CheckedReport) -> usize {
+    match checked.report.decisions.len() {
+        0 => first_decision_child(checked) - 1,
+        questions => first_decision_child(checked) + questions,
+    }
+}
+
 /// The keys of the panel, at its bottom, as the command palette lists
 /// its own. The keys of the questions are there when there are any.
 fn keys_bar(questions: bool, theme: &Theme) -> impl IntoElement {
@@ -702,10 +849,9 @@ fn keys_bar(questions: bool, theme: &Theme) -> impl IntoElement {
         .text_size(px(small_text(colors.font_size)))
         .text_color(hsla(colors.secondary_text))
         .when(questions, |bar| {
-            bar.child(hint("↑ ↓", "Move"))
-                .child(hint("↩", "Choose"))
-                .child(hint("⌘ ↩", "Send"))
+            bar.child(hint("↑ ↓", "Move")).child(hint("↩", "Choose"))
         })
+        .child(hint("⌘ ↩", "Send"))
         .child(hint("Esc", "Close"))
 }
 
@@ -822,8 +968,9 @@ impl BentermWindow {
                 let space = if at == 0 { 6. } else { 10. };
                 parts.push((space, self.decision_box(open, at, decision, theme, cx)));
             }
-            parts.push((10., self.send_row(open.note.clone(), theme, cx)));
         }
+        debug_assert_eq!(parts.len(), reply_child(checked));
+        parts.push((GAP, self.reply_part(open, checked, theme, cx)));
         parts.push((
             GAP,
             section("VERIFIED", theme)
@@ -1065,9 +1212,69 @@ impl BentermWindow {
             .into_any_element()
     }
 
-    /// The end of DECIDE: why the answers did not go, if they did not,
-    /// and the one button that sends them all.
-    fn send_row(&self, note: Option<String>, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The field for a reply, with what it is for when there are
+    /// questions, and under it the send button.
+    fn reply_part(
+        &self,
+        open: &OpenPanel,
+        checked: &CheckedReport,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = &theme.sidebar;
+        let questions = !checked.report.decisions.is_empty();
+        let written = !open.reply.read(cx).text().trim().is_empty();
+        let focus = open.reply.read(cx).focus_handle().clone();
+        let field = div()
+            .id("report-panel-reply")
+            .debug_selector(|| "report-panel-reply".into())
+            .flex()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(RADIUS_CONTROL))
+            .border_1()
+            .border_color(hsla(colors.border))
+            .bg(hsla(colors.field_background))
+            .cursor_text()
+            .child(open.reply.clone())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&focus, cx);
+                }),
+            );
+        let what = questions.then(|| {
+            div()
+                .text_size(px(small_text(colors.font_size)))
+                .text_color(hsla(colors.item_secondary_text))
+                .child("ここに書いた返事は、選んだ答えの代わりに送ります。")
+        });
+        let label = if questions && !written {
+            "Send answers to agent  ⌘↩"
+        } else {
+            "Send reply  ⌘↩"
+        };
+        section("REPLY", theme)
+            .child(field)
+            .children(what)
+            .child(
+                div()
+                    .pt(px(4.))
+                    .child(self.send_row(open.note.clone(), label, theme, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Why the answers did not go, if they did not, and the one button
+    /// that sends them all, or the reply.
+    fn send_row(
+        &self,
+        note: Option<String>,
+        label: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = &theme.sidebar;
         let note = note.map(|note| {
             div()
@@ -1089,7 +1296,7 @@ impl BentermWindow {
             .text_size(px(small_text(colors.font_size)))
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .child("Send answers to agent  ⌘↩")
+            .child(label)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

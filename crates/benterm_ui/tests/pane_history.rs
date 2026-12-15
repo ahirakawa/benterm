@@ -272,6 +272,8 @@ fn the_panes_of_a_closed_workspace_are_passed_over(cx: &mut TestAppContext) {
     let last = place(window, &mut cx);
 
     choose_in_menu(window, "workspace-1", "Close", &mut cx);
+    cx.simulate_prompt_answer("Close Workspace");
+    cx.run_until_parked();
     let workspaces = window
         .update(&mut cx, |root, _, _| root.workspaces().len())
         .unwrap();

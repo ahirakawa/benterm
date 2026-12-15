@@ -133,6 +133,7 @@ fn reads_epic_with_three_sub_issues_two_dependencies_and_one_pr() {
               "state": "OPEN",
               "stateReason": null,
               "url": "https://github.com/octo/demo/issues/11",
+              "subIssuesSummary": { "total": 2 },
               "blockedBy": {
                 "nodes": [
                   {
@@ -197,6 +198,13 @@ EOF\n\
     assert_eq!(epic.issue.state, IssueState::Open);
     assert_eq!(epic.issue.url, "https://github.com/octo/demo/issues/1");
     assert_eq!(epic.sub_issues.len(), 3);
+    // #11 has sub-issues of its own, which are not read with the epic.
+    let parents = |issue: &benterm_github::Issue| issue.has_sub_issues;
+    assert!(parents(&epic.issue));
+    assert_eq!(
+        epic.sub_issues.iter().map(parents).collect::<Vec<_>>(),
+        [false, true, false]
+    );
 
     // Sub-issue #10: closed completed, blocking #11, closed by merged PR #42.
     let sub10 = &epic.sub_issues[0];

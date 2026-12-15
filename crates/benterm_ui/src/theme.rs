@@ -236,9 +236,12 @@ pub struct SidebarTheme {
     pub workspace_colors: [Rgb; WorkspaceColor::COUNT],
     /// The letter on a workspace icon.
     pub workspace_icon_text: Rgb,
-    /// The dots of the session list, by what the agent is doing.
+    /// The marks of the states, by what the agent is doing.
     pub session_working: Rgb,
     pub session_waiting: Rgb,
+    /// An agent whose turn has ended, which the user has yet to look at.
+    pub session_review: Rgb,
+    /// What has gone well or has been closed.
     pub session_done: Rgb,
     /// An agent at its prompt with nothing new, or one still starting.
     pub session_idle: Rgb,
@@ -270,6 +273,7 @@ impl SidebarTheme {
             workspace_icon_text: rgb(w.icon_text),
             session_working: rgb(status.running),
             session_waiting: rgb(status.waiting),
+            session_review: rgb(status.review),
             session_done: rgb(status.done),
             session_idle: rgb(status.idle),
             session_error: rgb(status.error),
@@ -534,13 +538,14 @@ pub struct ToastTheme {
     pub secondary_text: Rgb,
     /// The background under the mouse, which a click takes to the pane.
     pub hover_background: Rgb,
-    /// The dot of an agent that finished.
+    /// The mark of an agent that finished.
     pub done: Rgb,
-    /// The dot of an agent that waits for the user.
+    /// The mark of an agent that waits for the user.
     pub waiting: Rgb,
     /// The dot of a notification a program asked for.
     pub message: Rgb,
-    /// The dot of a program that failed on startup.
+    /// The mark of an agent that stopped on an error, and of a program
+    /// that failed on startup.
     pub error: Rgb,
     pub font_family: String,
     /// In pixels.
@@ -596,11 +601,14 @@ pub struct BoardTheme {
     pub message_line: Rgb,
     /// The edge of what is selected in the graph.
     pub selected_border: Rgb,
-    /// A terminal of the graph whose agent is in none of the four
-    /// states.
+    /// A terminal of the graph whose agent is in no state.
     pub idle: Rgb,
     pub working: Rgb,
     pub waiting: Rgb,
+    /// An agent that has ended its turn, whose work the user has yet to
+    /// look at.
+    pub review: Rgb,
+    /// A task or an issue the user has closed.
     pub done: Rgb,
     pub error: Rgb,
     /// The Epic node color in the issue graph.
@@ -695,6 +703,7 @@ impl BoardTheme {
             idle: rgb(status.idle),
             working: rgb(status.running),
             waiting: rgb(status.waiting),
+            review: rgb(status.review),
             done: rgb(status.done),
             error: rgb(status.error),
             // Matches `--purple` (#b48ef0) in the mock.

@@ -259,7 +259,43 @@ fn an_agent_that_finishes_behind_another_tab_marks_its_pane_tab_and_workspace(
     // The marks are drawn.
     assert!(benterm.cx.debug_bounds("tab-attention-0").is_some());
     assert!(benterm.cx.debug_bounds("tab-attention-1").is_none());
-    assert!(benterm.cx.debug_bounds("workspace-attention-0").is_some());
+    // The row of the workspace says what the agent waits for.
+    assert!(
+        benterm
+            .cx
+            .debug_bounds("workspace-state-0:Awaiting review")
+            .is_some()
+    );
+    assert!(benterm.cx.debug_bounds("workspace-attention-0").is_none());
+    assert!(
+        benterm
+            .cx
+            .debug_bounds("session-state-0:Awaiting review")
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn the_row_of_a_workspace_says_the_state_of_its_agent(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    for (event, state) in [
+        ("UserPromptSubmit", "workspace-state-0:Working"),
+        ("PermissionRequest", "workspace-state-0:Waiting"),
+        ("StopFailure", "workspace-state-0:Error"),
+    ] {
+        benterm.hook(pane, event);
+        assert!(benterm.cx.debug_bounds(state).is_some(), "{state}");
+    }
+    // A turn that ended in view has been seen, and leaves nothing to do.
+    benterm.hook(pane, "UserPromptSubmit");
+    benterm.hook(pane, "Stop");
+    for state in [
+        "workspace-state-0:Working",
+        "workspace-state-0:Awaiting review",
+    ] {
+        assert!(benterm.cx.debug_bounds(state).is_none(), "{state}");
+    }
 }
 
 #[gpui::test]
@@ -384,6 +420,8 @@ fn osc_9_marks_the_pane_and_notifies_its_body(cx: &mut TestAppContext) {
     benterm.wait_until("the mark", |benterm| benterm.marked(behind));
 
     assert!(benterm.tab_marked(workspace, behind_tab));
+    // No state of an agent says it, so the row has the dot.
+    assert!(benterm.cx.debug_bounds("workspace-attention-0").is_some());
     let sent = benterm.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].title.starts_with("Terminal program · "), "{sent:?}");

@@ -2,15 +2,16 @@
 //! the user should see about the config file.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use benterm_config::{
-    AttentionSettings, ConfigEvent, ConfigWatcher, KeySetting, Loaded, PtyLogSettings, Role, Roles,
-    RolesWatcher, StallSettings, TaskAgent, Warning, WorktreeSettings, config_path, load_file,
-    load_roles,
+    AttentionSettings, AutoIssueSettings, ConfigEvent, ConfigWatcher, KeySetting, Loaded,
+    PtyLogSettings, Role, Roles, RolesWatcher, StallSettings, TaskAgent, Warning, WorktreeSettings,
+    config_path, load_file, load_roles,
 };
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
+use crate::auto_issues::AutoRepositories;
 use crate::theme::Theme;
 
 /// Follows the events of the config file.
@@ -24,6 +25,10 @@ pub struct Settings {
     /// Read when a task is made; a task keeps the place it was made at.
     worktrees: WorktreeSettings,
     default_task_agent: Option<TaskAgent>,
+    /// The repositories listed for work on their issues, as written.
+    auto_issues: AutoIssueSettings,
+    /// What the last check of `auto_issues` found.
+    auto_repositories: AutoRepositories,
     /// Read at every look for stalled agents.
     stall: StallSettings,
     /// Whether the app checks the reports of agents. Read when a
@@ -50,6 +55,8 @@ pub struct Settings {
     keys: Vec<KeySetting>,
     /// What binding `keys` found wrong, or put in place of the app's own.
     key_messages: Vec<String>,
+    /// The config file, when the settings come from one.
+    file: Option<PathBuf>,
 }
 
 impl Settings {
@@ -60,6 +67,8 @@ impl Settings {
             scrollback_lines: loaded.config.session.scrollback_lines,
             worktrees: loaded.config.worktrees,
             default_task_agent: loaded.config.tasks.default_agent,
+            auto_issues: loaded.config.auto_issues,
+            auto_repositories: AutoRepositories::default(),
             stall: loaded.config.stall,
             report_check: loaded.config.report.enabled,
             ipc_restricted: loaded.config.ipc.restricted,
@@ -71,7 +80,13 @@ impl Settings {
             role_warnings: Vec::new(),
             keys: loaded.config.keys,
             key_messages: Vec::new(),
+            file: None,
         }
+    }
+
+    /// The config file, when the settings come from one.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 
     /// The roles the window can start, in order of name.
@@ -81,6 +96,25 @@ impl Settings {
 
     pub(crate) fn default_task_agent(&self) -> Option<&TaskAgent> {
         self.default_task_agent.as_ref()
+    }
+
+    pub(crate) fn auto_issues(&self) -> &AutoIssueSettings {
+        &self.auto_issues
+    }
+
+    pub(crate) fn auto_repositories(&self) -> &AutoRepositories {
+        &self.auto_repositories
+    }
+
+    pub(crate) fn set_auto_repositories(&mut self, checked: AutoRepositories) {
+        self.auto_repositories = checked;
+    }
+
+    /// Leaves no repository to use until the next check is done. What the
+    /// last one said stays, so the bar does not flicker.
+    pub(crate) fn clear_auto_repositories(&mut self) {
+        self.auto_repositories.repositories.clear();
+        self.auto_repositories.listed.clear();
     }
 
     /// Takes the roles of the roles directory as it is now.
@@ -145,6 +179,7 @@ impl Settings {
                 self.scrollback_lines = loaded.config.session.scrollback_lines;
                 self.worktrees = loaded.config.worktrees;
                 self.default_task_agent = loaded.config.tasks.default_agent;
+                self.auto_issues = loaded.config.auto_issues;
                 self.stall = loaded.config.stall;
                 self.report_check = loaded.config.report.enabled;
                 self.ipc_restricted = loaded.config.ipc.restricted;
@@ -188,6 +223,7 @@ impl Settings {
             .chain(self.not_watched.iter().cloned())
             .chain(self.warnings.iter().map(Warning::to_string))
             .chain(self.role_warnings.iter().map(Warning::to_string))
+            .chain(self.auto_repositories.left_out.iter().cloned())
             .chain(self.key_messages.iter().cloned())
             .collect()
     }
@@ -244,6 +280,7 @@ impl ConfigFeed {
                 feed
             }
         };
+        feed.settings.file = Some(path.to_owned());
         let roles = path.parent().unwrap_or(Path::new(".")).join("roles");
         let (sender, role_events) = unbounded();
         let on_change = move |roles| {

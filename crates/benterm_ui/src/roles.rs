@@ -9,13 +9,15 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use benterm_config::{Role, Roles};
+use benterm_config::{Agent, Role, Roles, TaskAgent};
 use benterm_ipc::{AgentTarget, CONTROL_TOKEN_ENV, PANE_TOKEN_ENV, ShowAgent, SpawnAgent};
+use benterm_layout::PaneId;
 use benterm_session::Conversation;
 use benterm_terminal::PtyConfig;
-use gpui::{Action, Context, Window};
+use gpui::{Action, Context, Entity, Window};
 
 use crate::agents::executable;
+use crate::terminal_view::TerminalView;
 use crate::{BentermWindow, menu};
 
 /// Starts an agent of the role with this name in a new tab.
@@ -179,14 +181,22 @@ fn role_request(
     shells: &crate::ipc::Shells,
     role: &Role,
     name: String,
+    command: Vec<String>,
+) -> SpawnAgent {
+    request_with_env(shells, &role.env, name, command)
+}
+
+fn request_with_env(
+    shells: &crate::ipc::Shells,
+    env: &[(String, String)],
+    name: String,
     mut command: Vec<String>,
 ) -> SpawnAgent {
     let path = programs_path(shells);
     benterm_config::fit_codex_launch(&mut command, path.as_deref());
     // The login-shell wrapper also sets role variables. Keep tokens out of
     // its arguments, as well as out of the environment overrides.
-    let env: Vec<_> = role
-        .env
+    let env: Vec<_> = env
         .iter()
         .filter(|(name, _)| name != PANE_TOKEN_ENV && name != CONTROL_TOKEN_ENV)
         .cloned()
@@ -211,7 +221,7 @@ pub(crate) fn resume_program(
     role: &Role,
     conversation: &Conversation,
 ) -> Option<PtyConfig> {
-    if role.agent.program() != conversation.agent.id() {
+    if role.agent.name() != conversation.agent.id() {
         return None;
     }
     let mut command = role.agent.launch();
@@ -226,19 +236,136 @@ pub(crate) fn resume_program(
             command.extend(role.launch_options());
             command.extend(["--".to_owned(), id.to_owned()]);
         }
-        // No role starts it.
+        // A role of Antigravity is not taken up again yet.
         benterm_session::Agent::Antigravity => return None,
     }
     let request = role_request(shells, role, role.name.clone(), command);
     crate::agents::program(&request, &shells.pty, shells.login_env.path()).ok()
 }
 
+/// The agent that is started for a task that has none: a role, or the
+/// agent of `tasks.default_agent`.
+enum TaskStarter {
+    Role(Role),
+    Agent(TaskAgent),
+}
+
+impl TaskStarter {
+    /// The name the user knows it by.
+    fn label(&self) -> String {
+        match self {
+            TaskStarter::Role(role) => role.name.clone(),
+            TaskStarter::Agent(agent) => match agent.agent {
+                Agent::Claude => "Claude Code".to_owned(),
+                Agent::Codex => "Codex".to_owned(),
+                Agent::Antigravity => "Antigravity".to_owned(),
+            },
+        }
+    }
+}
+
 impl BentermWindow {
+    /// What would be started for `task`, which has no agent: the task's
+    /// role, or else the default agent of the config, or else the first
+    /// role.
+    fn task_starter(&self, task: u64) -> Option<TaskStarter> {
+        let task = self.task_of_workspace(self.workspace_of_task(task)?)?;
+        let roles = self.settings.roles();
+        let own = task
+            .role
+            .as_ref()
+            .and_then(|name| roles.iter().find(|role| &role.name == name));
+        own.cloned()
+            .map(TaskStarter::Role)
+            .or_else(|| {
+                self.settings
+                    .default_task_agent()
+                    .cloned()
+                    .map(TaskStarter::Agent)
+            })
+            .or_else(|| roles.first().cloned().map(TaskStarter::Role))
+    }
+
+    /// The name of the agent that would be started for `task`, if any
+    /// can be.
+    pub(crate) fn agent_to_start(&self, task: u64) -> Option<String> {
+        self.shells.as_ref()?;
+        self.task_starter(task).map(|starter| starter.label())
+    }
+
+    /// Starts an agent for `task` in a new tab of the task's workspace,
+    /// in its worktree, with `message` as its first message. The tab is
+    /// not selected, so the view on show stays. The task's workspace must
+    /// be the one on view.
+    pub(crate) fn start_task_agent(
+        &mut self,
+        task: u64,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(PaneId, Entity<TerminalView>), String> {
+        let starter = self
+            .task_starter(task)
+            .ok_or_else(|| "there is no role or default agent to start".to_owned())?;
+        let shells = self
+            .shells
+            .clone()
+            .ok_or_else(|| "this window cannot start agents".to_owned())?;
+        let workspace = self.workspace_of_task(task);
+        if workspace != Some(self.selected_workspace()) {
+            return Err("the task's workspace is not on view".to_owned());
+        }
+        let worktree = self
+            .task_of_workspace(self.selected_workspace())
+            .map(|task| task.worktree.clone())
+            .ok_or_else(|| "the task is gone".to_owned())?;
+        let taken: Vec<String> = self.agents(cx).into_iter().map(|row| row.name).collect();
+        let (mut request, role) = match &starter {
+            TaskStarter::Role(role) => {
+                let name = free_name(&role.name, &taken);
+                let request = role_request(&shells, role, name, role.command(message));
+                (request, Some(role.name.clone()))
+            }
+            TaskStarter::Agent(agent) => {
+                let mut command = agent.agent.launch();
+                if let Some(model) = &agent.model {
+                    command.extend(["--model".to_owned(), model.clone()]);
+                }
+                command.extend(agent.agent.prompt_args(message));
+                let name = free_name(agent.agent.program(), &taken);
+                (request_with_env(&shells, &[], name, command), None)
+            }
+        };
+        request.cwd = worktree.to_str().map(str::to_owned);
+        let failed = |error: benterm_ipc::ApiError| {
+            format!("{} did not start: {}", starter.label(), error.message)
+        };
+        let spawned = self
+            .spawn_agent(request, role, &shells, window, cx)
+            .map_err(failed)?;
+        let show = ShowAgent {
+            agent: AgentTarget::Name(spawned.name.clone()),
+            select: false,
+        };
+        self.show_agent(&show, window, cx).map_err(failed)?;
+        let pane = self
+            .agents(cx)
+            .into_iter()
+            .find(|row| row.name == spawned.name)
+            .map(|row| row.pane)
+            .ok_or_else(|| "the agent is gone".to_owned())?;
+        let view = self
+            .terminal_with_id(pane, cx)
+            .ok_or_else(|| "the agent's terminal is gone".to_owned())?;
+        Ok((pane, view))
+    }
+
     /// Takes the roles of the roles directory after a change: the menu
     /// bar and the palette list them, and the bar names the files that
     /// are not roles.
     pub(crate) fn apply_roles(&mut self, roles: Roles, cx: &mut Context<Self>) {
         self.settings.set_roles(roles);
+        self.check_auto_repositories(cx);
         cx.set_menus(menu::menus_with_roles(self.settings.roles()));
         self.dismissed = false;
         cx.notify();

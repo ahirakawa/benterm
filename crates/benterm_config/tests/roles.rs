@@ -598,3 +598,68 @@ fn a_codex_that_does_not_answer_its_help_is_taken_not_to_take_no_daemon() {
     );
     assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
 }
+
+const SURVEYOR: &str = r#"
+name = "surveyor"
+agent = "antigravity"
+model = "claude-sonnet-5-5-low"
+permission_mode = "accept-edits"
+prompt = "- 調べて報告する"
+"#;
+
+#[test]
+fn an_antigravity_role_starts_agy_with_its_model_mode_and_prompt() {
+    let dir = dir_with(&[("surveyor.toml", SURVEYOR)]);
+    let mut roles = load_roles(dir.path());
+    assert_eq!(roles.warnings, []);
+    let role = Role {
+        worker_rules: None,
+        args: vec!["--add-dir".into(), "../docs".into()],
+        ..roles.roles.remove(0)
+    };
+    assert_eq!(role.agent, Agent::Antigravity);
+    // agy takes the first prompt with -i, which keeps the session going,
+    // and takes the word after it as the prompt even when it starts with -.
+    assert_eq!(
+        role.command("PR #1 を見る"),
+        [
+            "agy",
+            "--model",
+            "claude-sonnet-5-5-low",
+            "--mode",
+            "accept-edits",
+            "--add-dir",
+            "../docs",
+            "-i",
+            "- 調べて報告する\n\nPR #1 を見る",
+        ]
+    );
+}
+
+/// A mode of Claude Code left in a role moved to Antigravity is not
+/// dropped without a word: the role is left out, and the warning names
+/// the modes agy has.
+#[test]
+fn a_mode_agy_does_not_have_is_a_warning() {
+    let bad = SURVEYOR.replace("\"accept-edits\"", "\"dontAsk\"");
+    let dir = dir_with(&[("surveyor.toml", &bad)]);
+    let roles = load_roles(dir.path());
+    assert_eq!(roles.roles, []);
+    let text = roles.warnings[0].to_string();
+    assert!(text.contains("dontAsk"), "{text}");
+    assert!(
+        text.contains("agy --mode: accept-edits, auto, plan"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_warning_for_an_unknown_agent_names_antigravity_too() {
+    let bad = REVIEWER.replace("\"claude\"", "\"gemini\"");
+    let dir = dir_with(&[("reviewer.toml", &bad)]);
+    let text = load_roles(dir.path()).warnings[0].to_string();
+    assert!(
+        text.contains("\"claude\", \"codex\" or \"antigravity\""),
+        "{text}"
+    );
+}

@@ -5,8 +5,8 @@
 mod common;
 
 use benterm_task::{
-    AtRisk, CloseError, Git, NewTask, TaskStore, Worktree, close, create,
-    make_worktree_root_private, undo,
+    AtRisk, CloseError, Git, NewTask, TaskErrorKind, TaskStore, Worktree, branch_of_name, close,
+    create, make_worktree_root_private, undo,
 };
 use common::{Repo, branches, commit, git, repo, worktrees};
 
@@ -16,6 +16,7 @@ fn new(repo: &Repo, name: &str) -> NewTask {
         name: name.to_owned(),
         branch: None,
         role: None,
+        issue: None,
         root: repo.root.clone(),
     }
 }
@@ -186,7 +187,7 @@ fn what_cannot_be_a_task_makes_nothing_and_says_why() {
     let repo = repo();
     let store = store(&repo);
     let git_ = Git::default();
-    for name in ["", "a b", "-x", "a..b", "HEAD", "@{-1}"] {
+    for name in ["", "-x", "a..b", "HEAD", "@{-1}"] {
         let error = create(&git_, &store, new(&repo, name)).unwrap_err();
         assert!(!error.to_string().is_empty(), "{name:?}");
     }
@@ -208,6 +209,56 @@ fn what_cannot_be_a_task_makes_nothing_and_says_why() {
     assert_eq!(branches(&repo.path), ["main"]);
     assert_eq!(worktrees(&repo.path), 1);
     assert_eq!(store.tasks().unwrap(), []);
+}
+
+#[test]
+fn the_blanks_of_a_name_become_dashes_in_its_branch() {
+    let repo = repo();
+    let store = store(&repo);
+
+    let task = create(&Git::default(), &store, new(&repo, "fix the  login")).unwrap();
+
+    assert_eq!(task.name, "fix the  login");
+    assert_eq!(task.branch, "fix-the-login");
+    assert_eq!(task.worktree, repo.root.join("benterm/fix-the-login"));
+    assert_eq!(branch_of_name("fix the  login"), "fix-the-login");
+    // A branch that is written is taken as it is.
+    let mut typed = new(&repo, "login");
+    typed.branch = Some("a b".to_owned());
+    let error = create(&Git::default(), &store, typed).unwrap_err();
+    assert_eq!(error.kind(), TaskErrorKind::BadBranchName);
+}
+
+/// The form says these under the name, so they are told apart from the
+/// rest.
+#[test]
+fn what_is_wrong_with_the_name_has_a_kind_of_its_own() {
+    let repo = repo();
+    let store = store(&repo);
+    let git_ = Git::default();
+    git(&repo.path, &["branch", "kanban"]);
+    std::fs::create_dir_all(repo.root.join("benterm/taken")).unwrap();
+    for (name, kind) in [
+        ("  ", TaskErrorKind::NoName),
+        ("a..b", TaskErrorKind::BadBranchName),
+        ("HEAD", TaskErrorKind::BadBranchName),
+        ("kanban", TaskErrorKind::BranchExists),
+        ("taken", TaskErrorKind::WorktreeExists),
+    ] {
+        let error = create(&git_, &store, new(&repo, name)).unwrap_err();
+        assert_eq!(error.kind(), kind, "{name:?}: {error}");
+    }
+    // The form says this under the repository.
+    let mut outside = new(&repo, "x");
+    outside.directory = repo.dir.path().to_owned();
+    let error = create(&git_, &store, outside).unwrap_err();
+    assert_eq!(error.kind(), TaskErrorKind::NotARepository);
+    let error = Git::default().source(repo.dir.path()).unwrap_err();
+    assert_eq!(error.kind(), TaskErrorKind::NotARepository);
+    let error = Git::default()
+        .source(&repo.dir.path().join("not-there"))
+        .unwrap_err();
+    assert_eq!(error.kind(), TaskErrorKind::NotARepository);
 }
 
 #[test]

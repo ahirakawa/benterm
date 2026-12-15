@@ -6,12 +6,13 @@
 //! programs alone have a mark on a square of their own color.
 
 use gpui::{
-    Bounds, Hsla, IntoElement, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, StrokeOptions,
-    Styled, Window, canvas, fill, point, px,
+    AnyElement, Bounds, Hsla, IntoElement, LineCap, LineJoin, PathBuilder, PathStyle, Pixels,
+    StrokeOptions, Styled, Window, canvas, fill, point, px,
 };
 
 use crate::program_icon::ProgramIcon;
 use crate::session_rows::AgentIcon;
+use crate::work_state::WorkState;
 
 /// The width of the lines of an icon.
 const STROKE: f32 = 1.5;
@@ -106,7 +107,67 @@ pub(crate) fn agent(icon: AgentIcon, color: Hsla, side: f32) -> impl IntoElement
     .size(px(side))
 }
 
-/// An eye, for what opens a peek.
+/// The mark of a state, `side` points wide and high: a ring for idle, a
+/// disc for working, a diamond for waiting, an eye for awaiting review, a
+/// cross for an error and a tick for done.
+pub(crate) fn state(state: WorkState, color: Hsla, side: f32) -> AnyElement {
+    if state == WorkState::AwaitingReview {
+        return eye(color, side).into_any_element();
+    }
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| match state {
+            WorkState::Idle => disc(window, bounds, color, 4.8, false),
+            WorkState::Working => disc(window, bounds, color, 5.4, true),
+            WorkState::Waiting => {
+                let scale = f32::from(bounds.size.width) / 16.;
+                let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+                let mut diamond = PathBuilder::fill();
+                diamond.move_to(at(8., 1.));
+                diamond.line_to(at(15., 8.));
+                diamond.line_to(at(8., 15.));
+                diamond.line_to(at(1., 8.));
+                diamond.close();
+                if let Ok(path) = diamond.build() {
+                    window.paint_path(path, color);
+                }
+            }
+            WorkState::Error => {
+                stroke(window, bounds, color, &[(3., 3.), (13., 13.)], false);
+                stroke(window, bounds, color, &[(13., 3.), (3., 13.)], false);
+            }
+            WorkState::Done => {
+                let tick = [(2., 8.8), (6.2, 13.), (14., 3.8)];
+                stroke(window, bounds, color, &tick, false);
+            }
+            WorkState::AwaitingReview => {}
+        },
+    )
+    .flex_none()
+    .size(px(side))
+    .into_any_element()
+}
+
+/// A circle in the middle of the icon, `radius` sixteenths of its side.
+fn disc(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, radius: f32, filled: bool) {
+    let scale = f32::from(bounds.size.width) / 16.;
+    let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
+    let mut circle = if filled {
+        PathBuilder::fill()
+    } else {
+        PathBuilder::stroke(px(STROKE))
+    };
+    let radii = point(px(radius * scale), px(radius * scale));
+    circle.move_to(at(8. - radius, 8.));
+    circle.arc_to(radii, px(0.), false, true, at(8. + radius, 8.));
+    circle.arc_to(radii, px(0.), false, true, at(8. - radius, 8.));
+    circle.close();
+    if let Ok(path) = circle.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// An eye, for what opens a peek and for what waits to be looked at.
 pub(crate) fn eye(color: Hsla, side: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),

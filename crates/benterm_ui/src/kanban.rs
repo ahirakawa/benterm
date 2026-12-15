@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use benterm_session::history::{Record, State};
 use benterm_task::Worktree;
 
+use crate::work_state::WorkState;
+
 /// The columns, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Column {
@@ -154,20 +156,12 @@ pub struct BoardTask {
     pub repository: String,
     /// What became of the worktree, once the task is closed.
     pub closed: Option<Worktree>,
+    /// Whether a workspace of the window shows the task now.
+    pub in_workspace: bool,
     /// The keys in the history of the panes of the task's workspace.
     pub panes: Vec<String>,
     /// Oldest first.
     pub sends: Vec<Sent>,
-}
-
-/// The dot before the name of a card, in the color of a state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dot {
-    Idle,
-    Working,
-    Waiting,
-    Error,
-    Done,
 }
 
 /// A task as the kanban shows it.
@@ -176,9 +170,50 @@ pub struct Card {
     pub task: u64,
     pub name: String,
     pub column: Column,
-    pub dot: Dot,
-    /// The line under the name.
+    pub state: WorkState,
+    /// What the line under the name says after the state; empty when
+    /// there is nothing more to say.
     pub meta: String,
+    /// Whether there is a workspace to go to from the card.
+    pub in_workspace: bool,
+    /// Whether the task is closed with its worktree and branch kept, so
+    /// that they can be removed from the card.
+    pub worktree_kept: bool,
+    /// The key of the pane the card tells about, whose terminal it goes
+    /// to; none while no agent has done anything.
+    pub pane: Option<String>,
+}
+
+impl Card {
+    /// The word of the state, first in the line under the name.
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            WorkState::Idle => Column::NotStarted.label(),
+            state => state.label(),
+        }
+    }
+}
+
+/// How many comments of the review went to the agents.
+fn comments_sent(comments: usize) -> String {
+    format!("コメント {comments}件を送信済み")
+}
+
+/// The agents of `panes`, each once, by what `records` had last of them.
+fn agents<'a>(panes: impl IntoIterator<Item = &'a str>, records: &[Record]) -> String {
+    let mut agents: Vec<&'static str> = Vec::new();
+    for pane in panes {
+        let agent = records
+            .iter()
+            .rev()
+            .filter(|record| record.key == pane)
+            .find_map(|record| record.agent)
+            .map_or("agent", |agent| agent.id());
+        if !agents.contains(&agent) {
+            agents.push(agent);
+        }
+    }
+    agents.join(" + ")
 }
 
 /// The card of `task`, from the records of the agents' history, oldest
@@ -191,38 +226,48 @@ pub fn card(task: &BoardTask, records: &[Record], now_ms: u64) -> Card {
         .collect();
     let events = events(records, &task.panes, &sends);
     let column = column(task.closed.is_some(), &events);
-    let (dot, meta) = match column {
-        Column::NotStarted => (Dot::Idle, task.repository.clone()),
+    // The pane where something happened last, or the one at work that
+    // most needs the user.
+    let last = events.last().map(|event| event.pane.clone());
+    let (state, meta, pane) = match column {
+        Column::NotStarted => (WorkState::Idle, task.repository.clone(), last),
         Column::AgentWorking => at_work(task, records, &events, now_ms),
         Column::AwaitingReview => {
+            let mut meta = agents(events.iter().map(|event| event.pane.as_str()), records);
             let comments: usize = task.sends.iter().map(|sent| sent.comments).sum();
-            let meta = match comments {
-                0 => "no comments sent".to_string(),
-                1 => "1 comment sent".to_string(),
-                n => format!("{n} comments sent"),
-            };
-            (Dot::Done, meta)
+            if comments > 0 {
+                meta = format!("{meta} · {}", comments_sent(comments));
+            }
+            (WorkState::AwaitingReview, meta, last)
         }
         Column::Done => {
             let worktree = match task.closed {
                 Some(Worktree::Removed) => "removed",
                 _ => "kept",
             };
-            (Dot::Done, format!("closed · worktree {worktree}"))
+            (WorkState::Done, format!("worktree {worktree}"), last)
         }
     };
     Card {
         task: task.id,
         name: task.name.clone(),
         column,
-        dot,
+        state,
         meta,
+        in_workspace: task.in_workspace,
+        worktree_kept: task.closed == Some(Worktree::Kept),
+        pane,
     }
 }
 
-/// The dot and the line of a task whose agents are at work: the agents,
-/// and what the one that most needs the user does.
-fn at_work(task: &BoardTask, records: &[Record], events: &[Event], now_ms: u64) -> (Dot, String) {
+/// The state and the line of a task whose agents are at work: the agents,
+/// what the one that most needs the user does, and the pane it is in.
+fn at_work(
+    task: &BoardTask,
+    records: &[Record],
+    events: &[Event],
+    now_ms: u64,
+) -> (WorkState, String, Option<String>) {
     // The last event of each pane at work, in the order the panes
     // first come up.
     let mut last: Vec<&Event> = Vec::new();
@@ -233,18 +278,6 @@ fn at_work(task: &BoardTask, records: &[Record], events: &[Event], now_ms: u64) 
         }
     }
     last.retain(|event| event.happening.at_work());
-    let mut agents: Vec<&'static str> = Vec::new();
-    for event in &last {
-        let agent = records
-            .iter()
-            .rev()
-            .filter(|record| record.key == event.pane)
-            .find_map(|record| record.agent)
-            .map_or("agent", |agent| agent.id());
-        if !agents.contains(&agent) {
-            agents.push(agent);
-        }
-    }
     let urgency = |happening: Happening| match happening {
         Happening::Waiting => 0,
         Happening::Error => 1,
@@ -252,15 +285,14 @@ fn at_work(task: &BoardTask, records: &[Record], events: &[Event], now_ms: u64) 
         _ => 3,
     };
     let Some(first) = last.iter().min_by_key(|event| urgency(event.happening)) else {
-        return (Dot::Working, String::new());
+        return (WorkState::Working, String::new(), None);
     };
-    let (dot, what) = match first.happening {
-        Happening::Waiting => (Dot::Waiting, "waiting for input".to_string()),
-        Happening::Error => (Dot::Error, "stopped on an error".to_string()),
-        Happening::Working => {
-            let minutes = now_ms.saturating_sub(first.at_ms) / 60_000;
-            (Dot::Working, format!("working {minutes} min"))
-        }
+    let minutes = now_ms.saturating_sub(first.at_ms) / 60_000;
+    let since = format!("{minutes} min");
+    let (state, what) = match first.happening {
+        Happening::Waiting => (WorkState::Waiting, since),
+        Happening::Error => (WorkState::Error, since),
+        Happening::Working => (WorkState::Working, since),
         _ => {
             let comments = task
                 .sends
@@ -268,12 +300,10 @@ fn at_work(task: &BoardTask, records: &[Record], events: &[Event], now_ms: u64) 
                 .rev()
                 .find(|sent| sent.pane == first.pane && sent.at_ms == first.at_ms)
                 .map_or(0, |sent| sent.comments);
-            let what = match comments {
-                1 => "1 comment sent".to_string(),
-                n => format!("{n} comments sent"),
-            };
-            (Dot::Working, what)
+            (WorkState::Working, comments_sent(comments))
         }
     };
-    (dot, format!("{} · {what}", agents.join(" + ")))
+    let agents = agents(last.iter().map(|event| event.pane.as_str()), records);
+    let meta = format!("{agents} · {what}");
+    (state, meta, Some(first.pane.clone()))
 }

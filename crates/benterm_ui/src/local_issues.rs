@@ -106,6 +106,10 @@ fn issue(issues: &LocalIssues, local: &LocalIssue) -> Issue {
             .parent
             .and_then(|number| issues.issue(number))
             .map(reference),
+        has_sub_issues: issues
+            .issues
+            .iter()
+            .any(|other| other.parent == Some(local.number)),
         blocked_by: references(&mut local.blocked_by.iter().copied()),
         // The file says what blocks an issue. What an issue blocks is
         // the same said from the other side.

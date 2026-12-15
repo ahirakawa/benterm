@@ -1366,7 +1366,7 @@ fn role(
             let loaded = loaded()?;
             let mut lines = String::new();
             for role in &loaded.roles {
-                let line = [role.name.as_str(), role.agent.program(), &role.description].join(" ");
+                let line = [role.name.as_str(), role.agent.name(), &role.description].join(" ");
                 lines.push_str(line.trim_end());
                 lines.push('\n');
             }

@@ -4,6 +4,10 @@
 //! Which column a task is in comes from [`crate::kanban`]. A card that
 //! changed its column since the board last dealt the cards pulses
 //! twice, as a band that begins does.
+//!
+//! The whole card of a task that a workspace shows is pressed to go to
+//! its terminal, and has a mark at its right end that says so. The card
+//! of a task without a workspace goes nowhere, and has none.
 
 use std::f32::consts::TAU;
 use std::path::PathBuf;
@@ -15,13 +19,16 @@ use benterm_task::{PullRequestLink, TaskStore};
 use gpui::prelude::FluentBuilder;
 
 use gpui::{
-    Animation, AnimationExt, AppContext, Context, ElementId, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    Animation, AnimationExt, AppContext, ClickEvent, Context, ElementId, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText, div,
+    px,
 };
 
-use super::{PULSE, ProgressBoard, now_ms};
-use crate::kanban::{Card, Column, Dot};
+use super::{BoardEvent, PULSE, ProgressBoard, now_ms};
+use crate::kanban::{Card, Column};
+use crate::session_list::STATE_MARK;
 use crate::terminal_view::hsla;
+use crate::work_state::WorkState;
 
 /// The least height of the kanban, so that a tall timeline leaves room
 /// for a card or two.
@@ -33,6 +40,7 @@ impl ProgressBoard {
         repository: Option<PathBuf>,
         branches: Vec<(u64, String, String)>,
         store: Arc<TaskStore>,
+        github: Github,
         cx: &mut Context<Self>,
     ) {
         if self.repository != repository {
@@ -42,6 +50,7 @@ impl ProgressBoard {
             cx.notify();
         }
         self.pr_store = Some(store);
+        self.pr_github = github;
         self.pr_branches = branches;
         self.refresh_pull_requests(cx);
     }
@@ -76,8 +85,8 @@ impl ProgressBoard {
         }
 
         self.last_pr_refresh = Some(Instant::now());
+        let github = self.pr_github.clone();
         let fetch = cx.background_spawn(async move {
-            let github = Github::default();
             let Ok(repository) = github.repository_from_dir(&directory) else {
                 return Vec::new();
             };
@@ -148,7 +157,7 @@ impl ProgressBoard {
                         PullRequestState::Closed => "closed",
                         PullRequestState::Merged => {
                             card.column = Column::Done;
-                            card.dot = Dot::Done;
+                            card.state = WorkState::Done;
                             "merged"
                         }
                     };
@@ -170,20 +179,90 @@ impl ProgressBoard {
         changed
     }
 
-    fn dot_color(&self, dot: Dot) -> gpui::Hsla {
-        let theme = &self.theme;
-        hsla(match dot {
-            Dot::Idle => theme.idle,
-            Dot::Working => theme.working,
-            Dot::Waiting => theme.waiting,
-            Dot::Error => theme.error,
-            Dot::Done => theme.done,
-        })
+    /// The cards that can be opened, as they are drawn: column by column,
+    /// each with its column and its place in it.
+    fn cards_to_open(&self) -> Vec<(u64, usize, usize)> {
+        let mut cards = Vec::new();
+        for (index, column) in Column::ALL.into_iter().enumerate() {
+            if column == Column::Done && !self.show_completed {
+                continue;
+            }
+            let of_column = self.cards.iter().filter(|card| card.column == column);
+            for (position, card) in of_column.enumerate() {
+                if card.in_workspace {
+                    cards.push((card.task, index, position));
+                }
+            }
+        }
+        cards
     }
 
-    fn card_element(&self, card: &Card, place: (usize, usize)) -> gpui::AnyElement {
+    /// The task of the card the keyboard is on, if the card is on view.
+    pub fn selected_card(&self) -> Option<u64> {
+        self.selected_card
+            .filter(|_| self.selected_card_position().is_some())
+    }
+
+    pub(super) fn selected_card_position(&self) -> Option<usize> {
+        let selected = self.selected_card?;
+        self.cards_to_open()
+            .iter()
+            .position(|(task, ..)| *task == selected)
+    }
+
+    /// Selects the card after or before the selected one, or the first
+    /// without one. Returns whether there is one: before the first come
+    /// the rows of the panel.
+    pub(super) fn select_card_by(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        let cards = self.cards_to_open();
+        let next = match self.selected_card_position() {
+            None => Some(0),
+            Some(position) => position.checked_add_signed(step),
+        };
+        let Some((task, column, position)) =
+            next.and_then(|next| cards.get(next.min(cards.len().saturating_sub(1))))
+        else {
+            return false;
+        };
+        self.selected_card = Some(*task);
+        // Only one of the rows, the nodes and the cards is selected.
+        self.selected = None;
+        self.selected_node = None;
+        self.card_scrolls[*column].scroll_to_item(*position);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn open_selected_card(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.selected_card() else {
+            return;
+        };
+        let card = self.cards.iter().find(|card| card.task == task);
+        let place = card
+            .and_then(|card| card.pane.as_ref())
+            .and_then(|key| self.places.get(key));
+        cx.emit(BoardEvent::OpenTask(task, place.map(|place| place.pane)));
+    }
+
+    fn card_element(
+        &self,
+        card: &Card,
+        place: (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let theme = &self.theme;
+        let task = card.task;
+        let selected = self.selected_card == Some(task) && card.in_workspace;
         let selector = format!("kanban-card-{}-{}", place.0, place.1);
+        let state = card.state;
+        let state_color = hsla(state.board_color(theme));
+        // The word of the state is in its color. No state has none.
+        let word = card.state_label();
+        let line = match card.meta.as_str() {
+            "" => word.to_owned(),
+            meta => format!("{word} · {meta}"),
+        };
+        let word = (state != WorkState::Idle).then(|| (0..word.len(), state_color.into()));
         let element = div()
             .id(ElementId::Name(format!("kanban-card-{}", card.task).into()))
             .debug_selector(move || selector)
@@ -195,6 +274,22 @@ impl ProgressBoard {
             .border_1()
             .border_color(hsla(theme.border))
             .rounded(px(crate::theme::RADIUS_CARD))
+            .when(card.in_workspace, |card| {
+                card.cursor_pointer()
+                    .hover(|card| card.bg(hsla(theme.row_hover_background)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.selected_pickup = None;
+                        this.selected = None;
+                        this.selected_node = None;
+                        this.selected_card = Some(task);
+                        this.open_selected_card(cx);
+                        cx.notify();
+                    }))
+            })
+            .when(selected, |card| {
+                card.bg(hsla(theme.row_hover_background))
+                    .border_color(hsla(theme.selected_border))
+            })
             .child(
                 div()
                     .flex()
@@ -203,21 +298,64 @@ impl ProgressBoard {
                     .text_color(hsla(theme.title_text))
                     .child(
                         div()
+                            .debug_selector(move || {
+                                format!("kanban-state-{}-{}:{}", place.0, place.1, state.label())
+                            })
                             .flex_none()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(self.dot_color(card.dot)),
+                            .child(crate::icons::state(state, state_color, STATE_MARK)),
                     )
-                    .child(div().overflow_hidden().child(card.name.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(card.name.clone()),
+                    )
+                    .when(card.in_workspace, |line| {
+                        line.child(
+                            div()
+                                .debug_selector(move || {
+                                    format!("kanban-card-open-{}-{}", place.0, place.1)
+                                })
+                                .flex_none()
+                                .text_color(hsla(theme.label_text))
+                                .child("›"),
+                        )
+                    }),
             )
             .child(
                 div()
                     .mt(px(4.))
                     .overflow_hidden()
                     .text_size(px(crate::theme::small_text(theme.font_size)))
-                    .text_color(hsla(theme.axis_text))
-                    .child(card.meta.clone()),
-            );
+                    .text_color(hsla(theme.label_text))
+                    .child(StyledText::new(line).with_highlights(word)),
+            )
+            .when(card.worktree_kept, |card| {
+                card.child(
+                    div().flex().mt(px(6.)).child(
+                        div()
+                            .id(ElementId::Name(format!("kanban-card-remove-{task}").into()))
+                            .debug_selector(move || {
+                                format!("kanban-card-remove-{}-{}", place.0, place.1)
+                            })
+                            .min_w_0()
+                            .px(px(6.))
+                            .rounded(px(crate::theme::RADIUS_CARD))
+                            .border_1()
+                            .border_color(hsla(theme.border))
+                            .cursor_pointer()
+                            .hover(|button| button.bg(hsla(theme.row_hover_background)))
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .text_color(hsla(theme.label_text))
+                            .child("Remove Worktree")
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(BoardEvent::RemoveWorktree(task));
+                            })),
+                    ),
+                )
+            });
         let moved = self.moved.get(&card.task).copied();
         match moved.filter(|_| self.shown_ms.is_some()) {
             Some(at_ms) => {
@@ -238,13 +376,59 @@ impl ProgressBoard {
         }
     }
 
+    /// Shows the cards of the closed tasks, or hides them.
+    pub(super) fn toggle_completed(&mut self, cx: &mut Context<Self>) {
+        self.show_completed = !self.show_completed;
+        cx.notify();
+    }
+
+    /// What the kanban says while the repository has no task: that
+    /// there is none, and a button that opens the form for one.
+    fn new_task_line(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = &self.theme;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .text_color(hsla(theme.label_text))
+            .child("まだタスクがありません。")
+            .child(
+                div()
+                    .id("kanban-new-task")
+                    .debug_selector(|| "kanban-new-task".into())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(4.))
+                    .rounded(px(crate::theme::RADIUS_CONTROL))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(hsla(theme.selected_border))
+                    .hover(|button| button.bg(hsla(theme.row_hover_background)))
+                    .text_color(hsla(theme.title_text))
+                    .child("New Task")
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .child("⇧⌘N"),
+                    )
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(crate::NewTask), cx);
+                    })),
+            )
+    }
+
     pub(super) fn kanban(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = &self.theme;
         let repository = self
             .repository
             .as_deref()
             .map(crate::sidebar_rows::repository_name);
-        let columns = Column::ALL
+        let openable = !self.cards_to_open().is_empty();
+        let columns: Vec<_> = Column::ALL
             .into_iter()
             .enumerate()
             .filter(|(_, column)| self.show_completed || *column != Column::Done)
@@ -283,11 +467,13 @@ impl ProgressBoard {
                             .flex_col()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.card_scrolls[index])
                             .children(cards.iter().enumerate().map(|(position, card)| {
-                                self.card_element(card, (index, position))
+                                self.card_element(card, (index, position), cx)
                             })),
                     )
-            });
+            })
+            .collect();
         div()
             .id("kanban")
             .flex()
@@ -301,13 +487,46 @@ impl ProgressBoard {
                         .flex()
                         .justify_between()
                         .items_center()
+                        .gap(px(12.))
                         .text_color(hsla(theme.label_text))
-                        .child(name)
+                        // In a narrow window the name gives way to what it
+                        // is, the keys and the button.
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(div().min_w_0().truncate().child(name))
+                                // The rest of the board has every workspace.
+                                .child(
+                                    div()
+                                        .debug_selector(|| "kanban-scope".into())
+                                        .flex_none()
+                                        .text_size(px(crate::theme::small_text(theme.font_size)))
+                                        .text_color(hsla(theme.axis_text))
+                                        .child("選んだワークスペースのリポジトリ"),
+                                ),
+                        )
+                        .when(openable, |line| {
+                            line.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(crate::theme::small_text(theme.font_size)))
+                                    .child("↑ / ↓ で選ぶ · ↵ でターミナルを開く"),
+                            )
+                        })
                         .child(
                             div()
                                 .id("toggle-completed-tasks")
                                 .debug_selector(|| "toggle-completed-tasks".into())
                                 .self_end()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
                                 .cursor_pointer()
                                 .text_color(hsla(theme.label_text))
                                 .child(if self.show_completed {
@@ -315,12 +534,17 @@ impl ProgressBoard {
                                 } else {
                                     "Show completed"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_completed = !this.show_completed;
-                                    cx.notify();
-                                })),
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::small_text(theme.font_size)))
+                                        .child("C"),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_completed(cx))),
                         ),
                 )
+            })
+            .when(repository.is_some() && self.cards.is_empty(), |panel| {
+                panel.child(self.new_task_line(cx))
             })
             .when(repository.is_some() || !self.cards.is_empty(), |panel| {
                 panel.child(

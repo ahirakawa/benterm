@@ -23,6 +23,7 @@ use crate::review::{self, Readiness, ReviewSent};
 use crate::terminal_view::hsla;
 use crate::{BentermWindow, TerminalView, sidebar};
 use benterm_layout::{PaneId, WorkspaceId};
+use benterm_task::IssueSource;
 use benterm_terminal::WriteError;
 use std::time::SystemTime;
 
@@ -47,12 +48,14 @@ pub(crate) const VIEW_SWITCH_WIDTH: f32 = 330.;
 /// The space left and right of a tab's label.
 const TAB_PADDING: f32 = 14.;
 
-/// Binds Cmd-Shift-B and Cmd-Shift-G, which work anywhere in the window.
+/// Binds Cmd-Shift-B, Cmd-Shift-G and Cmd-Shift-I, which work anywhere in
+/// the window.
 pub fn bind_keys(cx: &mut App) {
     let context = Some(sidebar::KEY_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-shift-b", ToggleProgressBoard, context),
         KeyBinding::new("cmd-shift-g", ToggleDiff, context),
+        KeyBinding::new("cmd-shift-i", ToggleIssues, context),
     ]);
 }
 
@@ -145,7 +148,7 @@ impl BentermWindow {
     /// of the tabs and panes, the first that runs an agent the window
     /// started, such as the one of the task's role, or else the first
     /// whose screen shows an agent.
-    pub(crate) fn task_agent(&self, task: u64, cx: &App) -> Option<(PaneId, Entity<TerminalView>)> {
+    pub fn task_agent(&self, task: u64, cx: &App) -> Option<(PaneId, Entity<TerminalView>)> {
         let workspace = self.workspace_of_task(task)?;
         let started: Vec<u64> = self.agents(cx).iter().map(|row| row.pane.get()).collect();
         let tabs = self.workspaces.get(workspace)?.content().tabs.read(cx);
@@ -174,7 +177,13 @@ impl BentermWindow {
     /// if the agent may take them now, or with `confirmed` once the user
     /// said yes to an agent that is not waiting for input. Otherwise the
     /// diff asks, or says why not.
-    fn send_review(&mut self, task: u64, confirmed: bool, cx: &mut Context<Self>) {
+    fn send_review(
+        &mut self,
+        task: u64,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(diff) = self.diff.as_ref().map(|open| open.view.clone()) else {
             return;
         };
@@ -194,17 +203,38 @@ impl BentermWindow {
                 exited: terminal.has_exited(),
             }
         });
-        let readiness = review::readiness(pane);
+        let mut readiness = review::readiness(pane);
+        if target.is_none()
+            && let Readiness::Refuse(reason) = &readiness
+            && let Some(agent) = self.agent_to_start(task)
+        {
+            readiness = Readiness::Start {
+                reason: reason.clone(),
+                agent,
+            };
+        }
         let go = match readiness {
             Readiness::Ready => true,
-            Readiness::Confirm(_) => confirmed,
+            Readiness::Confirm(_) | Readiness::Start { .. } => confirmed,
             Readiness::Refuse(_) => false,
         };
-        let Some((pane, view)) = target.filter(|_| go) else {
+        if !go {
             diff.update(cx, |diff, cx| diff.ask(Some(readiness), cx));
             return;
-        };
+        }
         let Some(outgoing) = diff.read(cx).outgoing(task) else {
+            return;
+        };
+        let Some((pane, view)) = target else {
+            // The comments are the first message of the agent started
+            // for them, so it does not have to be waited for.
+            match self.start_task_agent(task, &outgoing.text, window, cx) {
+                Ok((pane, _)) => self.review_went(task, pane, &outgoing.ids, cx),
+                Err(error) => {
+                    let refused = Readiness::Refuse(format!("The agent did not start: {error}"));
+                    diff.update(cx, |diff, cx| diff.ask(Some(refused), cx));
+                }
+            }
             return;
         };
         // Pasted, with Enter after it in the same write, as `agent.send`
@@ -219,12 +249,18 @@ impl BentermWindow {
             return;
         }
         self.owe_turn(pane, &view, cx);
-        diff.update(cx, |diff, cx| diff.mark_sent(task, &outgoing.ids, cx));
+        self.review_went(task, pane, &outgoing.ids, cx);
+    }
+
+    /// Marks the comments `ids` of `task` as sent to the agent of `pane`.
+    fn review_went(&mut self, task: u64, pane: PaneId, ids: &[u64], cx: &mut Context<Self>) {
         if let Some(open) = &mut self.diff {
+            open.view
+                .update(cx, |diff, cx| diff.mark_sent(task, ids, cx));
             open.sends.push(ReviewSent {
                 task,
                 pane,
-                comments: outgoing.ids.len(),
+                comments: ids.len(),
                 at: SystemTime::now(),
             });
         }
@@ -244,7 +280,7 @@ impl BentermWindow {
         reader: std::sync::Arc<dyn EpicReader>,
         cx: &mut Context<Self>,
     ) {
-        self.epic_reader = reader.clone();
+        self.epic_reader = Some(reader.clone());
         if let Some(open) = &self.issues {
             open.view.update(cx, |view, _| view.set_reader(reader));
         }
@@ -329,20 +365,37 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         let view = self.issues_view_made(window, cx);
-        let github = self.epic_reader.clone();
+        let github = self.github_reader();
         view.update(cx, |view, cx| {
-            // The reader is changed only between GitHub and the file,
-            // so that the one a test has set stays.
-            if view.is_local() != local {
-                view.set_reader(if local {
-                    std::sync::Arc::new(crate::local_issues::LocalEpicReader::default())
-                } else {
-                    github
-                });
+            // The file's reader is kept, with what it has read. The one
+            // of GitHub is made again, for the `PATH` the panes have now.
+            if local {
+                if !view.is_local() {
+                    view.set_reader(std::sync::Arc::new(
+                        crate::local_issues::LocalEpicReader::default(),
+                    ));
+                }
+            } else {
+                view.set_reader(github);
             }
             view.open_target(target, cx);
         });
         self.show_view(MainView::Issues, window, cx);
+    }
+
+    /// Shows the Issues tab on the local issue `number` of the repository
+    /// whose main checkout is `repository`.
+    pub fn open_local_issue_in(
+        &mut self,
+        repository: std::path::PathBuf,
+        number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_local_issues_in(repository, window, cx);
+        if let Some(view) = self.issue_graph_view() {
+            view.update(cx, |view, _| view.select_once_read(number));
+        }
     }
 
     /// The directory the Issues tab reads for, or the one of the focused pane.
@@ -399,6 +452,13 @@ impl BentermWindow {
             window,
             cx,
         );
+    }
+
+    /// How many comments on `task`'s diff were written and not sent.
+    pub(crate) fn unsent_comments(&self, task: u64, cx: &App) -> usize {
+        self.diff
+            .as_ref()
+            .map_or(0, |open| open.view.read(cx).unsent_count(task, cx))
     }
 
     /// The diff, while it is shown.
@@ -532,12 +592,16 @@ impl BentermWindow {
         }
         let theme = self.settings.theme().board.clone();
         let form_theme = self.settings.theme().command_palette.clone();
-        let reader = self.epic_reader.clone();
+        let reader = self.github_reader();
+        let mark_store = self.issue_marks.clone();
         let view = cx.new(|cx| {
             let mut view = IssueGraphView::new(theme, reader, cx);
             view.set_form_theme(form_theme);
+            view.set_mark_store(mark_store);
             view
         });
+        let roots = self.pickups_roots();
+        view.update(cx, |view, cx| view.set_auto_repositories(roots, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             IssueGraphEvent::Leave => this.show_view(MainView::Terminals, window, cx),
             // From the graph, both stay with what the graph shows:
@@ -555,6 +619,12 @@ impl BentermWindow {
             }
             IssueGraphEvent::OpenLocalIssues => this.open_local_issues(window, cx),
             IssueGraphEvent::TaskRepositoriesChanged => this.sync_issues(cx),
+            IssueGraphEvent::OpenFile(path) => {
+                // The system opens a file URL in the app it opens the file with.
+                if let Ok(url) = url::Url::from_file_path(path) {
+                    cx.open_url(url.as_str());
+                }
+            }
             IssueGraphEvent::OpenUrl(url) => {
                 let _ = this.open_browser(
                     Some(url),
@@ -593,7 +663,13 @@ impl BentermWindow {
         let Some(matching) = open.view.read(cx).matching_repositories() else {
             return;
         };
-        let states = self.issue_agent_states(|path| matching.contains(path), cx);
+        let source = if open.view.read(cx).is_local() {
+            IssueSource::Local
+        } else {
+            IssueSource::Github
+        };
+        let tasks = self.tasks().into_iter().map(|row| row.task).collect();
+        let states = self.issue_agent_states(source, |path| matching.contains(path), cx);
         let repositories = self.open_task_repositories();
         let details = self
             .tasks()
@@ -603,7 +679,7 @@ impl BentermWindow {
                 if row.task.closed.is_some() || !matching.contains(&row.task.repository) {
                     return None;
                 }
-                let issue = benterm_task::issue_number_in_branch(&row.task.branch)?;
+                let issue = benterm_task::issue_of_task(&row.task, source)?;
                 Some((
                     issue,
                     IssueTaskDetails {
@@ -618,6 +694,7 @@ impl BentermWindow {
             issues.set_task_repositories(repositories, cx);
             issues.set_agent_states(states, cx);
             issues.set_task_details(details, cx);
+            issues.set_tasks(tasks, cx);
         });
     }
 
@@ -695,8 +772,12 @@ impl BentermWindow {
         self.epic_prompt.as_ref().map(prompt_overlay)
     }
 
-    pub fn default_epic_reader() -> std::sync::Arc<dyn EpicReader> {
-        std::sync::Arc::new(GithubEpicReader::default())
+    /// The reader of GitHub for the Issues tab: the one a test has set,
+    /// or `gh` on the panes' `PATH`.
+    fn github_reader(&self) -> std::sync::Arc<dyn EpicReader> {
+        self.epic_reader.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(GithubEpicReader::new(self.github(self.shells.as_ref())))
+        })
     }
 
     /// The diff, made the first time it is asked for.
@@ -709,7 +790,7 @@ impl BentermWindow {
         let view = cx.new(|cx| DiffView::new(theme, git, cx));
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             DiffEvent::Leave => this.show_view(MainView::Terminals, window, cx),
-            DiffEvent::Send { task, confirmed } => this.send_review(*task, *confirmed, cx),
+            DiffEvent::Send { task, confirmed } => this.send_review(*task, *confirmed, window, cx),
         });
         self.diff = Some(OpenDiff {
             view: view.clone(),
@@ -745,7 +826,12 @@ impl BentermWindow {
             return open.view.clone();
         }
         let theme = self.settings.theme().board.clone();
-        let view = cx.new(|cx| ProgressBoard::new(theme, cx));
+        let pickups = self.pickups.list().cloned();
+        let view = cx.new(|cx| {
+            let mut board = ProgressBoard::new(theme, cx);
+            board.set_pickups(pickups, cx);
+            board
+        });
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             BoardEvent::Leave => this.show_view(MainView::Terminals, window, cx),
             BoardEvent::Open(pane) => {
@@ -755,7 +841,20 @@ impl BentermWindow {
                     this.peek(*pane, window, cx);
                 }
             }
+            BoardEvent::OpenTask(task, pane) => {
+                if pane.is_none_or(|pane| !this.show_pane(pane, window, cx))
+                    && let Some(workspace) = this.workspace_of_task(*task)
+                {
+                    let _ = this.workspaces.select(workspace);
+                    this.focus_selected(window, cx);
+                    this.look(window, cx);
+                }
+            }
+            BoardEvent::RemoveWorktree(task) => this.ask_to_remove_worktree(*task, window, cx),
             BoardEvent::Refresh => this.sync_graph(cx),
+            BoardEvent::OpenIssue(repository, number) => {
+                this.open_local_issue_in(repository.clone(), *number, window, cx)
+            }
             BoardEvent::OpenTerminal(id) => {
                 let id = benterm_ipc::PaneId::new(*id);
                 if let Ok((pane, _)) = this.find_terminal(id, cx)
@@ -880,8 +979,10 @@ impl BentermWindow {
     /// The bar above a view that has no tabs of its own, with the name
     /// of the view where the tabs of the terminals are.
     /// The bar is an empty part of the window's top row.
-    fn view_bar(&self, leading_inset: f32) -> impl IntoElement {
+    fn view_bar(&self, leading_inset: f32, cx: &App) -> impl IntoElement {
         let theme = &self.settings.theme().tabs;
+        let heading = self.view_heading(cx);
+        let selector = format!("view-bar-heading:{heading}");
         div()
             .id("view-bar")
             .debug_selector(|| "view-bar".into())
@@ -900,8 +1001,34 @@ impl BentermWindow {
             .child(
                 div()
                     .debug_selector(|| "view-bar-label".into())
-                    .child(self.main_view.label()),
+                    .min_w_0()
+                    .truncate()
+                    .child(
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .child(heading),
+                    ),
             )
+    }
+
+    /// The name of the view, and whose it is: the selected workspace's
+    /// for the diff, every workspace's for the progress board, and the
+    /// repository's for the issues.
+    fn view_heading(&self, cx: &App) -> String {
+        let view = self.main_view.label();
+        let whose = match self.main_view {
+            MainView::Terminals => None,
+            MainView::Diff => Some(self.drawn_label(self.selected_workspace(), cx)),
+            MainView::ProgressBoard => Some("All workspaces".to_owned()),
+            MainView::Issues => self.issue_graph_view().and_then(|view| {
+                let model = view.read(cx).model()?;
+                Some(crate::local_issues::repository_label(&model.repository))
+            }),
+        };
+        match whose {
+            Some(whose) => format!("{view} · {whose}"),
+            None => view.to_owned(),
+        }
     }
 
     /// The bar of views over what the pane area shows, and under it the
@@ -1009,7 +1136,9 @@ impl BentermWindow {
                         inset_border
                     })
                     .overflow_hidden()
-                    .when(!tabs_shown, |area| area.child(self.view_bar(leading_inset)))
+                    .when(!tabs_shown, |area| {
+                        area.child(self.view_bar(leading_inset, cx))
+                    })
                     // Before what is shown, as the bar of the views was: GPUI
                     // looks the keys of the commands up in the contexts of what
                     // was drawn last, which has to be the focused pane. Nothing
@@ -1076,6 +1205,8 @@ mod issue_detail_tests {
             })
             .unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
+        // Wide enough for the details beside the list.
+        cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(800.)));
         let (first, task) = window
             .update(&mut cx, |root, window, cx| {
                 let first = root.selected_workspace();
@@ -1128,7 +1259,7 @@ mod issue_detail_tests {
                             .status
                     })
                     .unwrap(),
-                crate::issue_graph::IssueNodeStatus::Assigned
+                crate::issue_graph::IssueNodeStatus::NoAgent
             );
             cx.run_until_parked();
             let button = cx

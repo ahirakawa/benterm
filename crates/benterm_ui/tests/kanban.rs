@@ -4,7 +4,8 @@
 use benterm_session::Agent;
 use benterm_session::history::{Record, State, Waiting};
 use benterm_task::Worktree;
-use benterm_ui::kanban::{BoardTask, Column, Dot, Event, Happening, Sent, card, column, events};
+use benterm_ui::kanban::{BoardTask, Column, Event, Happening, Sent, card, column, events};
+use benterm_ui::work_state::WorkState;
 use proptest::prelude::*;
 
 fn record(at_ms: u64, key: &str, agent: Option<Agent>, state: State) -> Record {
@@ -232,22 +233,42 @@ fn task(panes: &[&str]) -> BoardTask {
         name: "add-export-csv".into(),
         repository: "api".into(),
         closed: None,
+        in_workspace: true,
         panes: panes.iter().map(|pane| pane.to_string()).collect(),
         sends: Vec::new(),
     }
 }
 
-fn shown(task: &BoardTask, records: &[Record], now_ms: u64) -> (Column, Dot, String) {
+fn shown(task: &BoardTask, records: &[Record], now_ms: u64) -> (Column, WorkState, String) {
     let card = card(task, records, now_ms);
     assert_eq!((card.task, card.name.as_str()), (7, "add-export-csv"));
-    (card.column, card.dot, card.meta)
+    (card.column, card.state, card.meta)
+}
+
+#[test]
+fn a_card_says_its_state_with_the_word_of_every_screen() {
+    let of = |records: &[Record]| card(&task(&["a"]), records, 100).state_label();
+    let claude = Some(Agent::Claude);
+    assert_eq!(of(&[]), "Not started");
+    for (state, word) in [
+        (State::Working, "Working"),
+        (State::Waiting(Waiting::Permission), "Waiting"),
+        (State::Error, "Error"),
+        (State::Done, "Awaiting review"),
+    ] {
+        assert_eq!(of(&[record(10, "a", claude, state)]), word);
+    }
+    let mut closed = task(&["a"]);
+    closed.closed = Some(Worktree::Kept);
+    let done = record(10, "a", claude, State::Done);
+    assert_eq!(card(&closed, &[done], 100).state_label(), "Done");
 }
 
 #[test]
 fn a_task_not_started_shows_its_repository() {
     assert_eq!(
         shown(&task(&["a"]), &[], 0),
-        (Column::NotStarted, Dot::Idle, "api".into())
+        (Column::NotStarted, WorkState::Idle, "api".into())
     );
 }
 
@@ -266,8 +287,8 @@ fn a_working_agent_shows_how_long_it_has_worked() {
         shown(&task(&["a"]), &records, 42 * MINUTE),
         (
             Column::AgentWorking,
-            Dot::Working,
-            "claude · working 32 min".into()
+            WorkState::Working,
+            "claude · 32 min".into()
         )
     );
 }
@@ -288,8 +309,8 @@ fn a_waiting_agent_of_two_is_what_the_card_shows() {
         shown(&task(&["a", "b"]), &records, 5 * MINUTE),
         (
             Column::AgentWorking,
-            Dot::Waiting,
-            "claude + codex · waiting for input".into()
+            WorkState::Waiting,
+            "claude + codex · 2 min".into()
         )
     );
 }
@@ -301,8 +322,8 @@ fn an_agent_stopped_on_an_error_shows_it() {
         shown(&task(&["a"]), &records, 5 * MINUTE),
         (
             Column::AgentWorking,
-            Dot::Error,
-            "codex · stopped on an error".into()
+            WorkState::Error,
+            "codex · 4 min".into()
         )
     );
 }
@@ -320,8 +341,8 @@ fn comments_just_sent_show_how_many_went() {
         shown(&task, &records, 3 * MINUTE),
         (
             Column::AgentWorking,
-            Dot::Working,
-            "claude · 3 comments sent".into()
+            WorkState::Working,
+            "claude · コメント 3件を送信済み".into()
         )
     );
 }
@@ -331,7 +352,11 @@ fn a_task_in_review_shows_the_comments_sent_so_far() {
     let mut records = vec![record(MINUTE, "a", Some(Agent::Claude), State::Done)];
     assert_eq!(
         shown(&task(&["a"]), &records, 3 * MINUTE),
-        (Column::AwaitingReview, Dot::Done, "no comments sent".into())
+        (
+            Column::AwaitingReview,
+            WorkState::AwaitingReview,
+            "claude".into()
+        )
     );
     let mut task = task(&["a"]);
     for (at_ms, comments) in [(2 * MINUTE, 2), (4 * MINUTE, 1)] {
@@ -345,18 +370,39 @@ fn a_task_in_review_shows_the_comments_sent_so_far() {
     records.push(record(6 * MINUTE, "a", Some(Agent::Claude), State::Done));
     assert_eq!(
         shown(&task, &records, 7 * MINUTE),
-        (Column::AwaitingReview, Dot::Done, "3 comments sent".into())
+        (
+            Column::AwaitingReview,
+            WorkState::AwaitingReview,
+            "claude · コメント 3件を送信済み".into()
+        )
     );
 }
 
 #[test]
 fn a_closed_task_shows_what_became_of_its_worktree() {
     for (worktree, meta) in [
-        (Worktree::Kept, "closed · worktree kept"),
-        (Worktree::Removed, "closed · worktree removed"),
+        (Worktree::Kept, "worktree kept"),
+        (Worktree::Removed, "worktree removed"),
     ] {
         let mut task = task(&[]);
         task.closed = Some(worktree);
-        assert_eq!(shown(&task, &[], 0), (Column::Done, Dot::Done, meta.into()));
+        assert_eq!(
+            shown(&task, &[], 0),
+            (Column::Done, WorkState::Done, meta.into())
+        );
     }
+}
+
+#[test]
+fn a_card_goes_to_the_pane_it_tells_about() {
+    let claude = Some(Agent::Claude);
+    let pane = |records: &[Record]| card(&task(&["a", "b"]), records, 100).pane;
+    assert_eq!(pane(&[]), None);
+    let waits = record(10, "a", claude, State::Waiting(Waiting::Question));
+    let works = record(20, "b", claude, State::Working);
+    // The one that waits for the user, though the other did more since.
+    assert_eq!(pane(&[waits, works]), Some("a".into()));
+    let first = record(10, "a", claude, State::Done);
+    let last = record(20, "b", claude, State::Done);
+    assert_eq!(pane(&[first, last]), Some("b".into()));
 }

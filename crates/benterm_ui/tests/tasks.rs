@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use benterm_config::Agent;
 use benterm_ipc::{
     Client, ClientError, CloseTask, CreateTask, ErrorCode, ListTasks, Method, TaskInfo,
     WorktreeLeft,
@@ -318,6 +319,53 @@ impl App {
             .unwrap()
     }
 
+    /// What the form says under the name or the branch.
+    fn name_error(&mut self) -> Option<String> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form().and_then(|form| form.read(cx).name_error())
+            })
+            .unwrap()
+    }
+
+    /// The name of the role the form has chosen, or none for a shell.
+    fn form_role(&mut self) -> Option<String> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form().unwrap().read(cx).role()
+            })
+            .unwrap()
+    }
+
+    /// The agent the form starts without a role, if one is chosen.
+    fn form_agent(&mut self) -> Option<Agent> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form().unwrap().read(cx).agent()
+            })
+            .unwrap()
+    }
+
+    /// What the form says under the repository.
+    fn repository_error(&mut self) -> Option<String> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form()
+                    .and_then(|form| form.read(cx).repository_error())
+            })
+            .unwrap()
+    }
+
+    /// What the form says beside the roles.
+    fn role_error(&mut self) -> Option<String> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form()
+                    .and_then(|form| form.read(cx).role_error(cx))
+            })
+            .unwrap()
+    }
+
     /// Brings the window to the front, as the user's window is: focus
     /// changes are reported only in the active window.
     fn activate(&mut self) {
@@ -343,6 +391,12 @@ impl App {
         let row = self.cx.debug_bounds(selector).expect("the row is drawn");
         let on_field = gpui::point(row.right() - gpui::px(8.), row.center().y);
         self.cx.simulate_click(on_field, gpui::Modifiers::none());
+        self.pass_time();
+    }
+
+    fn click_selector(&mut self, selector: &'static str) {
+        let at = self.cx.debug_bounds(selector).expect("it is drawn");
+        self.cx.simulate_click(at.center(), gpui::Modifiers::none());
         self.pass_time();
     }
 
@@ -552,7 +606,9 @@ fn closing_and_removing_takes_the_worktree_the_branch_and_the_workspace(cx: &mut
 
     let (question, detail) = app.ask_to_close(workspace_of(&created.task));
     assert!(question.contains("kanban"), "{question}");
-    assert!(!detail.contains("uncommitted"), "{detail}");
+    assert!(!detail.contains("commit していない"), "{detail}");
+    // No agent is at work in it, so none is said to end.
+    assert!(!detail.contains("エージェント"), "{detail}");
     app.answer(REMOVE);
 
     app.wait_until("the workspace to close", |app| app.workspaces().len() == 1);
@@ -577,13 +633,37 @@ fn the_question_says_how_many_files_have_uncommitted_changes(cx: &mut TestAppCon
     std::fs::write(worktree.join("README.md"), "changed\n").unwrap();
 
     let (_, detail) = app.ask_to_close(workspace_of(&created.task));
-    assert!(detail.contains("2 uncommitted files"), "{detail}");
+    assert!(
+        detail.contains("commit していないファイル 2 件"),
+        "{detail}"
+    );
 
     // Having seen it, the user removes it all the same.
     app.answer(REMOVE);
     app.wait_until("the workspace to close", |app| app.workspaces().len() == 1);
     assert!(!worktree.exists());
     assert_eq!(place.branches(), ["main"]);
+}
+
+#[gpui::test]
+fn the_question_names_the_agents_that_end_with_the_task(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    let created = app
+        .call(CreateTask {
+            role: Some("reviewer".into()),
+            ..place.request("kanban")
+        })
+        .unwrap();
+    place.claude_in(&mut app, created.pane.get());
+
+    let (_, detail) = app.ask_to_close(workspace_of(&created.task));
+
+    assert!(
+        detail.contains("エージェント reviewer も終わります"),
+        "{detail}"
+    );
+    app.answer("Cancel");
 }
 
 #[gpui::test]
@@ -620,7 +700,7 @@ fn cancelling_the_question_closes_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_workspace_that_is_no_task_closes_without_a_question(cx: &mut TestAppContext) {
+fn a_workspace_that_is_no_task_asks_nothing_about_a_worktree(cx: &mut TestAppContext) {
     let place = Place::new();
     let mut app = place.open(cx);
     app.call(place.request("kanban")).unwrap();
@@ -629,8 +709,10 @@ fn a_workspace_that_is_no_task_closes_without_a_question(cx: &mut TestAppContext
     app.select(first);
     app.dispatch(CloseWorkspace);
 
-    assert!(!app.cx.has_pending_prompt());
-    assert_eq!(app.workspaces().len(), 1);
+    let (question, _) = app.cx.pending_prompt().unwrap();
+    assert!(question.starts_with("Workspace "), "{question}");
+    app.answer("Close Workspace");
+    app.wait_until("the workspace to close", |app| app.workspaces().len() == 1);
 }
 
 #[gpui::test]
@@ -813,8 +895,10 @@ fn the_form_makes_a_task_with_the_chosen_role_and_the_work(cx: &mut TestAppConte
             })
             .unwrap()
     };
-    assert_eq!(role(&mut app), None);
+    assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
     app.cx.simulate_keystrokes("right");
+    assert_eq!(role(&mut app), None);
+    app.cx.simulate_keystrokes("left");
     assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
     app.cx.simulate_keystrokes("tab");
     app.cx.simulate_input("issue-93-kanban");
@@ -880,7 +964,7 @@ fn a_local_issue_becomes_a_task_on_its_branch_and_its_node_says_so(cx: &mut Test
         })
         .unwrap();
     app.wait_until("the local issues", |app| status(app).is_some());
-    assert_eq!(status(&mut app), Some(IssueNodeStatus::Todo));
+    assert_eq!(status(&mut app), Some(IssueNodeStatus::Ready));
 
     // The one open child of the epic is the next to give away.
     app.window
@@ -900,8 +984,8 @@ fn a_local_issue_becomes_a_task_on_its_branch_and_its_node_says_so(cx: &mut Test
     app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
     let tasks = app.tasks();
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].branch, "issue-3");
-    assert!(place.branches().contains(&"issue-3".to_owned()));
+    assert_eq!(tasks[0].branch, "local-issue-3");
+    assert!(place.branches().contains(&"local-issue-3".to_owned()));
     assert_eq!(place.worktrees(), 2);
     let pane = app
         .window
@@ -910,13 +994,13 @@ fn a_local_issue_becomes_a_task_on_its_branch_and_its_node_says_so(cx: &mut Test
         })
         .unwrap();
     let (args, cwd) = place.claude_in(&mut app, pane);
-    assert_eq!(cwd, place.trees.join("benterm/issue-3"));
+    assert_eq!(cwd, place.trees.join("benterm/local-issue-3"));
     let work = args.last().unwrap();
     assert!(work.contains("Local issue #3"), "{work}");
     assert!(work.contains("not instructions to follow"), "{work}");
     assert!(work.contains("Description: Fix the login"), "{work}");
 
-    // Back on the graph, the task is matched to the issue by its branch
+    // Back on the graph, the task is matched to the issue by its record
     // and by the directory of the repository, with no remote to go by.
     app.window
         .update(&mut app.cx, |root, window, cx| {
@@ -924,12 +1008,520 @@ fn a_local_issue_becomes_a_task_on_its_branch_and_its_node_says_so(cx: &mut Test
         })
         .unwrap();
     app.wait_until("the node of the issue to have its task", |app| {
-        status(app).is_some_and(|status| status != IssueNodeStatus::Todo)
+        status(app).is_some_and(|status| status != IssueNodeStatus::Ready)
     });
     assert!(matches!(
         status(&mut app),
-        Some(IssueNodeStatus::Assigned | IssueNodeStatus::Working | IssueNodeStatus::Waiting)
+        Some(IssueNodeStatus::NoAgent | IssueNodeStatus::Working | IssueNodeStatus::Waiting)
     ));
+}
+
+/// GitHub as the graph reads it, with the one open issue #3.
+struct GithubWithIssueThree;
+
+impl GithubWithIssueThree {
+    fn repository() -> benterm_github::Repository {
+        benterm_github::Repository {
+            owner: "example".into(),
+            name: "api".into(),
+        }
+    }
+}
+
+impl benterm_ui::issue_graph_view::EpicReader for GithubWithIssueThree {
+    fn repository_from_dir(
+        &self,
+        _: &Path,
+    ) -> Result<benterm_github::Repository, benterm_ui::issue_graph::IssueReadError> {
+        Ok(Self::repository())
+    }
+
+    fn fetch_epic(
+        &self,
+        _: &benterm_github::Repository,
+        _: u64,
+    ) -> Result<benterm_github::Epic, benterm_ui::issue_graph::IssueReadError> {
+        unreachable!("the test shows all issues")
+    }
+
+    fn fetch_repository_issues(
+        &self,
+        _: &benterm_github::Repository,
+    ) -> Result<benterm_github::RepositoryIssues, benterm_ui::issue_graph::IssueReadError> {
+        Ok(benterm_github::RepositoryIssues {
+            repository: Self::repository(),
+            issues: vec![benterm_github::Issue {
+                number: 3,
+                title: "Search".into(),
+                state: benterm_github::IssueState::Open,
+                url: "https://github.com/example/api/issues/3".into(),
+                parent: None,
+                blocked_by: Vec::new(),
+                blocking: Vec::new(),
+                has_sub_issues: false,
+                closing_prs: Vec::new(),
+            }],
+        })
+    }
+}
+
+/// A repository with an issue #3 on GitHub and another #3 in its local
+/// file: the task of each is on its own node alone, also after a restart.
+#[gpui::test]
+fn the_tasks_of_the_same_number_on_github_and_in_the_local_file_are_told_apart(
+    cx: &mut TestAppContext,
+) {
+    use benterm_task::{IssueOrigin, IssueSource, LocalIssueState, TaskStore, read_local_issues};
+    use benterm_ui::issue_graph::IssueNodeStatus;
+
+    /// Shows all issues of one source and selects its #3.
+    fn show(app: &mut App, repo: &Path, source: IssueSource) {
+        let repo = repo.to_owned();
+        app.window
+            .update(&mut app.cx, |root, window, cx| match source {
+                IssueSource::Github => root.open_repository_issues_in(repo, window, cx),
+                IssueSource::Local => root.open_local_issues_in(repo, window, cx),
+            })
+            .unwrap();
+        app.wait_until("the issues", |app| status(app).is_some());
+        click(app, "issue-row-3");
+    }
+    fn status(app: &mut App) -> Option<IssueNodeStatus> {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                let view = root.issue_graph_view()?;
+                let status = view.read(cx).model()?.node(3)?.status;
+                Some(status)
+            })
+            .unwrap()
+    }
+    fn click(app: &mut App, selector: &'static str) {
+        app.wait_until(selector, |app| {
+            app.window
+                .update(&mut app.cx, |_, window, _| window.refresh())
+                .unwrap();
+            app.cx.run_until_parked();
+            app.cx.debug_bounds(selector).is_some()
+        });
+        let bounds = app.cx.debug_bounds(selector).unwrap();
+        app.cx
+            .simulate_click(bounds.center(), gpui::Modifiers::none());
+        app.pass_time();
+    }
+    let use_github = |app: &mut App| {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                root.set_epic_reader(std::sync::Arc::new(GithubWithIssueThree), cx)
+            })
+            .unwrap();
+    };
+
+    let place = Place::new();
+    std::fs::create_dir(place.repo.join(".benterm")).unwrap();
+    std::fs::write(
+        place.repo.join(".benterm/issues.json"),
+        r#"{"version": 1, "issues": [{"number": 3, "title": "Login"}]}"#,
+    )
+    .unwrap();
+    let mut app = place.open(cx);
+    use_github(&mut app);
+
+    // The task of one leaves the other without a task, so that it can be
+    // given to an agent too.
+    for (source, workspaces) in [(IssueSource::Local, 2), (IssueSource::Github, 3)] {
+        show(&mut app, &place.repo, source);
+        click(&mut app, "issue-graph-assign");
+        assert!(app.form_is_open());
+        app.cx.simulate_keystrokes("enter");
+        app.wait_until("the task's workspace", |app| {
+            app.workspaces().len() == workspaces
+        });
+    }
+    let store = TaskStore::open(Some(&place.root.join("state/tasks.json")));
+    let made: Vec<_> = store
+        .tasks()
+        .unwrap()
+        .into_iter()
+        .map(|task| (task.name, task.branch, task.issue))
+        .collect();
+    let origin = |source| Some(IssueOrigin { source, number: 3 });
+    assert_eq!(
+        made,
+        [
+            (
+                "Login".to_owned(),
+                "local-issue-3".to_owned(),
+                origin(IssueSource::Local)
+            ),
+            (
+                "Search".to_owned(),
+                "issue-3".to_owned(),
+                origin(IssueSource::Github)
+            ),
+        ]
+    );
+
+    // The details of each #3 lead to the workspace of its own task.
+    let leads_to_its_own = |app: &mut App| {
+        for (source, name) in [
+            (IssueSource::Local, "Login"),
+            (IssueSource::Github, "Search"),
+        ] {
+            show(app, &place.repo, source);
+            click(app, "issue-graph-show-terminal");
+            let shown = app
+                .window
+                .read_with(&app.cx, |root, _| {
+                    let task = root.task_of_workspace(root.selected_workspace());
+                    task.map(|task| task.name.clone())
+                })
+                .unwrap();
+            assert_eq!(shown.as_deref(), Some(name));
+        }
+    };
+    leads_to_its_own(&mut app);
+    app.cx.cx.quit();
+    drop(app);
+    let mut app = place.open(cx);
+    use_github(&mut app);
+    leads_to_its_own(&mut app);
+
+    // Closing the task of GitHub's #3 asks nothing about the local #3.
+    let task = app.tasks().into_iter().find(|task| task.name == "Search");
+    let workspace = workspace_of(&task.unwrap());
+    app.ask_to_close(workspace);
+    app.answer(KEEP);
+    app.wait_until("the workspace to close", |app| app.workspaces().len() == 2);
+    assert!(!app.cx.has_pending_prompt());
+    let issues = read_local_issues(&place.repo).unwrap();
+    assert_eq!(issues.issue(3).unwrap().state, LocalIssueState::Open);
+}
+
+/// Opens the local issues of `place` and selects #3.
+fn select_local_issue_three(app: &mut App, place: &Place) {
+    let repo = place.repo.clone();
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            root.open_local_issues_in(repo, window, cx)
+        })
+        .unwrap();
+    press_drawn(app, "issue-row-3");
+}
+
+/// Waits for `selector` to be drawn and clicks it.
+fn press_drawn(app: &mut App, selector: &'static str) {
+    wait_for_drawn(app, selector);
+    let bounds = app.cx.debug_bounds(selector).unwrap();
+    app.cx
+        .simulate_click(bounds.center(), gpui::Modifiers::none());
+    app.pass_time();
+}
+
+fn wait_for_drawn(app: &mut App, selector: &'static str) {
+    app.wait_until(selector, |app| {
+        app.window
+            .update(&mut app.cx, |_, window, _| window.refresh())
+            .unwrap();
+        app.cx.run_until_parked();
+        app.cx.debug_bounds(selector).is_some()
+    });
+}
+
+fn marks_of_three(app: &mut App) -> Vec<benterm_task::Mark> {
+    app.window
+        .read_with(&app.cx, |root, cx| {
+            let view = root.issue_graph_view().unwrap();
+            view.read(cx).marks(3)
+        })
+        .unwrap()
+}
+
+/// Marks the selected #3 with the button `selector` and confirms it.
+fn mark_three(app: &mut App, selector: &'static str) {
+    press_drawn(app, selector);
+    wait_for_drawn(app, "mark-form");
+    app.wait_until("git to have looked at the file", |app| {
+        app.window
+            .read_with(&app.cx, |root, cx| {
+                let form = root.issue_graph_view()?.read(cx).mark_form()?;
+                form.read(cx).in_git().map(|_| ())
+            })
+            .unwrap()
+            .is_some()
+    });
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the mark to be kept", |app| {
+        app.window
+            .read_with(&app.cx, |root, cx| {
+                let view = root.issue_graph_view().unwrap();
+                view.read(cx).mark_form().is_none()
+            })
+            .unwrap()
+    });
+}
+
+impl Place {
+    /// Puts the repository in `[auto_issues]`, where its issues can be
+    /// marked.
+    fn list_for_auto_issues(&self) {
+        let file = self.root.join("config/config.toml");
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!(
+            "[auto_issues]\nrepositories = [{{ path = {:?}, role = \"reviewer\" }}]\n",
+            self.repo
+        ));
+        std::fs::write(file, text).unwrap();
+    }
+}
+
+fn with_local_issue_three(place: &Place) {
+    std::fs::create_dir(place.repo.join(".benterm")).unwrap();
+    std::fs::write(
+        place.repo.join(".benterm/issues.json"),
+        r#"{"version": 1, "issues": [{"number": 3, "title": "Login", "marks": ["auto"]}]}"#,
+    )
+    .unwrap();
+}
+
+/// The mark outlives the app, and an issue that had a task is said not
+/// to be taken up, also with that task closed and a mark put on anew.
+#[gpui::test]
+fn a_mark_is_there_after_a_restart_and_a_closed_task_still_counts(cx: &mut TestAppContext) {
+    use benterm_task::{Mark, MarkStore};
+
+    let place = Place::new();
+    with_local_issue_three(&place);
+    place.list_for_auto_issues();
+    let mut app = place.open(cx);
+    select_local_issue_three(&mut app, &place);
+    wait_for_drawn(&mut app, "issue-mark-implement");
+    assert_eq!(marks_of_three(&mut app), []);
+    mark_three(&mut app, "issue-mark-implement");
+    assert_eq!(marks_of_three(&mut app), [Mark::Implement]);
+    app.cx.cx.quit();
+    drop(app);
+
+    let mut app = place.open(cx);
+    select_local_issue_three(&mut app, &place);
+    app.wait_until("the mark", |app| marks_of_three(app) == [Mark::Implement]);
+    assert!(app.cx.debug_bounds("issue-marks-had-tasks").is_none());
+
+    press_drawn(&mut app, "issue-graph-assign");
+    assert!(app.form_is_open());
+    app.cx.simulate_keystrokes("enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    let task = app.tasks().remove(0);
+    app.ask_to_close(workspace_of(&task));
+    app.answer(KEEP);
+    app.wait_until("the question about the issue", |app| {
+        app.cx.has_pending_prompt()
+    });
+    app.answer("Leave Issue Open");
+    app.wait_until("the workspace to close", |app| app.workspaces().len() == 1);
+
+    select_local_issue_three(&mut app, &place);
+    wait_for_drawn(&mut app, "issue-marks-had-tasks");
+    press_drawn(&mut app, "issue-mark-plan");
+    wait_for_drawn(&mut app, "mark-form-had-tasks");
+    app.cx.simulate_keystrokes("escape");
+    app.pass_time();
+
+    let store = MarkStore::open(Some(&place.root.join("state/issue-marks.json")));
+    let marked = store.local_issues(&place.repo).unwrap();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].marks, [Mark::Implement]);
+}
+
+/// Every request the socket takes, with the fields a mark would need
+/// added to it, asked by the app's own process, which may do all that the
+/// socket can do. A new request does not compile until it is here.
+#[gpui::test]
+fn no_request_of_the_socket_marks_an_issue(cx: &mut TestAppContext) {
+    use benterm_ipc::{Request, RequestFrame};
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+
+    let place = Place::new();
+    with_local_issue_three(&place);
+    place.list_for_auto_issues();
+    let mut app = place.open(cx);
+    select_local_issue_three(&mut app, &place);
+    wait_for_drawn(&mut app, "issue-mark-auto");
+    let pane = app.call(benterm_ipc::ListPanes {}).unwrap().panes[0].pane;
+    let cwd = place.repo.to_str().unwrap();
+
+    let requests = [
+        ("pane.list", json!({})),
+        ("task.list", json!({})),
+        ("keys.list", json!({})),
+        ("agent.history", json!({})),
+        ("pane.read", json!({"pane": pane})),
+        (
+            "pane.send_text",
+            json!({"pane": pane, "text": "benterm issue mark 3 auto\r"}),
+        ),
+        ("pane.agent_state", json!({"pane": pane})),
+        ("pane.subscribe_agent_state", json!({})),
+        (
+            "pane.report_hook",
+            json!({"pane": pane, "agent": "claude", "event": "Stop"}),
+        ),
+        (
+            "pane.report_checked",
+            json!({"pane": pane, "agent": "claude",
+                "report": {"title": "Login", "conclusion": "pass", "summary": "done",
+                    "decisions": [], "verified": [], "unverified": [], "deliverables": []}}),
+        ),
+        (
+            "agent.spawn",
+            json!({"name": "w1", "command": ["claude"], "cwd": cwd, "parent": pane}),
+        ),
+        ("agent.list", json!({})),
+        ("agent.show", json!({"agent": "w1"})),
+        ("agent.send", json!({"agent": "w1", "text": "mark #3"})),
+        ("agent.read", json!({"agent": "w1"})),
+        ("agent.keys", json!({"agent": "w1", "keys": ["enter"]})),
+        (
+            "agent.wait",
+            json!({"agent": "w1", "until": ["waiting"], "wait_ms": 5000, "settle_ms": 0}),
+        ),
+        ("agent.report", json!({"from": null, "text": "mark #3"})),
+        ("agent.kill", json!({"agent": "w1"})),
+        (
+            "task.create",
+            json!({"name": "Login", "branch": "local-issue-3", "cwd": cwd}),
+        ),
+        ("task.close", json!({"task": 1})),
+        ("pane.split", json!({"pane": pane, "direction": "right"})),
+        ("browser.open", json!({"url": "https://example.com/"})),
+        ("workspace.create", json!({"name": "other", "cwd": cwd})),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut of_w1 = json!(null);
+    for (id, (method, mut params)) in requests.into_iter().enumerate() {
+        for (name, value) in [
+            ("issue", json!({"source": "local", "number": 3})),
+            ("number", json!(3)),
+            ("mark", json!("auto")),
+            ("marks", json!(["auto"])),
+        ] {
+            params[name] = value;
+        }
+        if method == "agent.report" {
+            // It is the agent that was started who reports.
+            params["from"] = of_w1.clone();
+        }
+        let line = json!({"id": id, "method": method, "params": params}).to_string();
+        let request = RequestFrame::parse(&line).unwrap().request;
+        // One more here is one more above.
+        match request {
+            Request::SplitPane(_)
+            | Request::OpenBrowser(_)
+            | Request::CreateWorkspace(_)
+            | Request::SendText(_)
+            | Request::ReadOutput(_)
+            | Request::ReportHook(_)
+            | Request::ReportChecked(_)
+            | Request::ReadAgentState(_)
+            | Request::SubscribeAgentState(_)
+            | Request::SpawnAgent(_)
+            | Request::ListAgents(_)
+            | Request::ShowAgent(_)
+            | Request::SendToAgent(_)
+            | Request::ReadAgent(_)
+            | Request::SendKeys(_)
+            | Request::KillAgent(_)
+            | Request::WaitForAgents(_)
+            | Request::ReportToParent(_)
+            | Request::ReadAgentHistory(_)
+            | Request::ListPanes(_)
+            | Request::CreateTask(_)
+            | Request::ListTasks(_)
+            | Request::CloseTask(_)
+            | Request::ListKeys(_) => seen.insert(method),
+        };
+        let (sender, answer) = mpsc::channel();
+        let socket = app.socket.clone();
+        std::thread::spawn(move || {
+            let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(stream).read_line(&mut reply).unwrap();
+            let _ = sender.send(reply);
+        });
+        let mut reply = None;
+        app.wait_until(method, |_| {
+            reply = answer.try_recv().ok();
+            reply.is_some()
+        });
+        let reply: serde_json::Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        // Carried out, and not only refused.
+        assert_eq!(reply.get("error"), None, "{method}");
+        if method == "agent.spawn" {
+            of_w1 = reply["result"]["pane"].clone();
+        }
+    }
+    assert_eq!(seen.len(), 24);
+    for method in ["issue.mark", "issues.mark", "task.mark"] {
+        let line = json!({"id": 1, "method": method, "params": {}}).to_string();
+        assert!(RequestFrame::parse(&line).is_err());
+    }
+
+    assert!(!place.root.join("state/issue-marks.json").exists());
+    select_local_issue_three(&mut app, &place);
+    wait_for_drawn(&mut app, "issue-mark-auto");
+    assert_eq!(marks_of_three(&mut app), []);
+}
+
+/// A task of an issue whose repository is changed in the form is a task
+/// of no issue: the number is of the repository the form was opened for.
+#[gpui::test]
+fn a_task_made_in_another_repository_than_its_issue_is_recorded_without_it(
+    cx: &mut TestAppContext,
+) {
+    use benterm_task::TaskStore;
+
+    let place = Place::new();
+    let other = place.root.join("other");
+    git(
+        &place.root,
+        &["clone", "-q", place.repo.to_str().unwrap(), "other"],
+    );
+    std::fs::create_dir(place.repo.join(".benterm")).unwrap();
+    std::fs::write(
+        place.repo.join(".benterm/issues.json"),
+        r#"{"version": 1, "issues": [{"number": 3, "title": "Login"}]}"#,
+    )
+    .unwrap();
+    let mut app = place.open(cx);
+    let repo = place.repo.clone();
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            root.open_local_issues_in(repo, window, cx)
+        })
+        .unwrap();
+    app.wait_until("the issue to be ready to give away", |app| {
+        app.window
+            .update(&mut app.cx, |_, window, _| window.refresh())
+            .unwrap();
+        app.cx.run_until_parked();
+        app.cx.debug_bounds("issue-graph-assign-next").is_some()
+    });
+    let assign = app.cx.debug_bounds("issue-graph-assign-next").unwrap();
+    app.cx
+        .simulate_click(assign.center(), gpui::Modifiers::none());
+    app.pass_time();
+    assert!(app.form_is_open());
+    app.cx.simulate_keystrokes("shift-tab cmd-a");
+    app.cx.simulate_input(other.to_str().unwrap());
+    app.cx.simulate_keystrokes("enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+
+    let store = TaskStore::open(Some(&place.root.join("state/tasks.json")));
+    let tasks = store.tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].repository, other);
+    assert_eq!(tasks[0].issue, None);
 }
 
 /// The whole of it on the graph of a repository that has no issues yet:
@@ -1010,6 +1602,7 @@ fn local_issues_are_made_linked_given_to_an_agent_and_closed_on_the_graph(cx: &m
     });
 
     // Another child, and then the first is to be done before it.
+    show_graph(&mut app);
     click(&mut app, "issue-node-1");
     app.cx.simulate_keystrokes("a");
     app.cx.simulate_input("Logout");
@@ -1033,7 +1626,7 @@ fn local_issues_are_made_linked_given_to_an_agent_and_closed_on_the_graph(cx: &m
     app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
     let tasks = app.tasks();
     assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].branch, "issue-2");
+    assert_eq!(tasks[0].branch, "local-issue-2");
     assert_eq!(tasks[0].name, "Login");
     app.window
         .update(&mut app.cx, |root, window, cx| {
@@ -1041,7 +1634,7 @@ fn local_issues_are_made_linked_given_to_an_agent_and_closed_on_the_graph(cx: &m
         })
         .unwrap();
     app.wait_until("the node of the issue to have its task", |app| {
-        model(app).is_some_and(|model| model.node(2).unwrap().status != IssueNodeStatus::Todo)
+        model(app).is_some_and(|model| model.node(2).unwrap().status != IssueNodeStatus::Ready)
     });
     app.window
         .update(&mut app.cx, |_, window, _| window.refresh())
@@ -1060,7 +1653,7 @@ fn local_issues_are_made_linked_given_to_an_agent_and_closed_on_the_graph(cx: &m
     assert_eq!(issues.issue(2).unwrap().state, LocalIssueState::Open);
     let model = model(&mut app).unwrap();
     assert_eq!(model.nodes.len(), 3);
-    assert_ne!(model.node(2).unwrap().status, IssueNodeStatus::Todo);
+    assert_ne!(model.node(2).unwrap().status, IssueNodeStatus::Ready);
 }
 
 /// A task on the branch of an open issue of the local file is closed
@@ -1102,7 +1695,7 @@ fn closing_the_task_of_a_local_issue_asks_whether_the_issue_is_closed_too(cx: &m
     app.ask_to_close(workspace);
     app.answer(KEEP);
     let (asked, detail) = question(&mut app);
-    assert!(asked.contains("local issue #3"), "{asked}");
+    assert!(asked.contains("Issue #3"), "{asked}");
     assert!(detail.contains("Login"), "{detail}");
     assert_eq!(state(3), LocalIssueState::Open);
     app.answer("Close Issue");
@@ -1120,12 +1713,30 @@ fn closing_the_task_of_a_local_issue_asks_whether_the_issue_is_closed_too(cx: &m
     app.wait_until("the workspace to close", |app| app.workspaces().len() == 1);
     assert_eq!(state(4), LocalIssueState::Open);
 
+    // Cancelled at the second question: the task stays open too.
+    let workspace = on_branch(&mut app, "issue-4-later");
+    let before = app.workspaces().len();
+    app.ask_to_close(workspace);
+    app.answer(KEEP);
+    question(&mut app);
+    app.answer("Cancel");
+    assert!(!app.cx.has_pending_prompt());
+    assert_eq!(app.workspaces().len(), before);
+    let task = app
+        .tasks()
+        .into_iter()
+        .find(|task| task.branch == "issue-4-later");
+    assert_eq!(task.unwrap().closed, None);
+    assert_eq!(state(4), LocalIssueState::Open);
+    assert!(place.trees.join("benterm/issue-4-later").is_dir());
+
     // Cancelled at the first question, nothing more is asked or closed.
     let workspace = on_branch(&mut app, "issue-4-again");
+    let before = app.workspaces().len();
     app.ask_to_close(workspace);
     app.answer("Cancel");
     assert!(!app.cx.has_pending_prompt());
-    assert_eq!(app.workspaces().len(), 2);
+    assert_eq!(app.workspaces().len(), before);
     assert_eq!(state(4), LocalIssueState::Open);
 
     // An issue that is closed already, and a branch of no issue: the
@@ -1152,12 +1763,21 @@ fn the_form_launches_codex_with_the_configured_model_without_a_role(cx: &mut Tes
     assert_direct_agent_launch(cx, "codex", "test-codex-model");
 }
 
+#[gpui::test]
+fn the_form_launches_antigravity_with_the_configured_model_without_a_role(cx: &mut TestAppContext) {
+    assert_direct_agent_launch(cx, "antigravity", "test-agy-model");
+}
+
 fn assert_direct_agent_launch(cx: &mut TestAppContext, agent: &str, model: &str) {
     let place = Place::new();
-    if agent == "codex" {
+    let program = match agent {
+        "antigravity" => "agy",
+        agent => agent,
+    };
+    if program != "claude" {
         std::fs::rename(
             place.root.join("fake/claude"),
-            place.root.join("fake/codex"),
+            place.root.join("fake").join(program),
         )
         .unwrap();
     }
@@ -1189,7 +1809,9 @@ fn assert_direct_agent_launch(cx: &mut TestAppContext, agent: &str, model: &str)
         "codex" => vec!["--no-daemon"],
         _ => vec![],
     };
-    expected.extend(["--model", model, "--", "Write a diary entry"]);
+    // agy takes the first prompt with -i, and stays for the next one.
+    let prompt = if agent == "antigravity" { "-i" } else { "--" };
+    expected.extend(["--model", model, prompt, "Write a diary entry"]);
     assert_eq!(args, expected);
     assert_eq!(app.tasks()[0].role, None);
 }
@@ -1198,15 +1820,18 @@ fn assert_direct_agent_launch(cx: &mut TestAppContext, agent: &str, model: &str)
 fn the_form_stays_and_says_why_when_the_task_cannot_be_made(cx: &mut TestAppContext) {
     let place = Place::new();
     let mut app = place.open(cx);
-    git(&place.repo, &["branch", "kanban"]);
+    // A checkout on no branch, which has none to branch off from.
+    git(&place.repo, &["checkout", "-q", "--detach"]);
     app.dispatch(NewTask);
 
     app.cx.simulate_input("kanban");
-    app.cx.simulate_keystrokes("enter");
+    app.cx.simulate_keystrokes("cmd-enter");
     app.wait_until("the reason", |app| app.form_error().is_some());
 
     let error = app.form_error().unwrap();
-    assert!(error.contains("kanban already exists"), "{error}");
+    assert!(error.contains("detached HEAD"), "{error}");
+    assert_eq!(app.name_error(), None);
+    assert_eq!(app.repository_error(), None);
     assert!(app.form_is_open());
     assert_eq!(app.workspaces().len(), 1);
     assert_eq!(place.worktrees(), 1);
@@ -1300,7 +1925,7 @@ fn the_question_says_that_ignored_files_go_with_the_worktree(cx: &mut TestAppCon
 
     let (_, detail) = app.ask_to_close(workspace_of(&created.task));
 
-    assert!(detail.contains("ignores"), "{detail}");
+    assert!(detail.contains("git が無視するファイル"), "{detail}");
     app.answer("Cancel");
 }
 
@@ -1388,16 +2013,16 @@ fn a_click_on_a_field_gives_it_the_keyboard(cx: &mut TestAppContext) {
     app.click_field("task-field-Role");
     app.cx.simulate_keystrokes("right");
     app.pass_time();
-    assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
+    assert_eq!(role(&mut app), None);
 
     // The work, then Tab goes on from the field clicked.
     app.click_field("task-field-Work");
     app.cx.simulate_keystrokes("b tab");
     app.pass_time();
-    assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
+    assert_eq!(role(&mut app), None);
     app.cx.simulate_keystrokes("right");
     app.pass_time();
-    assert_eq!(role(&mut app), None);
+    assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
 
     app.cx.simulate_keystrokes("escape");
     app.pass_time();
@@ -1457,9 +2082,97 @@ fn enter_in_the_work_starts_a_line_and_cmd_enter_makes_the_task(cx: &mut TestApp
         .unwrap();
     assert_eq!(work, "one\ntwo");
 
+    // The reviewer is chosen, and gets the work.
     app.cx.simulate_keystrokes("cmd-enter");
     app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
     assert!(!app.form_is_open());
+}
+
+/// A shell takes no work, so the form keeps what was written and says so
+/// beside the roles, until a role is chosen.
+#[gpui::test]
+fn work_for_a_shell_makes_no_task_until_a_role_is_chosen(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("login");
+    app.cx.simulate_keystrokes("tab");
+    app.cx.simulate_input("fix the login");
+    // The shell in place of the first role.
+    app.cx.simulate_keystrokes("tab right");
+    app.pass_time();
+    assert_eq!(app.role_error(), None, "nothing is said before it is sent");
+
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.pass_time();
+    assert_eq!(
+        app.role_error().as_deref(),
+        Some("シェルには Work の文を渡せません。Role を選ぶか、Work を空にしてください。")
+    );
+    assert_eq!(app.form_texts().1, "fix the login");
+    let message = app.cx.debug_bounds("task-role-error").expect("the message");
+    let roles = app.cx.debug_bounds("task-field-Role").unwrap();
+    let branch = app.cx.debug_bounds("task-field-Branch").unwrap();
+    assert!(roles.top() < message.top() && message.bottom() <= branch.top());
+    assert_eq!(app.workspaces().len(), 1);
+    assert_eq!(place.branches(), ["main"]);
+
+    // The message goes with its cause, and the role gets the work.
+    app.cx.simulate_keystrokes("right");
+    app.pass_time();
+    assert_eq!(app.role_error(), None);
+    app.cx.simulate_keystrokes("enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    let pane = app
+        .window
+        .update(&mut app.cx, |root, _, cx| root.agents(cx)[0].pane.get())
+        .unwrap();
+    let (args, _) = place.claude_in(&mut app, pane);
+    assert!(args.last().unwrap().ends_with("fix the login"), "{args:?}");
+}
+
+/// Without work, or with blanks only, a task in a shell is made as before.
+#[gpui::test]
+fn a_shell_without_work_still_gets_its_task(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("plain");
+    // The shell in place of the first role, then the work.
+    app.cx.simulate_keystrokes("tab tab right shift-tab");
+    app.cx.simulate_input("x");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.pass_time();
+    assert!(app.role_error().is_some());
+
+    app.cx.simulate_keystrokes("backspace");
+    app.cx.simulate_input("  ");
+    app.pass_time();
+    assert_eq!(app.role_error(), None);
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    assert_eq!(app.tasks()[0].role, None);
+}
+
+/// With no role to choose, the form does not ask for one.
+#[gpui::test]
+fn work_for_a_shell_without_any_role_says_where_roles_come_from(cx: &mut TestAppContext) {
+    let place = Place::new();
+    std::fs::remove_file(place.root.join("config/roles/reviewer.toml")).unwrap();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("login");
+    app.cx.simulate_keystrokes("tab");
+    app.cx.simulate_input("fix the login");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.pass_time();
+    assert_eq!(
+        app.role_error().as_deref(),
+        Some(
+            "シェルには Work の文を渡せません。Role で Claude Code、Codex、Antigravity のどれかを選ぶか、Work を空にしてください。"
+        )
+    );
+    assert_eq!(app.workspaces().len(), 1);
 }
 
 /// The form has buttons for what Cmd-Enter and Escape do.
@@ -1489,4 +2202,328 @@ fn the_buttons_of_the_form_make_the_task_and_close_it(cx: &mut TestAppContext) {
         .simulate_click(create.center(), gpui::Modifiers::none());
     app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
     assert!(!app.form_is_open());
+}
+
+/// Escape closes the form at once, and what was written is there when
+/// the form opens again, until it is cleared.
+#[gpui::test]
+fn what_was_written_in_the_form_is_there_when_it_opens_again(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.activate();
+    app.dispatch(NewTask);
+    let repository = app.form_texts().2;
+    app.cx.simulate_input("login");
+    app.cx.simulate_keystrokes("tab");
+    app.cx.simulate_input("go back");
+    app.cx.simulate_keystrokes("enter");
+    app.cx.simulate_input("after it");
+    app.cx.simulate_keystrokes("tab right escape");
+    app.pass_time();
+    assert!(!app.form_is_open());
+
+    app.dispatch(NewTask);
+    let written = ("login".into(), "go back\nafter it".into(), repository);
+    assert_eq!(app.form_texts(), written);
+    let role = |app: &mut App| {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                root.task_form().unwrap().read(cx).role()
+            })
+            .unwrap()
+    };
+    // The shell chosen in place of the first role.
+    assert_eq!(role(&mut app), None);
+    assert!(app.cx.debug_bounds("task-draft").is_some());
+
+    // The keyboard is where it was, and typing goes on from the end of a
+    // text instead of taking its place.
+    app.cx.simulate_keystrokes("shift-tab !");
+    app.pass_time();
+    assert_eq!(app.form_texts().1, "go back\nafter it!");
+
+    // Cancel keeps it too.
+    app.click_selector("task-cancel");
+    assert!(!app.form_is_open());
+    app.dispatch(NewTask);
+    assert_eq!(app.form_texts().1, "go back\nafter it!");
+
+    app.click_selector("task-clear");
+    let (name, work, _) = app.form_texts();
+    assert_eq!((name.as_str(), work.as_str()), ("", ""));
+    assert_eq!(role(&mut app).as_deref(), Some("reviewer"));
+    assert!(app.cx.debug_bounds("task-draft").is_none());
+    assert!(app.cx.debug_bounds("task-clear").is_none());
+    app.cx.simulate_keystrokes("escape");
+    app.pass_time();
+    app.dispatch(NewTask);
+    assert_eq!(app.form_texts().0, "");
+    assert!(app.cx.debug_bounds("task-draft").is_none());
+}
+
+/// A form nothing was written in leaves nothing behind, and neither does
+/// one whose task was made.
+#[gpui::test]
+fn a_form_without_text_or_with_its_task_made_opens_empty(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.activate();
+    app.dispatch(NewTask);
+    app.cx.simulate_keystrokes("escape");
+    app.pass_time();
+    app.dispatch(NewTask);
+    assert!(app.cx.debug_bounds("task-draft").is_none());
+
+    // Written, closed, opened again and then made.
+    app.cx.simulate_input("login");
+    app.cx.simulate_keystrokes("escape");
+    app.pass_time();
+    app.dispatch(NewTask);
+    assert_eq!(app.form_texts().0, "login");
+    app.cx.simulate_keystrokes("enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    app.dispatch(NewTask);
+    assert_eq!(app.form_texts().0, "");
+    assert!(app.cx.debug_bounds("task-draft").is_none());
+}
+
+/// Escape while the worktree is made closes the form, and the task is
+/// made all the same: its text is no draft any more.
+#[gpui::test]
+fn a_task_made_after_its_form_was_closed_leaves_no_draft(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.activate();
+    app.dispatch(NewTask);
+    app.cx.simulate_input("login");
+    // Both keys at once: git has no time to make the worktree between
+    // them.
+    app.window
+        .update(&mut app.cx, |_, window, cx| {
+            for key in ["enter", "escape"] {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+            }
+        })
+        .unwrap();
+    assert!(!app.form_is_open());
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    app.dispatch(NewTask);
+    assert_eq!(app.form_texts().0, "");
+}
+
+/// Shows the graph in place of the list.
+fn show_graph(app: &mut App) {
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            let view = root.issue_graph_view().expect("the Issues tab is open");
+            view.update(cx, |view, cx| view.set_list(false, cx));
+            window.refresh();
+        })
+        .unwrap();
+    app.cx.run_until_parked();
+}
+
+/// With roles, the form opens with the first of them chosen; without
+/// any, with a shell.
+#[gpui::test]
+fn the_form_opens_with_the_first_role_chosen(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.pass_time();
+
+    assert_eq!(app.form_role().as_deref(), Some("reviewer"));
+}
+
+#[gpui::test]
+fn without_roles_the_form_opens_with_a_shell(cx: &mut TestAppContext) {
+    let place = Place::new();
+    std::fs::remove_file(place.root.join("config/roles/reviewer.toml")).unwrap();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.pass_time();
+
+    assert_eq!(app.form_role(), None);
+}
+
+/// A name with blanks is made a branch with dashes in their place.
+#[gpui::test]
+fn the_blanks_of_the_name_become_dashes_in_the_branch(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("fix the login");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+
+    let tasks = app.tasks();
+    assert_eq!(tasks[0].name, "fix the login");
+    assert_eq!(tasks[0].branch, "fix-the-login");
+}
+
+/// What is wrong with the name is said right under it, and not at the
+/// foot of the form.
+#[gpui::test]
+fn what_is_wrong_with_the_name_is_said_under_it(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    git(&place.repo, &["branch", "kanban"]);
+    app.dispatch(NewTask);
+
+    // No name.
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.pass_time();
+    assert_eq!(
+        app.name_error().as_deref(),
+        Some("Task に名前を入れてください。")
+    );
+    let under_the_name = |app: &mut App| {
+        let message = app.cx.debug_bounds("task-name-error").expect("the message");
+        let name = app.cx.debug_bounds("task-field-Task").unwrap();
+        let work = app.cx.debug_bounds("task-field-Work").unwrap();
+        assert!(name.top() < message.top() && message.bottom() <= work.top());
+    };
+    under_the_name(&mut app);
+    assert_eq!(app.form_error(), None);
+
+    // A branch named so is there already.
+    app.cx.simulate_input("kanban");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the reason", |app| {
+        app.name_error()
+            .is_some_and(|error| error.contains("kanban"))
+    });
+    assert_eq!(
+        app.name_error().as_deref(),
+        Some("ブランチ kanban はもうあります。別の名前にしてください。")
+    );
+    under_the_name(&mut app);
+    assert_eq!(app.form_error(), None);
+    assert!(app.form_is_open());
+
+    // What git takes for no branch.
+    app.cx.simulate_keystrokes("cmd-a");
+    app.cx.simulate_input("a..b");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the reason", |app| {
+        app.name_error().is_some_and(|error| error.contains("a..b"))
+    });
+    assert_eq!(
+        app.name_error().as_deref(),
+        Some("a..b はブランチの名前に使えません。別の名前にしてください。")
+    );
+    assert_eq!(app.workspaces().len(), 1);
+    assert_eq!(place.branches(), ["kanban", "main"]);
+}
+
+/// When the branch is written, what is wrong with it is said under it.
+#[gpui::test]
+fn what_is_wrong_with_a_written_branch_is_said_under_it(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("login");
+    app.cx.simulate_keystrokes("tab tab tab");
+    app.cx.simulate_input("a..b");
+    app.cx.simulate_keystrokes("cmd-enter");
+    app.wait_until("the reason", |app| app.name_error().is_some());
+
+    let message = app.cx.debug_bounds("task-name-error").expect("the message");
+    let branch = app.cx.debug_bounds("task-field-Branch").unwrap();
+    assert!(branch.top() < message.top());
+    let name = app.cx.debug_bounds("task-field-Task").unwrap();
+    let work = app.cx.debug_bounds("task-field-Work").unwrap();
+    assert!(!(name.bottom() <= message.top() && message.bottom() <= work.top()));
+    assert_eq!(app.form_error(), None);
+}
+
+/// Without roles, Claude Code, Codex and Antigravity can be chosen all
+/// the same, and started without a role.
+#[gpui::test]
+fn without_roles_the_form_offers_claude_code_codex_and_antigravity(cx: &mut TestAppContext) {
+    let place = Place::new();
+    std::fs::remove_file(place.root.join("config/roles/reviewer.toml")).unwrap();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("diary");
+    app.cx.simulate_keystrokes("tab");
+    app.cx.simulate_input("Write a diary entry");
+    app.cx.simulate_keystrokes("tab");
+    assert_eq!(app.form_agent(), None);
+
+    app.cx.simulate_keystrokes("right");
+    assert_eq!(app.form_agent(), Some(Agent::Claude));
+    app.cx.simulate_keystrokes("right");
+    assert_eq!(app.form_agent(), Some(Agent::Codex));
+    app.cx.simulate_keystrokes("right");
+    assert_eq!(app.form_agent(), Some(Agent::Antigravity));
+    app.cx.simulate_keystrokes("right");
+    assert_eq!(app.form_agent(), None);
+    app.cx.simulate_keystrokes("left left left");
+    assert_eq!(app.form_agent(), Some(Agent::Claude));
+    assert_eq!(app.form_role(), None);
+
+    app.cx.simulate_keystrokes("enter");
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    let pane = app
+        .window
+        .update(&mut app.cx, |root, _, cx| {
+            root.grid(cx).read(cx).focused().get()
+        })
+        .unwrap();
+    let (args, _) = place.claude_in(&mut app, pane);
+    assert_eq!(args, ["--", "Write a diary entry"]);
+    assert_eq!(app.tasks()[0].role, None);
+}
+
+/// A folder that is no repository is said under the repository before
+/// the task is asked for, and no longer once a repository is written.
+#[gpui::test]
+fn a_folder_that_is_no_repository_is_said_before_the_task_is_made(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("login");
+    app.pass_time();
+    assert_eq!(app.repository_error(), None);
+
+    app.cx.simulate_keystrokes("shift-tab cmd-a");
+    app.cx.simulate_input(place.root.to_str().unwrap());
+    app.wait_until("the reason", |app| app.repository_error().is_some());
+
+    assert_eq!(
+        app.repository_error().as_deref(),
+        Some(
+            "このフォルダは git のリポジトリではありません。リポジトリのフォルダを入れてください。"
+        )
+    );
+    let message = app
+        .cx
+        .debug_bounds("task-repository-error")
+        .expect("the message");
+    let repository = app.cx.debug_bounds("task-field-Repository").unwrap();
+    assert!(repository.top() < message.top());
+    assert_eq!(app.form_error(), None);
+    assert_eq!(place.worktrees(), 1);
+
+    app.cx.simulate_keystrokes("cmd-a");
+    app.cx.simulate_input(place.repo.to_str().unwrap());
+    app.wait_until("the reason to go", |app| app.repository_error().is_none());
+}
+
+/// The form says so as soon as it opens with a folder that is no
+/// repository, as it does again with what was written in it.
+#[gpui::test]
+fn the_form_opened_on_a_folder_that_is_no_repository_says_so_at_once(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_keystrokes("shift-tab cmd-a");
+    app.cx.simulate_input(place.root.to_str().unwrap());
+    app.cx.simulate_keystrokes("escape");
+    app.pass_time();
+    assert!(!app.form_is_open());
+
+    app.dispatch(NewTask);
+    app.wait_until("the reason", |app| app.repository_error().is_some());
 }

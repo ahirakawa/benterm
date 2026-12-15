@@ -19,7 +19,7 @@ use benterm_layout::PaneId;
 use benterm_terminal::PtyConfig;
 use benterm_ui::session_rows::SessionRow;
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::{BentermWindow, StartedTerminal, Unsent, bind_keys, ipc};
+use benterm_ui::{BentermWindow, MainView, StartedTerminal, Unsent, bind_keys, ipc};
 use gpui::{
     Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
     VisualTestContext, WindowHandle, point,
@@ -188,6 +188,11 @@ impl Benterm {
 
     fn panel(&mut self) -> Option<PaneId> {
         self.root(|root, _| root.report_panel())
+    }
+
+    /// What is written in the field for a reply of the open panel.
+    fn reply(&mut self) -> Option<String> {
+        self.root(|root, cx| root.report_panel_reply(cx))
     }
 
     fn pane_has_keyboard(&mut self) -> bool {
@@ -867,6 +872,7 @@ fn the_answers_wait_for_an_agent_that_has_just_told_it_works(cx: &mut TestAppCon
         })
         .unwrap();
     benterm.draw();
+    benterm.scroll_into_view("report-panel-send");
     let send = benterm.cx.debug_bounds("report-panel-send").unwrap();
 
     // The program tells it works; the terminal reads it on its own
@@ -1027,4 +1033,164 @@ fn a_line_break_in_a_label_is_a_space_in_the_answer(cx: &mut TestAppContext) {
         ]
     );
     assert_eq!(benterm.panel(), None);
+}
+
+/// A report without questions has a field for a reply too: what is
+/// written there goes to the agent with Enter, and the panel closes.
+#[gpui::test]
+fn a_report_without_questions_takes_a_reply_written_in_the_panel(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &[], &[]);
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.panel(), Some(pane));
+
+    benterm.click("report-panel-reply");
+    benterm.cx.simulate_input("Rename it too");
+    assert_eq!(benterm.reply().as_deref(), Some("Rename it too"));
+    benterm.cx.simulate_keystrokes("enter");
+
+    benterm.wait_until("the reply on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(benterm.lines(pane), vec!["ready", "> Rename it too"]);
+    assert_eq!(benterm.panel(), None, "the panel closes once it is sent");
+}
+
+/// A reply written in the panel of a report with questions is an answer
+/// other than the choices: it goes in their place, from the same button.
+#[gpui::test]
+fn a_reply_written_in_the_panel_goes_in_place_of_the_choices(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+
+    benterm.click("report-panel-reply");
+    benterm.cx.simulate_input("Keep it until Friday");
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the reply on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(benterm.lines(pane), vec!["ready", "> Keep it until Friday"]);
+    assert_eq!(benterm.panel(), None);
+}
+
+/// The panel goes on to the diff of the workspace of the report's agent.
+#[gpui::test]
+fn the_panel_opens_the_diff_of_the_workspace_of_its_report(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.report(pane, "Work", &[], &[]);
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.panel(), Some(pane));
+
+    // The button is above the body, which scrolls, so it is in view.
+    benterm.draw();
+    let diff = benterm.cx.debug_bounds("report-panel-diff").unwrap();
+    benterm.cx.simulate_click(diff.center(), Modifiers::none());
+    benterm.cx.run_until_parked();
+
+    assert_eq!(benterm.panel(), None);
+    assert_eq!(benterm.root(|root, _| root.main_view()), MainView::Diff);
+}
+
+/// The answers chosen and the reply written stay when the panel closes,
+/// by Escape or by the keyboard going elsewhere, and are there when it
+/// opens again.
+#[gpui::test]
+fn the_answers_stay_when_the_panel_is_closed_and_opened_again(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(
+        pane,
+        "Work",
+        &["Keep the old one?", "Tell the others?"],
+        &[],
+    );
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    // Keep, in place of the recommended Drop, for the second question.
+    benterm.click("report-panel-option-1-0");
+    benterm.cx.simulate_keystrokes("escape");
+    assert_eq!(benterm.panel(), None);
+
+    benterm.click("session-report-line-0");
+    benterm.click("report-panel-reply");
+    benterm.cx.simulate_input("Later");
+    // The keyboard goes to the sidebar's search.
+    benterm.cx.simulate_keystrokes("cmd-shift-s");
+    assert_eq!(benterm.panel(), None);
+
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.reply().as_deref(), Some("Later"));
+    benterm.click("report-panel-reply");
+    benterm.cx.simulate_keystrokes("cmd-a backspace");
+    benterm.click("report-panel-send");
+
+    benterm.wait_until("the answers on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(
+        benterm.lines(pane),
+        vec![
+            "ready",
+            "> Regarding \"Keep the old one?\": proceed with Drop. \
+             Regarding \"Tell the others?\": proceed with Keep.",
+        ]
+    );
+}
+
+/// Once the answers are sent, or the report is a new one, the panel
+/// opens with the recommended choices and an empty field again.
+#[gpui::test]
+fn the_answers_kept_go_with_the_sending_and_with_a_new_report(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.agent();
+    benterm.wait_until("the agent's program", |benterm| {
+        benterm.screen(pane).contains("ready")
+    });
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    benterm.click("report-panel-option-0-0");
+    benterm.click("report-panel-send");
+    benterm.wait_until("the answer on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 2
+    });
+    assert_eq!(benterm.panel(), None);
+
+    // Sent: the same report opens with the recommended Drop.
+    benterm.stop(pane);
+    benterm.click("session-report-line-0");
+    benterm.click("report-panel-option-0-0");
+    benterm.click("report-panel-reply");
+    benterm.cx.simulate_input("Later");
+    benterm.cx.simulate_keystrokes("escape");
+    assert_eq!(benterm.panel(), None);
+
+    // A new report while the panel is closed.
+    benterm.report(pane, "Work", &["Keep the old one?"], &[]);
+    benterm.click("session-report-line-0");
+    assert_eq!(benterm.reply().as_deref(), Some(""));
+    benterm.click("report-panel-send");
+    benterm.wait_until("the second answer on the agent's screen", |benterm| {
+        benterm.lines(pane).len() >= 3
+    });
+    assert_eq!(
+        benterm.lines(pane).last().map(String::as_str),
+        Some("> Regarding \"Keep the old one?\": proceed with Drop.")
+    );
 }

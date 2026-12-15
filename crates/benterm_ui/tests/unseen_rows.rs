@@ -241,7 +241,7 @@ impl Bento {
         for &pane in panes {
             assert_eq!(
                 self.state(pane),
-                Some(SessionState::Done),
+                Some(SessionState::AwaitingReview),
                 "the row of {pane} is done {when}"
             );
             assert!(self.marked(pane), "{pane} is marked {when}");
@@ -275,7 +275,7 @@ impl Bento {
         self.wait_until("every row to be done", |bento| {
             panes
                 .iter()
-                .all(|pane| bento.state(*pane) == Some(SessionState::Done))
+                .all(|pane| bento.state(*pane) == Some(SessionState::AwaitingReview))
         });
         panes
     }

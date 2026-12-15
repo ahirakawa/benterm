@@ -285,6 +285,12 @@ impl SearchState {
         self.matches.get(prev)
     }
 
+    /// The sentence shown under the field: said only when the query
+    /// matches nothing.
+    pub(crate) fn message(&self) -> Option<&'static str> {
+        (!self.query.is_empty() && self.matches.is_empty()).then_some("見つかりません")
+    }
+
     /// Human-readable counter (`"1/3"`, `"0/0"`, or `""` when query is empty).
     pub(crate) fn status_label(&self) -> String {
         if self.query.is_empty() {

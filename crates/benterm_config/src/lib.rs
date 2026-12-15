@@ -2,6 +2,7 @@
 //! and the terminal core.
 
 mod attention;
+mod auto_issues;
 mod color;
 mod file;
 mod ipc;
@@ -20,6 +21,7 @@ mod window;
 mod worktrees;
 
 pub use attention::{Alerts, AttentionSettings, AttentionState};
+pub use auto_issues::{AutoIssueSettings, AutoRepository};
 pub use color::{ColorError, Rgba};
 pub use file::{config_path, config_path_from, load_file};
 pub use ipc::IpcSettings;

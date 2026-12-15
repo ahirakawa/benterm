@@ -6,6 +6,7 @@
 //! the file sets those components too.
 
 use crate::attention::{Alerts, AttentionSettings};
+use crate::auto_issues::AutoIssueSettings;
 use crate::color::Rgba;
 use crate::ipc::IpcSettings;
 use crate::pty_log::PtyLogSettings;
@@ -68,11 +69,12 @@ color_group! {
         border = |_| hex(0x393b41),
         text = |_| hex(0xd4d6db),
         text_muted = |_| hex(0x8b8f98),
-        text_dim = |_| hex(0x5f636b),
+        text_dim = |_| hex(0x83878f),
         accent = |_| hex(0x6aa1ff),
         success = |_| hex(0x7fc97f),
         warning = |_| hex(0xf0b35a),
         error = |_| hex(0xef6f6f),
+        review = |_| hex(0xe88fc4),
         diff_added = |_| hex(0x1f3326),
         diff_removed = |_| hex(0x3a2224),
         terminal_background = |_| hex(0x1a1b1e),
@@ -197,10 +199,14 @@ color_group! {
 }
 
 color_group! {
-    /// Agent states, shown in the sidebar and the progress board.
+    /// The states of the agents and their work, shown in the sidebar,
+    /// the progress board and the Issues tab. `review` is an agent that
+    /// ended its turn and waits for the user to look at what it did;
+    /// `done` is a task or an issue the user closed.
     StatusColors from Palette {
         running = |p| p.accent,
         waiting = |p| p.warning,
+        review = |p| p.review,
         done = |p| p.success,
         idle = |p| p.text_dim,
         error = |p| p.error,
@@ -242,9 +248,9 @@ color_group! {
         text = |p| p.text,
         secondary_text = |p| p.text_muted,
         hover_background = |p| p.active,
-        done = |p| p.success,
+        done = |p| p.review,
         waiting = |p| p.warning,
-        message = |p| p.accent,
+        message = |p| p.warning,
     }
 }
 
@@ -262,7 +268,7 @@ color_group! {
 }
 
 color_group! {
-    /// The progress board, opened above the panes. Its four states take
+    /// The progress board, opened above the panes. Its states take
     /// the colors of `colors.status`.
     BoardColors from Palette {
         background = |p| p.background,
@@ -544,13 +550,14 @@ impl TaskAgent {
         let agent = match agent.as_deref() {
             Some("claude") => Some(Agent::Claude),
             Some("codex") => Some(Agent::Codex),
+            Some("antigravity") => Some(Agent::Antigravity),
             None | Some("") => None,
             Some(_) => {
                 r.warn(
                     path,
                     "agent",
                     crate::read::Problem::WrongType {
-                        expected: "\"claude\" or \"codex\"",
+                        expected: "\"claude\", \"codex\" or \"antigravity\"",
                     },
                 );
                 None
@@ -572,6 +579,7 @@ pub struct Config {
     pub session: SessionSettings,
     pub worktrees: WorktreeSettings,
     pub tasks: TaskSettings,
+    pub auto_issues: AutoIssueSettings,
     pub stall: StallSettings,
     pub report: ReportSettings,
     pub ipc: IpcSettings,
@@ -591,6 +599,7 @@ impl Config {
         "session",
         "worktrees",
         "tasks",
+        "auto_issues",
         "stall",
         "report",
         "ipc",
@@ -619,6 +628,8 @@ impl Config {
         let worktrees = WorktreeSettings::read(r, worktrees_table);
         let tasks_table = r.table(root, "", "tasks");
         let tasks = TaskSettings::read(r, tasks_table);
+        let auto_issues_table = r.table(root, "", "auto_issues");
+        let auto_issues = AutoIssueSettings::read(r, auto_issues_table);
         let stall_table = r.table(root, "", "stall");
         let stall = StallSettings::read(r, stall_table);
         let report_table = r.table(root, "", "report");
@@ -639,6 +650,7 @@ impl Config {
             session,
             worktrees,
             tasks,
+            auto_issues,
             stall,
             report,
             ipc,
@@ -661,6 +673,7 @@ impl Default for Config {
             session: SessionSettings::default(),
             worktrees: WorktreeSettings::default(),
             tasks: TaskSettings::default(),
+            auto_issues: AutoIssueSettings::default(),
             stall: StallSettings::default(),
             report: ReportSettings::default(),
             ipc: IpcSettings::default(),
@@ -687,6 +700,7 @@ pub fn setting_keys() -> Vec<String> {
     add("session", SessionSettings::KEYS);
     add("worktrees", WorktreeSettings::KEYS);
     add("tasks.default_agent", TaskAgent::KEYS);
+    add("auto_issues", AutoIssueSettings::KEYS);
     add("stall", StallSettings::KEYS);
     add("report", ReportSettings::KEYS);
     add("ipc", IpcSettings::KEYS);

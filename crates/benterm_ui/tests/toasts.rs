@@ -167,6 +167,20 @@ fn an_agent_that_finishes_out_of_view_shows_a_notification_with_its_name(cx: &mu
 }
 
 #[gpui::test]
+fn an_agent_that_stops_on_an_error_does_not_say_it_finished(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let behind = benterm.focused();
+    benterm.new_tab();
+    benterm.hook(behind, "UserPromptSubmit");
+    benterm.hook(behind, "StopFailure");
+
+    let toasts = benterm.toasts();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert_eq!(toasts[0].kind, ToastKind::Error);
+    assert_eq!(toasts[0].title, "Error");
+}
+
+#[gpui::test]
 fn an_agent_that_asks_for_permission_says_so(cx: &mut TestAppContext) {
     let mut benterm = open(cx);
     let behind = benterm.focused();

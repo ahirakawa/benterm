@@ -283,3 +283,62 @@ fn cmd_alt_r_renames_the_selected_tab(cx: &mut TestAppContext) {
 
     assert_eq!(label(window, id, &mut cx), "review");
 }
+
+/// Opens a window whose panes run `script` with sh, which sets no title.
+fn open_untitled(
+    script: &str,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<BentermWindow>, VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(bind_keys);
+    let pty = PtyConfig::command("/bin/sh", ["-c", script]);
+    let window = cx
+        .update(|cx| open_terminal_window(pty, ConfigFeed::defaults(), cx))
+        .unwrap();
+    let cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    (window, cx)
+}
+
+/// Lets the app run until the tab `id` is labelled `wanted`.
+fn wait_for_label(
+    window: WindowHandle<BentermWindow>,
+    id: TabId,
+    wanted: &str,
+    cx: &mut VisualTestContext,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // The pane reads the program in front on a timer of the app's
+        // clock, which the test moves.
+        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+        let now = label(window, id, cx);
+        if now == wanted {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the label {wanted}, the tab says {now}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[gpui::test]
+fn a_tab_without_a_title_is_named_by_the_program_in_front(cx: &mut TestAppContext) {
+    let (window, mut cx) = open_untitled("echo ready && exec sleep 100", cx);
+    let id = selected(window, &mut cx);
+    wait_for_label(window, id, "sleep", &mut cx);
+}
+
+#[gpui::test]
+fn a_tab_whose_shell_is_in_front_is_named_by_its_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("my-project");
+    std::fs::create_dir(&folder).unwrap();
+    let script = format!("cd '{}' && echo ready && exec /bin/sh", folder.display());
+    let (window, mut cx) = open_untitled(&script, cx);
+    let id = selected(window, &mut cx);
+    wait_for_label(window, id, "my-project", &mut cx);
+}

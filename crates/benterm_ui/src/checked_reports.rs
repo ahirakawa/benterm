@@ -63,8 +63,9 @@ impl BentermWindow {
                 problems: request.problems,
             },
         );
+        self.forget_report_answers(pane);
         if self.report_panel() == Some(pane) {
-            self.start_report_answers_anew();
+            self.start_report_answers_anew(cx);
         }
         cx.notify();
         Ok(())
@@ -76,8 +77,9 @@ impl BentermWindow {
     pub fn take_made_up_checked_report(&mut self, report: CheckedReport, cx: &mut Context<Self>) {
         let pane = self.grid(cx).read(cx).focused();
         self.checked_reports.insert(pane, report);
+        self.forget_report_answers(pane);
         if self.report_panel() == Some(pane) {
-            self.start_report_answers_anew();
+            self.start_report_answers_anew(cx);
         }
         cx.notify();
     }
@@ -90,6 +92,7 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         self.checked_reports.remove(&pane);
+        self.forget_report_answers(pane);
         if self.report_panel() == Some(pane) {
             self.close_report_of_closed_pane(window, cx);
         }

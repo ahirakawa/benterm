@@ -81,6 +81,7 @@ fn a_ghostty_theme_becomes_the_terminal_colors_and_a_palette_of_its_own() {
     assert_eq!(config.palette.success, hex("#30c030"));
     assert_eq!(config.palette.warning, hex("#c0c030"));
     assert_eq!(config.palette.error, hex("#c03030"));
+    assert_eq!(config.palette.review, config.colors.terminal.magenta);
     // Panels lie between the background and the text, nearer the background.
     let panel = config.palette.panel;
     assert!(panel.r > 0x20 && panel.r < 0x50, "{panel}");
@@ -214,4 +215,78 @@ fn a_byte_order_mark_at_the_start_is_passed_over() {
     let iterm2 = import_theme("x", &text).unwrap();
     assert_eq!(iterm2.format, ThemeFormat::Iterm2);
     assert_eq!(iterm2.skipped, Vec::<String>::new());
+}
+
+/// The contrast ratio of WCAG 2 between two colors.
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let luminance = |c: Rgba| {
+        let linear = |c: u8| {
+            let c = f32::from(c) / 255.;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The level AA of WCAG asks of body text.
+const READABLE: f32 = 4.5;
+
+#[test]
+fn the_dim_texts_and_the_warning_of_a_light_theme_are_made_readable() {
+    let text = "\
+background = #fafafa
+foreground = #383a42
+palette = 3=#e5c07b
+";
+    let theme = import_theme("made-up light", text).unwrap();
+    let palette = parse(&theme.toml).unwrap().config.palette;
+    let background = palette.background;
+    for (key, color) in [
+        ("text_dim", palette.text_dim),
+        ("text_muted", palette.text_muted),
+        ("warning", palette.warning),
+    ] {
+        let ratio = contrast(color, background);
+        assert!(ratio >= READABLE, "{key} {color}: {ratio}");
+    }
+    // The dim text is still no darker than the muted one, nor the text.
+    assert!(contrast(palette.text_dim, background) <= contrast(palette.text_muted, background));
+    assert!(contrast(palette.text_muted, background) <= contrast(palette.text, background));
+    // The warning moved toward the text, so it is still a dark yellow.
+    assert!(palette.warning.r > palette.warning.b, "{}", palette.warning);
+    // The comment says the color was moved.
+    let line = theme
+        .toml
+        .lines()
+        .find(|l| l.starts_with("warning = "))
+        .unwrap();
+    assert!(line.contains("toward foreground"), "{line}");
+}
+
+#[test]
+fn a_color_that_can_already_be_read_is_kept() {
+    let theme = import_theme("made-up", GHOSTTY).unwrap();
+    let palette = parse(&theme.toml).unwrap().config.palette;
+    assert_eq!(palette.warning, hex("#c0c030"));
+    // The muted text of a dark theme is read at the amount of the default.
+    assert_eq!(palette.text_muted, hex("#939393"));
+}
+
+#[test]
+fn the_dim_text_of_the_default_palette_can_be_read() {
+    let palette = Config::default().palette;
+    for (key, color) in [
+        ("text_dim", palette.text_dim),
+        ("text_muted", palette.text_muted),
+        ("warning", palette.warning),
+    ] {
+        let ratio = contrast(color, palette.background);
+        assert!(ratio >= READABLE, "{key} {color}: {ratio}");
+    }
 }

@@ -6,6 +6,9 @@
 //! Tab and Shift-Tab move between the fields, Enter saves and Escape
 //! gives up; in the description Enter starts a line and Cmd-Enter
 //! saves. When the issue cannot be saved the form stays and says why.
+//!
+//! What was written in a form that is closed without saving is kept by
+//! the view it is in, and is there when the same form opens again.
 
 use benterm_task::NewLocalIssue;
 use gpui::prelude::FluentBuilder;
@@ -97,9 +100,33 @@ fn numbers_text(numbers: &[u64]) -> String {
     texts.join(", ")
 }
 
+/// What was written in a form that was closed, for the fields in the
+/// order of [`ORDER`]. A field that was left alone has none: the issue
+/// may have changed by the time the form opens again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IssueDraft {
+    texts: [Option<String>; ORDER.len()],
+    /// The field that had the keyboard.
+    focused: Option<Field>,
+}
+
+impl IssueDraft {
+    /// Whether the same was written in both.
+    pub(crate) fn says_the_same(&self, other: &Self) -> bool {
+        self.texts == other.texts
+    }
+}
+
 /// The form as a view.
 pub struct LocalIssueForm {
     kind: IssueFormKind,
+    /// What the fields hold when nothing is written in them, in the
+    /// order of [`ORDER`].
+    defaults: [String; ORDER.len()],
+    /// The form holds a draft, which can be cleared.
+    from_draft: bool,
+    /// Where the keyboard goes when the form opens.
+    first: Field,
     title: Entity<NameEditor>,
     description: Entity<NameEditor>,
     parent: Entity<NameEditor>,
@@ -118,31 +145,49 @@ impl LocalIssueForm {
     pub(crate) fn new(
         kind: IssueFormKind,
         issue: &NewLocalIssue,
+        draft: Option<IssueDraft>,
         theme: CommandPaletteTheme,
         cx: &mut Context<Self>,
     ) -> Self {
+        let defaults = [
+            issue.title.clone(),
+            issue.description.clone().unwrap_or_default(),
+            issue.parent.map(|n| n.to_string()).unwrap_or_default(),
+            numbers_text(&issue.blocked_by),
+        ];
+        let from_draft = draft.is_some();
+        let (written, focused) =
+            draft.map_or_else(Default::default, |draft| (draft.texts, draft.focused));
+        // A draft is gone on with, so typing does not take the place of
+        // its texts.
+        let drawn = |editor: NameEditor| {
+            let editor = editor.without_underline();
+            if from_draft {
+                editor.with_caret_at_end()
+            } else {
+                editor
+            }
+        };
+        let mut texts = defaults.clone();
+        for (text, written) in texts.iter_mut().zip(written) {
+            if let Some(written) = written {
+                *text = written;
+            }
+        }
+        let [title, description, parent, blocked_by] = texts;
         let field = |text: &str, placeholder: &str, cx: &mut Context<Self>| {
             cx.new(|cx| {
-                NameEditor::new(text, theme.clone(), cx)
-                    .with_placeholder(placeholder)
-                    .without_underline()
+                drawn(NameEditor::new(text, theme.clone(), cx)).with_placeholder(placeholder)
             })
         };
-        let title = field(&issue.title, "", cx);
-        let description = cx.new(|cx| {
-            NameEditor::lines(
-                issue.description.as_deref().unwrap_or(""),
-                theme.clone(),
-                cx,
-            )
-            .without_underline()
-        });
+        let title = field(&title, "", cx);
+        let description = cx.new(|cx| drawn(NameEditor::lines(&description, theme.clone(), cx)));
         let parent = field(
-            &issue.parent.map(|n| n.to_string()).unwrap_or_default(),
+            &parent,
             "なし（番号を入れると、その Issue の子になります）",
             cx,
         );
-        let blocked_by = field(&numbers_text(&issue.blocked_by), "なし（例: 2, 3）", cx);
+        let blocked_by = field(&blocked_by, "なし（例: 2, 3）", cx);
         let mut subscriptions = Vec::new();
         for editor in [&title, &description, &parent, &blocked_by] {
             subscriptions.push(cx.subscribe(editor, |this, _, event, cx| match event {
@@ -153,6 +198,9 @@ impl LocalIssueForm {
         }
         Self {
             kind,
+            defaults,
+            from_draft,
+            first: focused.unwrap_or(Field::Title),
             title,
             description,
             parent,
@@ -199,14 +247,17 @@ impl LocalIssueForm {
         cx.notify();
     }
 
-    fn focus_of(&self, field: Field, cx: &App) -> FocusHandle {
-        let editor = match field {
+    fn editor(&self, field: Field) -> &Entity<NameEditor> {
+        match field {
             Field::Title => &self.title,
             Field::Description => &self.description,
             Field::Parent => &self.parent,
             Field::BlockedBy => &self.blocked_by,
-        };
-        editor.read(cx).focus_handle().clone()
+        }
+    }
+
+    fn focus_of(&self, field: Field, cx: &App) -> FocusHandle {
+        self.editor(field).read(cx).focus_handle().clone()
     }
 
     fn focused(&self, window: &Window, cx: &App) -> Option<Field> {
@@ -217,7 +268,32 @@ impl LocalIssueForm {
 
     /// Where the keyboard goes when the form opens.
     pub(crate) fn first_focus(&self, cx: &App) -> FocusHandle {
-        self.focus_of(Field::Title, cx)
+        self.focus_of(self.first, cx)
+    }
+
+    /// What is written in the form, when it is more than the form wrote
+    /// itself. Without a window it is not known where the keyboard is.
+    pub(crate) fn draft(&self, window: Option<&Window>, cx: &App) -> Option<IssueDraft> {
+        let mut texts = ORDER.map(|field| Some(self.editor(field).read(cx).text().to_owned()));
+        for (text, default) in texts.iter_mut().zip(&self.defaults) {
+            text.take_if(|text| text == default);
+        }
+        texts.iter().any(Option::is_some).then(|| IssueDraft {
+            texts,
+            focused: window.and_then(|window| self.focused(window, cx)),
+        })
+    }
+
+    /// Puts the form back to what it holds when nothing is written in it.
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, text) in ORDER.into_iter().zip(&self.defaults) {
+            let editor = self.editor(field).clone();
+            editor.update(cx, |editor, cx| editor.replace_all(text, cx));
+        }
+        self.from_draft = false;
+        self.error = None;
+        window.focus(&self.focus_of(Field::Title, cx), cx);
+        cx.notify();
     }
 
     fn step(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -271,12 +347,7 @@ impl LocalIssueForm {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = &self.theme;
         let has_keyboard = focused == Some(field);
-        let editor = match field {
-            Field::Title => &self.title,
-            Field::Description => &self.description,
-            Field::Parent => &self.parent,
-            Field::BlockedBy => &self.blocked_by,
-        };
+        let editor = self.editor(field);
         div()
             .id(name)
             .debug_selector(move || name.into())
@@ -378,7 +449,7 @@ impl Render for LocalIssueForm {
             .row(
                 Field::BlockedBy,
                 "issue-field-blocked-by",
-                "先に終わる必要がある Issue の番号",
+                "先に終える Issue の番号",
                 focused,
                 cx,
             )
@@ -386,8 +457,8 @@ impl Render for LocalIssueForm {
             .min_w_0();
         let theme = &self.theme;
         let (heading, save) = match self.kind {
-            IssueFormKind::NewEpic => ("新規 Epic".to_owned(), "作成  ⌘↵"),
-            IssueFormKind::NewChild(parent) => (format!("#{parent} の子 Issue を追加"), "作成  ⌘↵"),
+            IssueFormKind::NewEpic => ("Epic を作る".to_owned(), "作成  ⌘↵"),
+            IssueFormKind::NewChild(parent) => (format!("#{parent} の子 Issue を作る"), "作成  ⌘↵"),
             IssueFormKind::Edit(number) => (format!("#{number} を編集"), "保存  ⌘↵"),
         };
         let error = self.error.clone().map(|error| {
@@ -412,6 +483,20 @@ impl Render for LocalIssueForm {
                     cx.emit(IssueFormEvent::Cancelled);
                 }),
             );
+        // A form being saved is not cleared under it.
+        let clear = (self.from_draft && !self.busy).then(|| {
+            self.button("issue-form-clear", "Clear", false)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.clear(window, cx);
+                    }),
+                )
+        });
+        let draft = self
+            .from_draft
+            .then(|| crate::design::draft_note("issue-form-draft", theme));
         div()
             .id("issue-form")
             .debug_selector(|| "issue-form".into())
@@ -440,7 +525,14 @@ impl Render for LocalIssueForm {
                     .gap(px(10.))
                     .px(px(16.))
                     .py(px(12.))
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(heading))
+                            .children(draft),
+                    )
                     .child(title)
                     .child(description)
                     .child(div().flex().gap(px(10.)).child(parent).child(blocked_by))
@@ -469,6 +561,7 @@ impl Render for LocalIssueForm {
                                 "Tab で次の欄 · Esc で閉じる"
                             }),
                     )
+                    .children(clear)
                     .child(cancel)
                     .child(submit),
             )

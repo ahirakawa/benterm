@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use benterm_ui::file_tree::{EntryKind, FileTree, read_folder};
 
 /// A folder with `b.txt`, `a.txt`, `src/` with `src/main.rs` in it, and
-/// `.git/` with `.git/HEAD` in it.
+/// `.github/` with `.github/ci.yml` in it.
 fn sample() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
@@ -15,8 +15,8 @@ fn sample() -> (tempfile::TempDir, PathBuf) {
     fs::write(root.join("a.txt"), "a").unwrap();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
-    fs::create_dir(root.join(".git")).unwrap();
-    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    fs::create_dir(root.join(".github")).unwrap();
+    fs::write(root.join(".github/ci.yml"), "on: push").unwrap();
     (dir, root)
 }
 
@@ -39,7 +39,7 @@ fn the_root_lists_folders_first_then_files_by_name() {
     let tree = FileTree::new(&root);
     assert_eq!(
         names(&tree),
-        shown(&[(0, ".git"), (0, "src"), (0, "a.txt"), (0, "b.txt")])
+        shown(&[(0, ".github"), (0, "src"), (0, "a.txt"), (0, "b.txt")])
     );
     let kinds: Vec<EntryKind> = tree.rows().iter().map(|row| row.kind).collect();
     assert_eq!(
@@ -61,7 +61,7 @@ fn a_folder_is_not_read_before_it_opens() {
     let tree = FileTree::new(&root);
     assert!(tree.is_read(&root));
     assert!(!tree.is_read(&root.join("src")));
-    assert!(!tree.is_read(&root.join(".git")));
+    assert!(!tree.is_read(&root.join(".github")));
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn an_open_folder_shows_its_entries_below_it() {
     assert_eq!(
         names(&tree),
         shown(&[
-            (0, ".git"),
+            (0, ".github"),
             (0, "src"),
             (1, "main.rs"),
             (0, "a.txt"),
@@ -168,7 +168,7 @@ fn the_arrows_move_the_selection_through_the_rows() {
     let mut tree = FileTree::new(&root);
     assert_eq!(selected(&tree), None);
     tree.select_next();
-    assert_eq!(selected(&tree), Some(root.join(".git")));
+    assert_eq!(selected(&tree), Some(root.join(".github")));
     tree.select_next();
     tree.select_next();
     tree.select_next();
@@ -230,7 +230,7 @@ fn applying_refreshed_entries_keeps_open_subfolders() {
     assert_eq!(
         names(&tree),
         shown(&[
-            (0, ".git"),
+            (0, ".github"),
             (0, "src"),
             (1, "main.rs"),
             (0, "a.txt"),
@@ -259,4 +259,24 @@ fn open_folders_tracks_root_and_open_subfolders_only() {
     // Closing a parent removes both it and its open descendants.
     tree.close(&src);
     assert_eq!(tree.open_folders(), vec![root.clone()]);
+}
+
+/// What git keeps is not the user's files: the `.git` folder of a
+/// repository, and the `.git` file of a worktree, are not listed.
+#[test]
+fn the_git_folder_and_the_git_file_are_not_listed() {
+    let (_dir, root) = sample();
+    fs::create_dir_all(root.join(".git/refs")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    fs::write(root.join("src/.git"), "gitdir: ../.git").unwrap();
+
+    let names_of = |folder: &Path| -> Vec<String> {
+        read_folder(folder)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
+    };
+    assert_eq!(names_of(&root), [".github", "src", "a.txt", "b.txt"]);
+    assert_eq!(names_of(&root.join("src")), ["main.rs"]);
 }

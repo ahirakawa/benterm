@@ -92,6 +92,9 @@ pub struct Issue {
     pub state: IssueState,
     pub url: String,
     pub parent: Option<IssueRef>,
+    /// Whether the issue has sub-issues, open or closed, also when they
+    /// are not among the issues read.
+    pub has_sub_issues: bool,
     pub blocked_by: Vec<IssueRef>,
     pub blocking: Vec<IssueRef>,
     pub closing_prs: Vec<PullRequest>,

@@ -7,7 +7,7 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Action, App, AppContext, Context, Entity, EventEmitter, FontWeight, InteractiveElement,
+    Action, App, AppContext, Context, Entity, EventEmitter, FontWeight, Global, InteractiveElement,
     IntoElement, KeyBinding, MouseButton, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Subscription, Window, actions, div, px,
 };
@@ -37,6 +37,25 @@ const WIDTH: f32 = 520.;
 const TOP: f32 = 48.;
 /// The most rows shown before the list scrolls.
 const MAX_LIST_HEIGHT: f32 = 320.;
+
+/// The most commands listed first as run last.
+const RECENT_COMMANDS: usize = 5;
+
+/// The names of the commands run from the palette, the last first, kept
+/// for every window while the app runs.
+#[derive(Default)]
+struct RecentCommands(Vec<String>);
+
+impl Global for RecentCommands {}
+
+impl RecentCommands {
+    /// Puts `name` first, once.
+    fn record(&mut self, name: &str) {
+        self.0.retain(|recent| recent != name);
+        self.0.insert(0, name.to_owned());
+        self.0.truncate(RECENT_COMMANDS);
+    }
+}
 
 /// Binds Cmd-K, which works anywhere in the window, and the arrows that
 /// move the selection while the palette has the keyboard.
@@ -117,6 +136,9 @@ pub enum CommandPaletteEvent {
 /// The palette as a view.
 pub struct CommandPalette {
     commands: Vec<Command>,
+    /// The indexes of the commands run last, the last first, which come
+    /// first while nothing is typed.
+    recent: Vec<usize>,
     editor: Entity<NameEditor>,
     /// Counted in the shown commands. Typing goes back to the best match.
     selected: usize,
@@ -129,7 +151,9 @@ pub struct CommandPalette {
 
 impl CommandPalette {
     fn new(commands: Vec<Command>, theme: CommandPaletteTheme, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| NameEditor::new("", theme.clone(), cx));
+        let editor = cx.new(|cx| {
+            NameEditor::new("", theme.clone(), cx).with_placeholder("操作の名前で探す（例: Split）")
+        });
         let typed = cx.observe(&editor, |this, editor, cx| {
             let query = editor.read(cx).text();
             if query != this.query {
@@ -147,8 +171,23 @@ impl CommandPalette {
             }
             NameEditorEvent::Cancelled => cx.emit(CommandPaletteEvent::Dismissed),
         });
+        let recent = cx
+            .try_global::<RecentCommands>()
+            .map(|recent| {
+                recent
+                    .0
+                    .iter()
+                    .filter_map(|name| {
+                        commands
+                            .iter()
+                            .position(|command| &command.shown.name == name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             commands,
+            recent,
             editor,
             selected: 0,
             query: String::new(),
@@ -159,13 +198,19 @@ impl CommandPalette {
     }
 
     /// The indexes of the commands that match what is typed, best first.
+    /// While nothing is typed, the commands run last come first.
     fn shown_indexes(&self, cx: &App) -> Vec<usize> {
+        let query = self.editor.read(cx).text();
+        if query.trim().is_empty() {
+            let rest = (0..self.commands.len()).filter(|index| !self.recent.contains(index));
+            return self.recent.iter().copied().chain(rest).collect();
+        }
         let names: Vec<&str> = self
             .commands
             .iter()
             .map(|command| command.shown.name.as_str())
             .collect();
-        matches(self.editor.read(cx).text(), &names)
+        matches(query, &names)
     }
 
     /// The commands that match what is typed, best first.
@@ -191,6 +236,8 @@ impl CommandPalette {
     fn run(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(&command) = self.shown_indexes(cx).get(index) {
             let action = self.commands[command].action.boxed_clone();
+            let name = self.commands[command].shown.name.clone();
+            cx.default_global::<RecentCommands>().record(&name);
             cx.emit(CommandPaletteEvent::Run(action));
         }
     }
@@ -339,11 +386,14 @@ impl Render for CommandPalette {
         let mut rows = Vec::with_capacity(shown.len());
         let mut last_category: Option<String> = None;
         for (index, command) in shown.iter().enumerate() {
+            let recent = grouped && index < self.recent.len();
             if grouped {
-                let category = split_category(&command.name)
-                    .0
-                    .unwrap_or("General")
-                    .to_owned();
+                let category = if recent {
+                    "Recent"
+                } else {
+                    split_category(&command.name).0.unwrap_or("General")
+                }
+                .to_owned();
                 if last_category.as_deref() != Some(category.as_str()) {
                     rows.push(
                         div()
@@ -364,7 +414,8 @@ impl Render for CommandPalette {
                     index,
                     command,
                     selected == Some(index),
-                    !grouped,
+                    // The recent commands are of different kinds.
+                    !grouped || recent,
                     &query,
                     cx,
                 )

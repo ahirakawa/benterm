@@ -182,8 +182,22 @@ fn a_finished_turn_is_done_until_it_was_seen_and_idle_after() {
         },
         entry(seen, Some("claude"), AgentState::Done),
     ]);
-    assert_eq!(rows[0].state, SessionState::Done);
+    assert_eq!(rows[0].state, SessionState::AwaitingReview);
+    assert_eq!(rows[0].state.label(), "Awaiting review");
     assert_eq!(rows[1].state, SessionState::Idle);
+    assert_eq!(rows[1].state.label(), "Idle");
+}
+
+#[test]
+fn a_waiting_agent_is_waiting_whatever_it_waits_for() {
+    for reason in [
+        WaitReason::Permission,
+        WaitReason::Trust,
+        WaitReason::Question,
+        WaitReason::Choice,
+    ] {
+        assert_eq!(SessionState::Waiting(reason).label(), "Waiting");
+    }
 }
 
 #[test]
@@ -473,7 +487,11 @@ fn a_row_at_its_prompt_has_a_field() {
     let states: Vec<_> = rows.iter().map(|row| row.state).collect();
     assert_eq!(
         states,
-        vec![SessionState::Idle, SessionState::Done, SessionState::Error]
+        vec![
+            SessionState::Idle,
+            SessionState::AwaitingReview,
+            SessionState::Error
+        ]
     );
     for row in &rows {
         let controls = row.controls();
@@ -674,7 +692,7 @@ fn a_row_has_the_status_of_the_last_report_and_problems_stand_out() {
                 stands_out: false
             }),
             Some(ReportMark {
-                label: "Issues",
+                label: "Problems",
                 stands_out: true
             }),
             Some(ReportMark {
@@ -862,7 +880,10 @@ fn the_badge_of_a_row_follows_the_checked_report_before_the_report_to_the_parent
         .iter()
         .map(|row| row.report_mark().map(|mark| mark.label))
         .collect();
-    assert_eq!(labels, vec![Some("Blocked"), Some("Issues"), Some("Pass")]);
+    assert_eq!(
+        labels,
+        vec![Some("Blocked"), Some("Problems"), Some("Pass")]
+    );
 }
 
 #[test]
@@ -1228,4 +1249,14 @@ fn kept_rows_stay_where_they_were_and_new_ones_come_last() {
         .map(|row| row.pane)
         .collect();
     assert_eq!(kept, vec![a, b, c, new]);
+}
+
+/// A report with problems is not called by the name of the Issues tab,
+/// in the row nor in the panel of the report.
+#[test]
+fn a_report_with_problems_is_not_called_by_the_name_of_the_issues_tab() {
+    use benterm_ui::session_rows::report_label;
+    assert_eq!(report_label(ReportStatus::Issues), "Problems");
+    assert_eq!(report_label(ReportStatus::Pass), "Pass");
+    assert_eq!(report_label(ReportStatus::Blocked), "Blocked");
 }

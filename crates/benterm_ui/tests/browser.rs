@@ -802,7 +802,7 @@ fn a_terminated_page_recovers_three_times_before_offering_manual_reload(cx: &mut
 
     let browser = app.browser(pane);
     browser.read_with(&app.cx, |browser, _| {
-        assert!(browser.failure().unwrap().reason.contains("Reload"));
+        assert!(browser.failure().unwrap().reason.contains("再読み込み"));
     });
     assert!(app.cx.debug_bounds("browser-failure").is_some());
     app.click("browser-reload");

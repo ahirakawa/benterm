@@ -13,13 +13,18 @@
 //!
 //! Under the panel, whichever of the two it shows, the kanban of the
 //! tasks puts each task in a column by what its agents and its review
-//! did; see [`columns`].
+//! did; see [`columns`]. A card goes to the terminal of its task, with a
+//! click or with the arrow keys, which go on from the rows to the cards.
+//!
+//! Between the two are the marked issues that Benterm may take up, when
+//! the settings list repositories for that; see [`pickups`].
 //!
 //! The board is a cached view: it is drawn again when it changes, and
 //! not with the output of the terminals. A band that begins while the
 //! board is shown pulses twice, so that a change catches the eye.
 
 mod columns;
+mod pickups;
 mod relations;
 
 use std::cell::Cell;
@@ -39,12 +44,16 @@ use gpui::{
 };
 
 use crate::graph::{Message, Node};
-use crate::kanban::{BoardTask, Card};
+use crate::kanban::{BoardTask, Card, Column};
+use crate::pickup_list::PickupList;
+use crate::session_list::STATE_MARK;
 use crate::terminal_view::hsla;
 use crate::theme::BoardTheme;
 use crate::timeline::{
-    BandState, Lane, TimeSpan, band_x, lanes, stalled_stretch, tick_label, time_x, visible_lanes,
+    LEGEND, Lane, TimeSpan, band_x, close_lanes, lanes, stalled_stretch, tick_label, time_x,
+    visible_lanes,
 };
+use crate::work_state::WorkState;
 
 actions!(
     progress_board,
@@ -53,15 +62,20 @@ actions!(
         NarrowerSpan,
         SelectNextLane,
         SelectPreviousLane,
-        /// Goes to the pane of the selected row.
+        /// Goes to the pane of the selected row or card.
         OpenLane,
         /// Shows the terminal panes again.
         LeaveProgressBoard,
         ShowTimeline,
         ShowRelations,
         ToggleEndedAgents,
+        /// Shows the completed tasks in the kanban, or hides them.
+        ToggleCompletedTasks,
         /// Selects the next arrow of the graph.
         SelectNextMessage,
+        /// Selects the next of the issues to take up.
+        SelectNextPickup,
+        SelectPreviousPickup,
     ]
 );
 
@@ -75,8 +89,10 @@ const LABEL_WIDTH: f32 = 150.;
 /// The height of a row, and of the band in it, as in the mock.
 const ROW_HEIGHT: f32 = 35.;
 const BAND_HEIGHT: f32 = 22.;
-/// The opacity of a band: done is faint, the others strong.
+/// The opacity of a band: done is faint, awaiting review fainter than
+/// work and what stops it.
 const BAND_OPACITY: f32 = 0.9;
+const REVIEW_OPACITY: f32 = 0.6;
 const DONE_OPACITY: f32 = 0.35;
 /// The space between a band and the next.
 const BAND_GAP: f32 = 1.;
@@ -102,7 +118,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("t", ShowTimeline, context),
         KeyBinding::new("r", ShowRelations, context),
         KeyBinding::new("h", ToggleEndedAgents, context),
+        KeyBinding::new("c", ToggleCompletedTasks, context),
         KeyBinding::new("tab", SelectNextMessage, context),
+        KeyBinding::new("i", SelectNextPickup, context),
+        KeyBinding::new("shift-i", SelectPreviousPickup, context),
     ]);
 }
 
@@ -115,6 +134,15 @@ pub enum BoardEvent {
     /// The user chose the node of the terminal whose pane id has this
     /// number, in a pane or behind the window.
     OpenTerminal(u64),
+    /// The user chose the card of the task of this number, which tells
+    /// about this pane, if an agent was at work in one.
+    OpenTask(u64, Option<PaneId>),
+    /// The user asked to remove the worktree and the branch that the
+    /// closed task of this number kept.
+    RemoveWorktree(u64),
+    /// The user chose the local issue of this number of the repository
+    /// with this main checkout.
+    OpenIssue(std::path::PathBuf, u64),
     /// The board wants the graph of the window as it is now.
     Refresh,
 }
@@ -195,15 +223,32 @@ pub struct ProgressBoard {
     graph_width: Rc<Cell<f32>>,
     /// The tasks of the window, as it handed them last.
     tasks: Vec<BoardTask>,
+    /// When the tasks of panes that have closed with them were closed, by
+    /// the keys of the panes.
+    closed: HashMap<String, u64>,
     show_completed: bool,
     repository: Option<std::path::PathBuf>,
     pull_requests: HashMap<u64, benterm_github::PullRequest>,
     pr_store: Option<std::sync::Arc<benterm_task::TaskStore>>,
+    /// `gh`, on the panes' `PATH`.
+    pr_github: benterm_github::Github,
     pr_branches: Vec<(u64, String, String)>,
     last_pr_refresh: Option<std::time::Instant>,
     pr_refresh: Option<Task<()>>,
     /// Made from `tasks` and `records`.
     cards: Vec<Card>,
+    /// The task of the card the keyboard is on, which Enter opens instead
+    /// of a row of the panel.
+    selected_card: Option<u64>,
+    /// How far each column is scrolled.
+    card_scrolls: [gpui::ScrollHandle; Column::ALL.len()],
+    /// The marked issues, as the window handed them last; none while no
+    /// repository is listed for them.
+    pickups: Option<PickupList>,
+    /// The issue the keyboard is on, which Enter opens instead of a row
+    /// of the panel.
+    selected_pickup: Option<(std::path::PathBuf, u64)>,
+    pickup_scroll: gpui::ScrollHandle,
     /// When each task last changed its column, while the board had it.
     moved: HashMap<u64, u64>,
     /// How far the clock of the user is ahead of UTC, in seconds.
@@ -258,14 +303,21 @@ impl ProgressBoard {
             graph_origin: Rc::default(),
             graph_width: Rc::default(),
             tasks: Vec::new(),
+            closed: HashMap::new(),
             show_completed: false,
             repository: None,
             pull_requests: HashMap::new(),
             pr_store: None,
+            pr_github: benterm_github::Github::default(),
             pr_branches: Vec::new(),
             last_pr_refresh: None,
             pr_refresh: None,
             cards: Vec::new(),
+            selected_card: None,
+            card_scrolls: Default::default(),
+            pickups: None,
+            selected_pickup: None,
+            pickup_scroll: gpui::ScrollHandle::new(),
             moved: HashMap::new(),
             utc_offset: utc_offset(),
             theme,
@@ -288,6 +340,7 @@ impl ProgressBoard {
             return;
         }
         self.mode = mode;
+        self.selected_card = None;
         self.graph_since_ms = self.graph_in_view().then(now_ms);
         if self.shown_ms.is_some() {
             // Each of the two follows the time in its own way.
@@ -326,19 +379,38 @@ impl ProgressBoard {
     pub fn take_made_up_tasks(
         &mut self,
         tasks: Vec<BoardTask>,
+        closed: HashMap<String, u64>,
         records: Vec<Record>,
         cx: &mut Context<Self>,
     ) {
         self.records.extend(records);
         self.records.sort_by_key(|record| record.at_ms);
         self.now_ms = now_ms();
-        self.lanes = lanes(&self.records, self.now_ms);
-        self.take_tasks(tasks, cx);
+        self.make_lanes();
+        self.take_tasks(tasks, closed, cx);
         cx.notify();
     }
 
-    /// Takes the tasks of the window as they are now.
-    pub(crate) fn take_tasks(&mut self, tasks: Vec<BoardTask>, cx: &mut Context<Self>) {
+    /// Makes the lanes again from the records, until the present of the
+    /// board.
+    fn make_lanes(&mut self) {
+        self.lanes = lanes(&self.records, self.now_ms);
+        close_lanes(&mut self.lanes, &self.closed, self.now_ms);
+    }
+
+    /// Takes the tasks of the window as they are now, and when the tasks
+    /// of the panes in `closed` were closed, by the keys of the panes.
+    pub(crate) fn take_tasks(
+        &mut self,
+        tasks: Vec<BoardTask>,
+        closed: HashMap<String, u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if closed != self.closed {
+            self.closed = closed;
+            self.make_lanes();
+            cx.notify();
+        }
         if tasks == self.tasks {
             return;
         }
@@ -377,7 +449,7 @@ impl ProgressBoard {
         }
         if self.mode == BoardMode::Timeline {
             self.now_ms = now_ms();
-            self.lanes = lanes(&self.records, self.now_ms);
+            self.make_lanes();
             cx.notify();
         }
     }
@@ -437,11 +509,40 @@ impl ProgressBoard {
             return self.age_graph(cx);
         }
         self.now_ms = now_ms();
-        self.lanes = lanes(&self.records, self.now_ms);
+        self.make_lanes();
         cx.notify();
     }
 
+    /// Selects the row, the node or the card after or before the selected
+    /// one. The cards come after the rows or the nodes of the panel.
+    fn select_next_by(&mut self, step: isize, cx: &mut Context<Self>) {
+        let relations = self.mode == BoardMode::Relations;
+        if self.selected_pickup.is_none() {
+            let on_card = self.selected_card_position().is_some();
+            let at_end = match relations {
+                true => self.on_last_node(),
+                false => self.on_last_lane(),
+            };
+            if (on_card || (step > 0 && at_end)) && self.select_card_by(step, cx) {
+                return;
+            }
+        }
+        self.selected_card = None;
+        match relations {
+            true => self.select_node_by(step, cx),
+            false => self.select_by(step, cx),
+        }
+    }
+
+    /// Whether no row comes after the selected one.
+    fn on_last_lane(&self) -> bool {
+        let lanes = self.shown_lanes();
+        let last = lanes.last().map(|lane| lane.key.as_str());
+        last.is_none() || last == self.selected.as_deref()
+    }
+
     fn select_by(&mut self, step: isize, cx: &mut Context<Self>) {
+        self.selected_pickup = None;
         let keys: Vec<String> = self.shown_lanes().iter().map(|l| l.key.clone()).collect();
         if keys.is_empty() {
             return;
@@ -545,23 +646,24 @@ impl ProgressBoard {
             BoardMode::Timeline => div().flex().gap(px(2.)).children(spans),
             BoardMode::Relations => div().flex().child(self.ended_button(cx)),
         };
-        let legend = BandState::ALL.into_iter().map(|state| {
+        let legend = LEGEND.into_iter().map(|state| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .size(px(10.))
-                        .rounded(px(2.))
-                        .bg(hsla(state.color(theme))),
-                )
+                .child(crate::icons::state(
+                    state,
+                    hsla(state.board_color(theme)),
+                    STATE_MARK,
+                ))
                 .child(state.label())
         });
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(12.))
+            .gap_x(px(12.))
+            .gap_y(px(4.))
             .mb(px(8.))
             .child(div().flex().gap(px(10.)).children(modes))
             .child(options)
@@ -598,10 +700,13 @@ impl ProgressBoard {
         let bands = lane.bands.iter().filter_map(|band| {
             let (left, right) = band_x(band, self.now_ms, length, 1.)?;
             let opacity = match band.state {
-                BandState::Done => DONE_OPACITY,
+                WorkState::Done => DONE_OPACITY,
+                WorkState::AwaitingReview => REVIEW_OPACITY,
                 _ => BAND_OPACITY,
             };
+            let state = band.state;
             let element = div()
+                .debug_selector(move || format!("board-band-{position}:{}", state.label()))
                 .absolute()
                 .top(px((ROW_HEIGHT - BAND_HEIGHT) / 2.))
                 .h(px(BAND_HEIGHT))
@@ -615,7 +720,7 @@ impl ProgressBoard {
                     div()
                         .size_full()
                         .rounded(px(3.))
-                        .bg(hsla(band.state.color(theme))),
+                        .bg(hsla(band.state.board_color(theme))),
                 );
             let new = self.shown_ms.is_some_and(|shown| band.start_ms > shown);
             Some(if new {
@@ -690,6 +795,8 @@ impl ProgressBoard {
                 div()
                     .id(ElementId::Name(format!("board-lane-{}", lane.key).into()))
                     .debug_selector(move || format!("board-lane-{position}"))
+                    // As high as it is, also where the rows have to scroll.
+                    .flex_none()
                     .flex()
                     .items_center()
                     .h(px(ROW_HEIGHT))
@@ -710,6 +817,8 @@ impl ProgressBoard {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
+                            this.selected_pickup = None;
+                            this.selected_card = None;
                             this.selected = Some(key.clone());
                             this.open(&key, cx);
                         }),
@@ -829,24 +938,21 @@ impl Render for ProgressBoard {
                     this.set_span(this.span.narrower(), cx)
                 }),
             )
+            .on_action(cx.listener(|this, _: &SelectNextLane, _, cx| this.select_next_by(1, cx)))
             .on_action(
-                cx.listener(move |this, _: &SelectNextLane, _, cx| match relations {
-                    true => this.select_node_by(1, cx),
-                    false => this.select_by(1, cx),
-                }),
+                cx.listener(|this, _: &SelectPreviousLane, _, cx| this.select_next_by(-1, cx)),
             )
-            .on_action(
-                cx.listener(move |this, _: &SelectPreviousLane, _, cx| match relations {
-                    true => this.select_node_by(-1, cx),
-                    false => this.select_by(-1, cx),
-                }),
-            )
-            .on_action(
-                cx.listener(move |this, _: &OpenLane, _, cx| match relations {
-                    true => this.open_selected_node(cx),
-                    false => this.open_selected(cx),
-                }),
-            )
+            .on_action(cx.listener(move |this, _: &OpenLane, _, cx| {
+                if this.selected_pickup.is_some() {
+                    this.open_selected_pickup(cx);
+                } else if this.selected_card().is_some() {
+                    this.open_selected_card(cx);
+                } else if relations {
+                    this.open_selected_node(cx);
+                } else {
+                    this.open_selected(cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowTimeline, _, cx| this.set_mode(BoardMode::Timeline, cx)),
             )
@@ -860,11 +966,20 @@ impl Render for ProgressBoard {
                     this.toggle_ended(cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &ToggleCompletedTasks, _, cx| this.toggle_completed(cx)),
+            )
             .on_action(cx.listener(move |this, _: &SelectNextMessage, _, cx| {
                 if relations {
                     this.select_next_arrow(cx);
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &SelectNextPickup, _, cx| this.select_pickup_by(1, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectPreviousPickup, _, cx| this.select_pickup_by(-1, cx)),
+            )
             .on_action(cx.listener(|_, _: &LeaveProgressBoard, _, cx| cx.emit(BoardEvent::Leave)))
             .size_full()
             .flex()
@@ -876,6 +991,7 @@ impl Render for ProgressBoard {
             .font_family(theme.font_family.clone())
             .text_size(px(theme.font_size))
             .child(panel)
+            .children(self.pickups(cx))
             // Under the panel in either mode, as in the mock.
             .child(self.kanban(cx))
     }

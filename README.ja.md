@@ -43,18 +43,23 @@ open /Applications/Benterm.app
 
 `setup install` は、`~/.claude/settings.json` と `~/.codex/hooks.json`、Antigravity（`agy`）用の `~/.gemini/config/hooks.json` に hook を書き足します。hook があると、Benterm はエージェントの状態を早く知れます。あわせて、`~/.local/bin/benterm` からアプリへのリンクと、Claude Code と Codex 用の `benterm` スキルへのリンクを作ります。書く前に変更点を見せて確認を取り、変えるファイルの写しも残します。Codex は、`/hooks` で確認するまで新しい hook を動かしません。`benterm setup status` で設定を確かめられ、`benterm setup uninstall` で取り除けます。
 
-## 更新
+## 最初のタスク
 
-⌘Q で Benterm を終了してから、次を実行します。
+1. ペインで `cd` を使って git リポジトリのフォルダに移り、⌘⇧N で New Task を開きます。タスクがまだないときは、Progress（⌘⇧B）の New Task ボタンからも開けます。リポジトリでないフォルダのときは、Repository の欄の下にそう出ます。
+2. Task に名前を書きます。名前の空白は、ブランチ名では `-` になります。
+3. Role で、← → を使って Claude Code、Codex、Antigravity のどれかを選びます。ロールがなくても選べ、要るのは `PATH` にある `claude`、`codex`、`agy` のどれかだけです。`~/.config/benterm/roles` にロールを置くと、そのロールの指示が足され、フォームは最初のロールを選んだ状態で開きます。
+4. Work にエージェントへの依頼を書き、⌘↩ を押します。
+
+タスクには専用のブランチと worktree ができます。エージェントは新しいワークスペースで起動し、Work の文を最初のメッセージとして受け取ります。
+
+## 更新
 
 ```sh
 git pull
-cargo xtask bundle
-rm -rf /Applications/Benterm.app
-cp -R target/release/Benterm.app /Applications/
+cargo xtask install
 ```
 
-設定はアプリの中を指しているので、`setup install` をやり直す必要はありません。
+`cargo xtask install` はアプリをビルドし、/Applications の古いアプリと入れ替えます。`--runtime-shaders` を付けてビルドした場合は、ここでも付けます。Benterm を動かしたままでも実行できます。⌘Q で終了して開き直すと、新しい版になります。設定はアプリの中を指しているので、`setup install` をやり直す必要はありません。
 
 ## キー操作
 

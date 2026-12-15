@@ -32,6 +32,8 @@ pub enum Problem {
     EmptyFontFamily,
     /// The file is not a role, for this reason, and is left out.
     InvalidRole(String),
+    /// A repository of `[auto_issues]` is left out, for this reason.
+    InvalidRepository { name: String, reason: String },
 }
 
 impl fmt::Display for Warning {
@@ -53,6 +55,9 @@ impl fmt::Display for Warning {
             Problem::OutOfRange { min, max } => write!(f, "must be between {min} and {max}"),
             Problem::EmptyFontFamily => write!(f, "the font family is empty"),
             Problem::InvalidRole(reason) => write!(f, "the role is left out: {reason}"),
+            Problem::InvalidRepository { name, reason } => {
+                write!(f, "{name} is left out: {reason}")
+            }
         }
     }
 }

@@ -439,3 +439,43 @@ fn the_header_buttons_follow_a_resize_of_the_window_alone(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(shown(&mut cx), 4, "all the buttons fit again");
 }
+
+#[gpui::test]
+fn a_zoomed_pane_names_the_hidden_panes_and_has_a_button_to_unzoom(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("echo ready && exec sleep 100", cx);
+    cx.simulate_keystrokes("cmd-d cmd-shift-d");
+    cx.run_until_parked();
+    let grid = grid(window, &mut cx);
+    let [first, _, _] = grid.read_with(&cx, |grid, _| grid.panes())[..] else {
+        panic!("expected three panes");
+    };
+    wait_until(window, &mut cx, "every header names sleep", |grid, cx| {
+        grid.panes().into_iter().all(|id| {
+            grid.header(id, cx)
+                .is_some_and(|header| header.name == "sleep")
+        })
+    });
+    cx.run_until_parked();
+    assert!(header_bounds(&mut cx, first).is_some());
+    assert!(cx.debug_bounds("pane-hidden-by-zoom").is_none());
+    let hidden =
+        |cx: &mut VisualTestContext| grid.read_with(cx, |grid, cx| grid.hidden_by_zoom(cx));
+    assert!(hidden(&mut cx).is_empty());
+
+    press(&mut cx, first, "zoom");
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.zoomed()), Some(first));
+    assert_eq!(
+        hidden(&mut cx),
+        vec!["sleep".to_owned(), "sleep".to_owned()]
+    );
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pane-hidden-by-zoom").is_some());
+
+    press(&mut cx, first, "unzoom");
+    assert_eq!(grid.read_with(&cx, |grid, _| grid.zoomed()), None);
+    assert!(hidden(&mut cx).is_empty());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pane-hidden-by-zoom").is_none());
+}

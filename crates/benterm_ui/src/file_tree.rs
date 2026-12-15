@@ -51,10 +51,13 @@ type Entries = Result<Vec<Node>, String>;
 
 /// The entries of `folder`, folders first, each group by name. A symbolic
 /// link counts as what it points to; one that points nowhere is a file.
+/// What git keeps, the `.git` folder or a worktree's `.git` file, is left
+/// out.
 pub fn read_folder(folder: &Path) -> Result<Vec<FolderEntry>, String> {
     let listing = std::fs::read_dir(folder).map_err(|error| error.to_string())?;
     let mut entries: Vec<FolderEntry> = listing
         .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != ".git")
         .map(|entry| {
             let path = entry.path();
             let kind = if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {

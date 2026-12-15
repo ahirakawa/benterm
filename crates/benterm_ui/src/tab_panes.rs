@@ -288,7 +288,7 @@ impl TabGroup {
                                 .debug_selector(move || format!("tab-panes-{index}-state:{label}"))
                                 .flex_none()
                                 .text_size(px(small_text(menu.font_size)))
-                                .text_color(hsla(crate::session_list::state_color(states, state)))
+                                .text_color(hsla(state.work().sidebar_color(states)))
                                 .child(label)
                         })),
                 )

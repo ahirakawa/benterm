@@ -8,10 +8,11 @@ use benterm_ui::command_match::command_name;
 use benterm_ui::menu::{self, About, Cut, Quit, Redo, SelectAll, Undo};
 use benterm_ui::settings::ConfigFeed;
 use benterm_ui::{
-    APP_NAME, BentermWindow, Close, CloseOtherTabs, CloseSession, Copy, NewTab, NewWorkspace,
-    Paste, RenameTab, RenameWorkspace, SelectNextTab, SelectNextWorkspace, SelectPreviousTab,
-    SelectPreviousWorkspace, SplitDown, SplitRight, ToggleFileBrowser, bind_keys,
-    open_terminal_window,
+    APP_NAME, BentermWindow, Close, CloseOtherTabs, CloseSession, Copy, EnterCopyMode, MainView,
+    NewTab, NewWorkspace, OpenSearch, Paste, RenameTab, RenameWorkspace, SelectNextTab,
+    SelectNextWorkspace, SelectPreviousTab, SelectPreviousWorkspace, SplitDown, SplitRight,
+    ToggleCommandPalette, ToggleDiff, ToggleFileBrowser, ToggleIssues, ToggleProgressBoard,
+    bind_keys, open_terminal_window,
 };
 use gpui::{
     Action, OsAction, OwnedMenu, OwnedMenuItem, TestAppContext, VisualTestContext, WindowHandle,
@@ -94,7 +95,7 @@ fn the_menu_bar_lists_the_app_edit_view_tab_pane_and_workspace_menus(cx: &mut Te
 #[gpui::test]
 fn each_operation_is_in_its_menu(cx: &mut TestAppContext) {
     start(cx);
-    let expected: [(&str, &dyn Action); 25] = [
+    let expected: [(&str, &dyn Action); 31] = [
         (APP_NAME, &About),
         (APP_NAME, &Quit),
         ("Edit", &Undo),
@@ -103,6 +104,12 @@ fn each_operation_is_in_its_menu(cx: &mut TestAppContext) {
         ("Edit", &Copy),
         ("Edit", &Paste),
         ("Edit", &SelectAll),
+        ("Edit", &OpenSearch),
+        ("Edit", &EnterCopyMode),
+        ("View", &ToggleCommandPalette),
+        ("View", &ToggleDiff),
+        ("View", &ToggleProgressBoard),
+        ("View", &ToggleIssues),
         ("View", &ToggleFileBrowser),
         ("Tab", &NewTab),
         ("Tab", &Close),
@@ -162,7 +169,7 @@ fn the_edit_menu_lists_undo_redo_cut_copy_paste_and_select_all(cx: &mut TestAppC
             OwnedMenuItem::Action {
                 name,
                 action,
-                os_action,
+                os_action: os_action @ Some(_),
                 ..
             } => Some((
                 name.to_string(),
@@ -228,6 +235,55 @@ fn every_item_but_about_runs_an_action_that_keys_are_bound_to(cx: &mut TestAppCo
     }
 }
 
+/// The keys come from the action of an item and not from its name.
+#[gpui::test]
+fn every_item_has_its_name_and_its_keys(cx: &mut TestAppContext) {
+    start(cx);
+    let shown: Vec<(String, String, String)> = menu_items(cx)
+        .into_iter()
+        .map(|(menu, name, action)| {
+            // The menu bar shows the binding added last.
+            let keys = keys_of(cx, action.as_ref()).pop().unwrap_or_default();
+            (menu, name, keys)
+        })
+        .collect();
+    let expected = [
+        (APP_NAME, "About Benterm", ""),
+        (APP_NAME, "Quit Benterm", "cmd-q"),
+        ("Edit", "Undo", "cmd-z"),
+        ("Edit", "Redo", "cmd-shift-z"),
+        ("Edit", "Cut", "cmd-x"),
+        ("Edit", "Copy", "cmd-c"),
+        ("Edit", "Paste", "cmd-v"),
+        ("Edit", "Select All", "cmd-a"),
+        ("Edit", "Find…", "cmd-f"),
+        ("Edit", "Copy Mode", "cmd-shift-c"),
+        ("View", "Command Palette", "cmd-k"),
+        ("View", "Diff", "cmd-shift-g"),
+        ("View", "Progress", "cmd-shift-b"),
+        ("View", "Issues", "cmd-shift-i"),
+        ("View", "File Browser", "cmd-shift-e"),
+        ("Tab", "New Tab", "cmd-t"),
+        ("Tab", "Close", "cmd-w"),
+        ("Tab", "Close Other Tabs", "alt-cmd-w"),
+        ("Tab", "Rename Tab", "alt-cmd-r"),
+        ("Tab", "Next Tab", "cmd-shift-]"),
+        ("Tab", "Previous Tab", "cmd-shift-["),
+        ("Pane", "Split Right", "cmd-d"),
+        ("Pane", "Split Down", "cmd-shift-d"),
+        ("Pane", "Open Browser", "cmd-shift-l"),
+        ("Pane", "Close Session", "alt-cmd-."),
+        ("Workspace", "New Workspace", "cmd-n"),
+        ("Workspace", "New Task…", "cmd-shift-n"),
+        ("Workspace", "Rename Workspace", "cmd-shift-r"),
+        ("Workspace", "Close Workspace", "cmd-shift-w"),
+        ("Workspace", "Next Workspace", "ctrl-cmd-]"),
+        ("Workspace", "Previous Workspace", "ctrl-cmd-["),
+    ]
+    .map(|(menu, name, keys)| (menu.to_owned(), name.to_owned(), keys.to_owned()));
+    assert_eq!(shown, expected);
+}
+
 #[gpui::test]
 fn quit_is_bound_to_cmd_q(cx: &mut TestAppContext) {
     start(cx);
@@ -272,6 +328,10 @@ fn every_item_is_a_command_of_the_palette(cx: &mut TestAppContext) {
         })
         .unwrap();
     for (menu, name, action) in menu_items(cx) {
+        // The palette does not list the command that opens it.
+        if action.partial_eq(&ToggleCommandPalette) {
+            continue;
+        }
         let command = command_name(action.name());
         assert!(
             commands.contains(&command),
@@ -482,4 +542,94 @@ fn file_browser_from_the_menu_is_cmd_shift_e(cx: &mut TestAppContext) {
     cx.update(|cx| cx.dispatch_action(&ToggleFileBrowser));
     vcx.run_until_parked();
     assert!(!shown(&mut vcx));
+}
+
+/// Issues opens with Cmd-Shift-I, beside Diff's Cmd-Shift-G and
+/// Progress's Cmd-Shift-B, and nothing else in the app has those keys.
+#[gpui::test]
+fn issues_has_cmd_shift_i_which_nothing_else_has(cx: &mut TestAppContext) {
+    start(cx);
+    assert_eq!(keys_of(cx, &ToggleIssues), ["cmd-shift-i"]);
+    let keymap = cx.update(|cx| cx.key_bindings());
+    let with_the_keys = keymap
+        .borrow()
+        .bindings()
+        .filter(|binding| {
+            binding
+                .keystrokes()
+                .iter()
+                .map(|keystroke| keystroke.unparse(gpui::OperatingSystem::Mac))
+                .collect::<Vec<_>>()
+                .join(" ")
+                == "cmd-shift-i"
+        })
+        .count();
+    assert_eq!(with_the_keys, 1);
+}
+
+fn main_view(window: WindowHandle<BentermWindow>, cx: &mut VisualTestContext) -> MainView {
+    window.read_with(cx, |root, _| root.main_view()).unwrap()
+}
+
+/// Cmd-Shift-I shows the Issues tab, and pressing it again shows the
+/// panes, as the keys of Diff and Progress do.
+#[gpui::test]
+fn cmd_shift_i_shows_the_issues_and_then_the_panes(cx: &mut TestAppContext) {
+    start(cx);
+    let (window, mut vcx) = open(cx);
+    vcx.simulate_keystrokes("cmd-shift-i");
+    vcx.run_until_parked();
+    assert_eq!(main_view(window, &mut vcx), MainView::Issues);
+    vcx.simulate_keystrokes("cmd-shift-i");
+    vcx.run_until_parked();
+    assert_eq!(main_view(window, &mut vcx), MainView::Terminals);
+}
+
+/// The items of the View menu show what their keys show.
+#[gpui::test]
+fn the_views_from_the_menu_are_their_keys(cx: &mut TestAppContext) {
+    start(cx);
+    let (window, mut vcx) = open(cx);
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    let expected: [(&dyn Action, MainView); 4] = [
+        (&ToggleDiff, MainView::Diff),
+        (&ToggleProgressBoard, MainView::ProgressBoard),
+        (&ToggleIssues, MainView::Issues),
+        (&ToggleIssues, MainView::Terminals),
+    ];
+    for (action, view) in expected {
+        let action = action.boxed_clone();
+        cx.update(|cx| cx.dispatch_action(action.as_ref()));
+        vcx.run_until_parked();
+        assert_eq!(main_view(window, &mut vcx), view, "{}", action.name());
+    }
+}
+
+/// Find… and Copy Mode act on the focused pane, as Cmd-F and
+/// Cmd-Shift-C do.
+#[gpui::test]
+fn find_and_copy_mode_from_the_menu_open_on_the_pane(cx: &mut TestAppContext) {
+    start(cx);
+    let (window, mut vcx) = open(cx);
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    cx.update(|cx| cx.dispatch_action(&OpenSearch));
+    vcx.run_until_parked();
+    let searching = window
+        .update(&mut vcx, |root, _, cx| {
+            root.terminal(cx).read(cx).search_query(cx).is_some()
+        })
+        .unwrap();
+    assert!(searching, "the search bar is open");
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    cx.update(|cx| cx.dispatch_action(&EnterCopyMode));
+    vcx.run_until_parked();
+    let copying = window
+        .update(&mut vcx, |root, _, cx| {
+            root.terminal(cx).read(cx).is_in_copy_mode()
+        })
+        .unwrap();
+    assert!(copying, "the pane is in copy mode");
 }

@@ -189,6 +189,56 @@ pub fn create_dmg(app: &Path, image: &Path) -> Result<()> {
     fs::rename(temporary_image, image).with_context(|| format!("write {}", image.display()))
 }
 
+/// The folder `cargo xtask install` puts the app in unless `--dest` names another.
+pub const APPLICATIONS: &str = "/Applications";
+
+/// Puts a copy of the built app `app` in the folder `dest`, in place of
+/// the Benterm.app there, and returns where it went. The new app is copied
+/// next to the old one first, so a failed copy leaves the old app as it
+/// was. A running Benterm keeps running from the old files.
+pub fn install_app(app: &Path, dest: &Path) -> Result<PathBuf> {
+    let name = app.file_name().context("the app has a file name")?;
+    let installed = dest.join(name);
+    let temp = tempfile::Builder::new()
+        .prefix(".benterm-install-")
+        .tempdir_in(dest)
+        .with_context(|| format!("create a temporary folder in {}", dest.display()))?;
+    let new = temp.path().join("new.app");
+    run(Command::new("/usr/bin/ditto").arg(app).arg(&new))?;
+
+    let old = temp.path().join("old.app");
+    let had_old = installed.symlink_metadata().is_ok();
+    if had_old {
+        fs::rename(&installed, &old)
+            .with_context(|| format!("move {} aside", installed.display()))?;
+    }
+    if let Err(error) = fs::rename(&new, &installed) {
+        if had_old && let Err(back) = fs::rename(&old, &installed) {
+            // Keep the folder, so that the old app is not removed with it.
+            let kept = temp.keep();
+            bail!(
+                "move the new app to {}: {error}; put the old one back: {back}; \
+                 the old app is in {}",
+                installed.display(),
+                kept.join("old.app").display()
+            );
+        }
+        return Err(error).with_context(|| format!("move the new app to {}", installed.display()));
+    }
+    // Dropping `temp` removes the old app.
+    temp.close()
+        .with_context(|| format!("remove the old app from {}", dest.display()))?;
+    Ok(installed)
+}
+
+/// What `cargo xtask install` prints when the app is in place.
+pub fn installed_message(installed: &Path) -> String {
+    format!(
+        "Installed {}.\nA running Benterm keeps the old version; quit it and open it again for the new one.",
+        installed.display()
+    )
+}
+
 /// Runs a command, and turns a failure into an error with its output.
 pub(crate) fn run(command: &mut Command) -> Result<()> {
     let output = command
@@ -237,6 +287,21 @@ pub fn parse_args(args: &[String]) -> Result<Task> {
                 identity,
                 runtime_shaders,
                 dmg: command == "dmg",
+            })
+        }
+        Some("install") => {
+            let mut runtime_shaders = false;
+            let mut dest = PathBuf::from(APPLICATIONS);
+            while let Some(arg) = args.next() {
+                match arg {
+                    "--runtime-shaders" => runtime_shaders = true,
+                    "--dest" => dest = PathBuf::from(value(arg, args.next())?),
+                    other => bail!("unknown option {other:?}\n\n{USAGE}"),
+                }
+            }
+            Ok(Task::Install {
+                runtime_shaders,
+                dest,
             })
         }
         Some("flood") => {
@@ -353,6 +418,14 @@ pub enum Task {
         runtime_shaders: bool,
         dmg: bool,
     },
+    /// Build Benterm.app as `Bundle` does and put it in `dest` in place of
+    /// the old one.
+    Install {
+        runtime_shaders: bool,
+        /// The folder the app goes in: [`APPLICATIONS`] unless `--dest`
+        /// names another.
+        dest: PathBuf,
+    },
     /// Write lines at a fixed rate, as the made-up busy program.
     Flood {
         /// Lines a second.
@@ -372,6 +445,7 @@ pub enum Task {
 pub const USAGE: &str = "\
 usage: cargo xtask bundle [--runtime-shaders] [--sign IDENTITY]
        cargo xtask dmg [--runtime-shaders] [--sign IDENTITY]
+       cargo xtask install [--runtime-shaders] [--dest DIR]
        cargo xtask latency [--check] [--smoke] [--keys N] [--starts N]
                            [--rate N] [--font NAME] [--font-size POINTS]
                            [--app benterm|ghostty] [--ghostty APP] [--out DIR]
@@ -386,6 +460,12 @@ With --runtime-shaders, GPUI compiles Metal shaders at startup.
 
 dmg builds the same app and packages it with an Applications shortcut
 in Benterm.dmg in the release directory.
+
+install builds the same app, signed ad hoc, and puts it in --dest
+(/Applications by default) in place of the Benterm.app there. The old app
+stays until the new one is copied. A running Benterm keeps running; it is
+the new version once it is quit and opened again. install builds what is
+in the checkout and does not pull.
 
 latency measures Benterm and Ghostty from outside: the time from starting
 the app to the prompt of its shell (--starts times, 10 by default), and

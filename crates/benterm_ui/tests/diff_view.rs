@@ -17,7 +17,7 @@ use benterm_task::{
 };
 use benterm_terminal::PtyConfig;
 use benterm_ui::diff_view::{
-    DiffRow, DiffSource, DiffView, RowKind, row_background, row_hover_background,
+    DiffRow, DiffSource, DiffView, RowKind, line_counts, row_background, row_hover_background,
 };
 use benterm_ui::settings::ConfigFeed;
 use benterm_ui::theme::Theme;
@@ -79,6 +79,7 @@ impl Place {
             name: "kanban".to_owned(),
             branch: None,
             role: None,
+            issue: None,
             root: root.join("trees"),
         };
         let task = create(&Git::default(), &store, new).unwrap();
@@ -438,6 +439,20 @@ fn the_diff_tab_of_a_workspace_without_a_task_says_there_is_no_diff(cx: &mut Tes
 }
 
 #[gpui::test]
+fn the_diff_of_a_workspace_without_a_task_offers_a_new_task(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    benterm.click("view-tab-diff");
+    assert!(benterm.root(|root, _| root.task_form().is_none()));
+
+    benterm.click("diff-new-task");
+
+    assert!(
+        benterm.root(|root, _| root.task_form().is_some()),
+        "the button opens the form for a new task"
+    );
+}
+
+#[gpui::test]
 fn the_keyboard_opens_the_diff_and_goes_back(cx: &mut TestAppContext) {
     let mut benterm = open(cx);
     benterm.cx.simulate_keystrokes("cmd-shift-g");
@@ -741,4 +756,75 @@ fn typing_in_the_file_picker_filters_and_enter_jumps_to_the_match(cx: &mut TestA
         Some("file-08.txt")
     );
     assert!(vcx.debug_bounds("diff-file-picker").is_none());
+}
+
+#[gpui::test]
+fn the_lines_added_and_removed_are_counted_per_file(cx: &mut TestAppContext) {
+    let place = Place::new();
+    place.commit("README.md", "one\ntwo\n");
+    place.write("README.md", "uno\ntwo\nthree\n");
+    place.write("new.txt", "a\nb\n");
+    let view = view(&place, cx);
+
+    wait_for(cx, "the diff", |cx| paths(&view, cx).len() == 2);
+
+    let counts: Vec<(usize, usize)> =
+        view.read_with(cx, |view, _| view.files().iter().map(line_counts).collect());
+    assert_eq!(counts, [(3, 1), (2, 0)]);
+}
+
+/// Every changed file is in a list beside the diff, with the lines it
+/// adds and removes; a click on one shows it, and the keys of the view
+/// are under the list.
+#[gpui::test]
+fn the_changed_files_are_listed_beside_the_diff_with_the_keys(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    cx.update(bind_keys);
+    let place = Place::new();
+    for i in 1..=3 {
+        place.write(&format!("file-{i}.txt"), &format!("line {i}\n"));
+    }
+    let source = place.source();
+    let window = cx.add_window(|_, cx| {
+        let mut view = DiffView::new(Theme::default(), Git::default(), cx);
+        view.set_shown(true, cx);
+        view.set_source(Some(source), cx);
+        view
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let deadline = Instant::now() + TIMEOUT;
+    while window
+        .read_with(&vcx, |view, _| view.files().len())
+        .unwrap()
+        < 3
+    {
+        assert!(Instant::now() < deadline, "timed out waiting for 3 files");
+        std::thread::sleep(Duration::from_millis(10));
+        vcx.run_until_parked();
+    }
+    let _ = window.update(&mut vcx, |_, window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("diff-file-list").is_some());
+    for i in 0..3 {
+        assert!(
+            vcx.debug_bounds(Box::leak(format!("diff-file-row-{i}").into_boxed_str()))
+                .is_some(),
+            "row {i} is drawn"
+        );
+    }
+    assert!(vcx.debug_bounds("diff-keys").is_some());
+
+    let third = vcx.debug_bounds("diff-file-row-2").unwrap();
+    vcx.simulate_click(third.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        window
+            .read_with(&vcx, |view, _| view.selected_file().map(|f| f.path.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("file-3.txt")
+    );
 }

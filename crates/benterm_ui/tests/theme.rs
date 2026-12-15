@@ -468,6 +468,30 @@ fn the_attention_marks_take_the_warning_color_unless_the_config_sets_their_own()
 }
 
 #[test]
+fn an_agent_awaiting_review_has_a_color_of_its_own_that_the_config_sets() {
+    let sidebar = Theme::default().sidebar;
+    assert_eq!(sidebar.session_review, Rgb(0xe8, 0x8f, 0xc4));
+    assert_ne!(sidebar.session_review, sidebar.session_done);
+
+    let sidebar = from_toml("[palette]\nreview = \"#010203\"").sidebar;
+    assert_eq!(sidebar.session_review, Rgb(1, 2, 3));
+    let sidebar = from_toml("[colors.status]\nreview = \"#040506\"").sidebar;
+    assert_eq!(sidebar.session_review, Rgb(4, 5, 6));
+}
+
+/// The dot of a notification a program asked for has the color of the
+/// mark that the same notification puts on its tab and its workspace.
+#[test]
+fn a_program_notification_has_the_color_of_the_attention_marks() {
+    let theme = Theme::default();
+    assert_eq!(theme.toast.message, theme.tabs.attention);
+    assert_eq!(theme.toast.message, theme.sidebar.attention);
+
+    let theme = from_toml("[palette]\nwarning = \"#010203\"");
+    assert_eq!(theme.toast.message, Rgb(1, 2, 3));
+}
+
+#[test]
 fn the_in_app_notifications_take_the_palette_unless_the_config_sets_their_own() {
     let toast = Theme::default().toast;
     assert_eq!(toast.background, Rgb(0x2d, 0x2f, 0x34));
@@ -475,11 +499,11 @@ fn the_in_app_notifications_take_the_palette_unless_the_config_sets_their_own() 
     assert_eq!(toast.text, Rgb(0xd4, 0xd6, 0xdb));
     assert_eq!(toast.secondary_text, Rgb(0x8b, 0x8f, 0x98));
     assert_eq!(toast.hover_background, Rgb(0x34, 0x36, 0x3c));
-    assert_eq!(toast.done, Rgb(0x7f, 0xc9, 0x7f));
+    assert_eq!(toast.done, Rgb(0xe8, 0x8f, 0xc4));
     assert_eq!(toast.waiting, Rgb(0xf0, 0xb3, 0x5a));
-    assert_eq!(toast.message, Rgb(0x6a, 0xa1, 0xff));
+    assert_eq!(toast.message, Rgb(0xf0, 0xb3, 0x5a));
 
-    let toast = from_toml("[palette]\nsuccess = \"#010203\"\nelevated = \"#040506\"").toast;
+    let toast = from_toml("[palette]\nreview = \"#010203\"\nelevated = \"#040506\"").toast;
     assert_eq!(toast.done, Rgb(1, 2, 3));
     assert_eq!(toast.background, Rgb(4, 5, 6));
 
@@ -502,7 +526,7 @@ fn the_progress_board_is_drawn_like_the_mock_by_default() {
     assert_eq!(board.border, Rgb(0x39, 0x3b, 0x41));
     assert_eq!(board.title_text, Rgb(0xd4, 0xd6, 0xdb));
     assert_eq!(board.label_text, Rgb(0x8b, 0x8f, 0x98));
-    assert_eq!(board.axis_text, Rgb(0x5f, 0x63, 0x6b));
+    assert_eq!(board.axis_text, Rgb(0x83, 0x87, 0x8f));
     assert_eq!(board.grid_line, Rgb(0x39, 0x3b, 0x41));
     assert_eq!(board.now_line, Rgb(0xd4, 0xd6, 0xdb));
     assert_eq!(board.row_hover_background, Rgb(0x2d, 0x2f, 0x34));
@@ -512,10 +536,11 @@ fn the_progress_board_is_drawn_like_the_mock_by_default() {
     assert_eq!(board.link_line, Rgb(0x39, 0x3b, 0x41));
     assert_eq!(board.message_line, Rgb(0x8b, 0x8f, 0x98));
     assert_eq!(board.selected_border, Rgb(0x6a, 0xa1, 0xff));
-    assert_eq!(board.idle, Rgb(0x5f, 0x63, 0x6b));
-    // The four states take the colors of the agent states.
+    assert_eq!(board.idle, Rgb(0x83, 0x87, 0x8f));
+    // The states take the colors of the agent states.
     assert_eq!(board.working, Rgb(0x6a, 0xa1, 0xff));
     assert_eq!(board.waiting, Rgb(0xf0, 0xb3, 0x5a));
+    assert_eq!(board.review, Rgb(0xe8, 0x8f, 0xc4));
     assert_eq!(board.done, Rgb(0x7f, 0xc9, 0x7f));
     assert_eq!(board.error, Rgb(0xef, 0x6f, 0x6f));
 }

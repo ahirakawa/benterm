@@ -66,6 +66,9 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           state
           stateReason
           url
+          subIssuesSummary {
+            total
+          }
           parent {
             number
             title
@@ -123,6 +126,9 @@ query($owner: String!, $name: String!, $after: String) {
         state
         stateReason
         url
+        subIssuesSummary {
+          total
+        }
         parent {
           number
           title
@@ -583,6 +589,10 @@ fn convert_epic_issue(raw: &RawEpicIssue) -> Result<Issue, GithubError> {
         state: parse_issue_state(&raw.state, raw.state_reason.as_deref())?,
         url: raw.url.clone(),
         parent: raw.parent.clone().map(convert_issue_ref).transpose()?,
+        has_sub_issues: raw
+            .sub_issues
+            .as_ref()
+            .is_some_and(|connection| !connection.nodes.is_empty()),
         blocked_by: raw
             .blocked_by
             .nodes
@@ -617,6 +627,7 @@ fn convert_sub_issue(raw: RawSubIssue) -> Result<Issue, GithubError> {
         state: parse_issue_state(&raw.state, raw.state_reason.as_deref())?,
         url: raw.url,
         parent: raw.parent.map(convert_issue_ref).transpose()?,
+        has_sub_issues: raw.sub_issues_summary.total > 0,
         blocked_by: raw
             .blocked_by
             .nodes
@@ -702,6 +713,13 @@ struct RawSubIssue {
     blocking: NodesConnection<RawIssueRef>,
     #[serde(rename = "closedByPullRequestsReferences", default)]
     closed_by_prs: NodesConnection<RawPullRequest>,
+    #[serde(rename = "subIssuesSummary", default)]
+    sub_issues_summary: RawSubIssuesSummary,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSubIssuesSummary {
+    total: u64,
 }
 
 #[derive(Clone, Deserialize)]

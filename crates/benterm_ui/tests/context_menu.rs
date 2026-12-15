@@ -16,6 +16,7 @@ use benterm_ipc::{
 };
 use benterm_layout::{PaneId, TabId};
 use benterm_terminal::PtyConfig;
+use benterm_ui::session_rows::SessionState;
 use benterm_ui::settings::ConfigFeed;
 use benterm_ui::theme::Theme;
 use benterm_ui::{BentermWindow, MenuItemShown, StartedTerminal, bind_keys, ipc};
@@ -122,10 +123,42 @@ impl Benterm {
     /// Makes the program of `pane` an agent at work, which gives it a
     /// row in the session list.
     fn work_in(&mut self, pane: PaneId) {
+        self.hook(pane, "UserPromptSubmit");
+        self.wait_until("the row", |benterm| benterm.has_row(pane));
+        self.wait_until("the agent at work", |benterm| {
+            benterm.state_of(pane) == Some(SessionState::Working)
+        });
+    }
+
+    /// Makes the agent of `pane` end its turn.
+    fn stop_in(&mut self, pane: PaneId) {
+        self.hook(pane, "Stop");
+        self.wait_until("the agent stops", |benterm| {
+            !matches!(
+                benterm.state_of(pane),
+                None | Some(SessionState::Working | SessionState::Starting)
+            )
+        });
+    }
+
+    fn state_of(&mut self, pane: PaneId) -> Option<SessionState> {
+        self.root(|root, cx| root.session_rows(cx))
+            .iter()
+            .find(|row| row.pane == pane)
+            .map(|row| row.state)
+    }
+
+    /// Whether the keyboard is in the focused pane of the selected tab.
+    fn pane_has_keyboard(&mut self) -> bool {
+        let handle = self.root(|root, cx| root.terminal(cx).read(cx).focus_handle().clone());
+        self.cx.update(|window, _| handle.is_focused(window))
+    }
+
+    fn hook(&mut self, pane: PaneId, event: &str) {
         let hook = ReportHook {
             pane: ApiPaneId::new(pane.get()),
             agent: "claude".into(),
-            event: "UserPromptSubmit".into(),
+            event: event.into(),
             tool_name: None,
             notification_type: None,
             session_id: Some("s1".into()),
@@ -134,7 +167,6 @@ impl Benterm {
             tool_response: None,
         };
         self.call(hook).unwrap();
-        self.wait_until("the row", |benterm| benterm.has_row(pane));
     }
 
     fn has_row(&mut self, pane: PaneId) -> bool {
@@ -382,6 +414,9 @@ fn an_agent_behind_the_window_is_peeked_at_and_closed_from_its_row(cx: &mut Test
     let mut benterm = open(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
+    // An agent that has ended its turn closes without a question.
+    benterm.work_in(w1);
+    benterm.stop_in(w1);
     let row = benterm
         .root(|root, cx| root.session_rows(cx))
         .iter()
@@ -556,11 +591,170 @@ fn the_keys_of_close_other_tabs_keep_the_selected_tab(cx: &mut TestAppContext) {
     assert_eq!(benterm.tabs(), [tabs[1]]);
 }
 
+/// Shift-F10 opens the menu of the row under the sidebar's cursor, and
+/// Escape gives the keyboard back to that row.
+#[gpui::test]
+fn shift_f10_opens_the_menu_of_the_row_at_the_cursor_and_escape_goes_back_to_it(
+    cx: &mut TestAppContext,
+) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    benterm.work_in(pane);
+
+    // From the workspace to the row of the agent.
+    benterm.cx.simulate_keystrokes("cmd-shift-s down");
+    benterm.cx.simulate_keystrokes("shift-f10");
+    benterm.draw();
+    assert_eq!(benterm.menu_names(), ["Go to Pane", "Peek", "Close"]);
+
+    benterm.cx.simulate_keystrokes("escape");
+    benterm.draw();
+    assert!(benterm.menu().is_none());
+    assert!(!benterm.pane_has_keyboard(), "the sidebar has the keyboard");
+    assert_eq!(
+        benterm.root(|root, _| root.session_at_sidebar_cursor()),
+        Some(pane)
+    );
+    // The arrows go on from the row.
+    benterm.cx.simulate_keystrokes("up shift-f10");
+    benterm.draw();
+    assert_eq!(benterm.menu_names(), ["New Workspace", "Close", "Rename"]);
+}
+
+/// Close asks before it ends an agent at work, and ends it only when
+/// the user says so.
+#[gpui::test]
+fn close_asks_before_it_ends_an_agent_at_work(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    let w1 = benterm.spawn_behind("w1", pane);
+    benterm.work_in(w1);
+    let row = benterm
+        .root(|root, cx| root.session_rows(cx))
+        .iter()
+        .position(|row| row.pane == w1)
+        .unwrap();
+    let selector = format!("session-{row}");
+
+    benterm.right_click(&selector);
+    benterm.choose("Close");
+    benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+    benterm.cx.simulate_prompt_answer("Cancel");
+    benterm.draw();
+    assert!(benterm.has_row(w1));
+    assert!(benterm.root(|root, cx| root.terminal_with_id(w1, cx).is_some()));
+
+    benterm.right_click(&selector);
+    benterm.choose("Close");
+    benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+    benterm.cx.simulate_prompt_answer("Close");
+    benterm.wait_until("the terminal of w1 ends", |benterm| {
+        !benterm.has_row(w1) && benterm.root(|root, cx| root.terminal_with_id(w1, cx).is_none())
+    });
+}
+
+/// The keys of Close Session ask too, for the agent at work in the
+/// peek, and the peek stays open when the user says no.
+#[gpui::test]
+fn the_keys_of_close_session_ask_before_they_end_an_agent_at_work(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    let w1 = benterm.spawn_behind("w1", pane);
+    benterm.work_in(w1);
+    let peeked = benterm
+        .window
+        .update(&mut benterm.cx, |root, window, cx| {
+            root.peek(w1, window, cx)
+        })
+        .unwrap();
+    assert!(peeked);
+
+    benterm.cx.simulate_keystrokes("cmd-alt-.");
+    benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+    benterm.cx.simulate_prompt_answer("Cancel");
+    benterm.draw();
+    assert_eq!(benterm.root(|root, _| root.peeked()), Some(w1));
+    assert!(benterm.has_row(w1));
+
+    benterm.cx.simulate_keystrokes("cmd-alt-.");
+    benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+    benterm.cx.simulate_prompt_answer("Close");
+    benterm.wait_until("the terminal of w1 ends", |benterm| {
+        !benterm.has_row(w1) && benterm.root(|root, cx| root.terminal_with_id(w1, cx).is_none())
+    });
+    assert_eq!(benterm.root(|root, _| root.peeked()), None);
+}
+
+/// An agent that waits for the user, or has not started its first turn
+/// yet, is in the middle of its work too: Close asks before it ends it.
+#[gpui::test]
+fn close_asks_before_it_ends_an_agent_that_waits_or_starts(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    let starting = benterm.spawn_behind("w1", pane);
+    assert_eq!(benterm.state_of(starting), Some(SessionState::Starting));
+    let waiting = benterm.spawn_behind("w2", pane);
+    benterm.hook(waiting, "PermissionRequest");
+    benterm.wait_until("the agent waits", |benterm| {
+        matches!(benterm.state_of(waiting), Some(SessionState::Waiting(_)))
+    });
+
+    for agent in [starting, waiting] {
+        let row = benterm
+            .root(|root, cx| root.session_rows(cx))
+            .iter()
+            .position(|row| row.pane == agent)
+            .unwrap();
+        let selector = format!("session-{row}");
+
+        benterm.right_click(&selector);
+        benterm.choose("Close");
+        benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+        benterm.cx.simulate_prompt_answer("Cancel");
+        benterm.draw();
+        assert!(benterm.has_row(agent));
+
+        benterm.right_click(&selector);
+        benterm.choose("Close");
+        benterm.wait_until("the question", |benterm| benterm.cx.has_pending_prompt());
+        benterm.cx.simulate_prompt_answer("Close");
+        benterm.wait_until("the terminal ends", |benterm| {
+            !benterm.has_row(agent)
+                && benterm.root(|root, cx| root.terminal_with_id(agent, cx).is_none())
+        });
+    }
+}
+
+/// An agent that has stopped is closed at once, without a question.
+#[gpui::test]
+fn close_ends_an_agent_that_has_stopped_without_asking(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let pane = benterm.focused();
+    let w1 = benterm.spawn_behind("w1", pane);
+    benterm.work_in(w1);
+    benterm.stop_in(w1);
+    let row = benterm
+        .root(|root, cx| root.session_rows(cx))
+        .iter()
+        .position(|row| row.pane == w1)
+        .unwrap();
+
+    benterm.right_click(&format!("session-{row}"));
+    benterm.choose("Close");
+    benterm.wait_until("the terminal of w1 ends", |benterm| {
+        !benterm.has_row(w1) && benterm.root(|root, cx| root.terminal_with_id(w1, cx).is_none())
+    });
+    assert!(!benterm.cx.has_pending_prompt());
+}
+
 #[gpui::test]
 fn the_keys_of_close_session_end_the_agent_in_the_peek(cx: &mut TestAppContext) {
     let mut benterm = open(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
+    // An agent that has ended its turn closes without a question.
+    benterm.work_in(w1);
+    benterm.stop_in(w1);
     let peeked = benterm
         .window
         .update(&mut benterm.cx, |root, window, cx| {

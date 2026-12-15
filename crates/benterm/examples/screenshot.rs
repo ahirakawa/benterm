@@ -3,11 +3,12 @@
 //!
 //!     cargo run --example screenshot -- OUT.png [--config FILE] [--save FILE]
 //!         [--split right|down]... [--type TEXT] [--text TEXT] [--mark TEXT]
-//!         [--keys KEYS] [--peek] [--graph] [--kanban]
+//!         [--keys KEYS] [--peek] [--graph] [--kanban] [--local-issues DIRECTORY]
+//!         [--issues-graph] [--issues-epic NUMBER]
 //!         [--wait-for TEXT]... [--resize WIDTHxHEIGHT] [--sleep MS]
 //!         [--scroll PIXELS] [--right-click X,Y] [--shot FILE] [--redact TEXT]...
 //!         [--history SESSION] [--diff WORKTREE BASE] [--browse URL]
-//!         [--report NAME STATUS] [--checked NAME passed|stopped]
+//!         [--report NAME STATUS] [--checked NAME passed|stopped|plain]
 //!         [--open-report] [--tasks] [PROGRAM [ARGS...]]
 //!
 //! Without PROGRAM the login shell runs. `--config` uses FILE as the config
@@ -21,8 +22,9 @@
 //! the focused pane of the selected tab and presses enter, `--text` types TEXT without enter
 //! (into the field for a workspace's name while one is being renamed,
 //! into the command palette while it is open, into the field of the
-//! task form that `cmd-shift-n` opens, or into the field for a comment
-//! while the diff is shown),
+//! task form that `cmd-shift-n` opens or of the form for a local issue,
+//! into the field for a comment while the diff is shown, or into the
+//! search bar while it is open),
 //! `--mark` shows TEXT as the input method's text being converted,
 //! `--keys` presses keys named as in GPUI's bindings, separated by spaces
 //! (such as `shift-enter`, `cmd-t` for a new tab, `cmd-n` for a new
@@ -51,7 +53,12 @@
 //! messages, for the graph that `r` shows in the board; give it after
 //! `--keys "cmd-shift-b r"`. `--kanban` hands the progress board made-up
 //! tasks and the records of their agents, for the kanban under the
-//! timeline; give it after `--keys cmd-shift-b`. `--browse` opens a
+//! timeline; give it after `--keys cmd-shift-b`. `--local-issues` shows
+//! the Issues tab with the local issues of the repository at DIRECTORY,
+//! where `--keys` selects an issue and presses its buttons. After it,
+//! `--issues-graph` shows the graph in place of the list, and
+//! `--issues-epic NUMBER` narrows the list to the children of the Epic
+//! NUMBER. `--browse` opens a
 //! browser pane for URL at the right of the focused pane and leaves the
 //! keyboard where it is. No page is fetched or drawn: the PNG is of what
 //! GPUI draws, and WebKit draws a page in a view of its own over that.
@@ -61,7 +68,8 @@
 //! row in the session list; no agent is started and no report is sent.
 //! `--checked` makes the program of the focused pane the agent NAME and
 //! gives it a made-up checked report, for the question in its row: one
-//! that `passed` the check, or one that `stopped` with problems left.
+//! that `passed` the check, one that `stopped` with problems left, or a
+//! `plain` one that passed and asks nothing.
 //! `--open-report` then opens the panel of the focused pane's report.
 //! `--tasks` opens the window as the app does, without a socket and
 //! without a session file, so that the form `cmd-shift-n` opens can make
@@ -73,6 +81,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use benterm_core::CellWidth;
@@ -86,7 +95,7 @@ use benterm_ui::diff_view::DiffSource;
 use benterm_ui::graph::{Message, MessageKind, Messages, Node};
 use benterm_ui::kanban::{BoardTask, Sent};
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::timeline::BandState;
+use benterm_ui::work_state::WorkState;
 use benterm_ui::{
     AgentFeed, BentermWindow, FirstPane, MainView, PaneGrid, SpawnTerminal, StartedTerminal,
     TerminalView,
@@ -215,12 +224,18 @@ fn press(cx: &mut HeadlessAppContext, window: AnyWindowHandle, keystroke: Keystr
 
 /// Input to give the focused pane, in order.
 enum Step {
-    Text { text: String, enter: bool },
+    Text {
+        text: String,
+        enter: bool,
+    },
     Mark(String),
     Keys(String),
     Peek,
     Graph,
     Issues,
+    LocalIssues(String),
+    IssuesGraph,
+    IssuesEpic(u64),
     Browse(String),
     Kanban,
     WaitFor(String),
@@ -229,9 +244,19 @@ enum Step {
     Scroll(f32),
     RightClick(f32, f32),
     Shot(String),
-    Diff { worktree: String, base: String },
-    Report { name: String, status: ReportStatus },
-    Checked { name: String, stopped: bool },
+    Diff {
+        worktree: String,
+        base: String,
+    },
+    Report {
+        name: String,
+        status: ReportStatus,
+    },
+    Checked {
+        name: String,
+        stopped: bool,
+        asks: bool,
+    },
     OpenReport,
 }
 
@@ -268,6 +293,15 @@ fn main() {
             "--peek" => steps.push(Step::Peek),
             "--graph" => steps.push(Step::Graph),
             "--issues" => steps.push(Step::Issues),
+            "--local-issues" => steps.push(Step::LocalIssues(
+                args.next().expect("--local-issues takes DIRECTORY"),
+            )),
+            "--issues-graph" => steps.push(Step::IssuesGraph),
+            "--issues-epic" => steps.push(Step::IssuesEpic(
+                args.next()
+                    .and_then(|number| number.parse().ok())
+                    .expect("--issues-epic takes NUMBER"),
+            )),
             "--browse" => steps.push(Step::Browse(args.next().expect("--browse takes URL"))),
             "--kanban" => steps.push(Step::Kanban),
             "--wait-for" => steps.push(Step::WaitFor(args.next().expect("--wait-for takes TEXT"))),
@@ -302,14 +336,22 @@ fn main() {
                     .parse()
                     .expect("--report takes pass, issues or blocked"),
             }),
-            "--checked" => steps.push(Step::Checked {
-                name: args.next().expect("--checked takes NAME passed|stopped"),
-                stopped: match args.next().as_deref() {
-                    Some("passed") => false,
-                    Some("stopped") => true,
-                    other => panic!("--checked takes passed or stopped, not {other:?}"),
-                },
-            }),
+            "--checked" => {
+                let name = args
+                    .next()
+                    .expect("--checked takes NAME passed|stopped|plain");
+                let (stopped, asks) = match args.next().as_deref() {
+                    Some("passed") => (false, true),
+                    Some("stopped") => (true, true),
+                    Some("plain") => (false, false),
+                    other => panic!("--checked takes passed, stopped or plain, not {other:?}"),
+                };
+                steps.push(Step::Checked {
+                    name,
+                    stopped,
+                    asks,
+                });
+            }
             "--open-report" => steps.push(Step::OpenReport),
             "--diff" => steps.push(Step::Diff {
                 worktree: args.next().expect("--diff takes WORKTREE BASE"),
@@ -438,10 +480,15 @@ fn main() {
                         || root_view.command_palette().is_some()
                         || root_view.epic_prompt().is_some()
                         || root_view.task_form().is_some()
+                        || root_view
+                            .issue_graph_view()
+                            .is_some_and(|view| view.read(cx).issue_form().is_some())
                         || root_view.diff_view().is_some()
+                        || focused(&root, cx).read(cx).is_search_open()
                     {
                         // The field for a workspace's name, the
-                        // palette's, or one of the task form's has the
+                        // palette's, one of the form for a task or
+                        // for an issue, or the search bar's has the
                         // keyboard.
                         for ch in text.chars() {
                             let key = Keystroke {
@@ -529,12 +576,16 @@ fn main() {
                 });
                 cx.run_until_parked();
             }
-            Step::Checked { name, stopped } => {
+            Step::Checked {
+                name,
+                stopped,
+                asks,
+            } => {
                 let _ = cx.update_window(window, |_, window, cx| {
                     root.update(cx, |root, cx| {
                         // A conclusion of the work for the badge too.
                         root.take_made_up_report(&name, ReportStatus::Issues, window, cx);
-                        root.take_made_up_checked_report(made_up_checked_report(stopped), cx);
+                        root.take_made_up_checked_report(made_up_checked_report(stopped, asks), cx);
                     })
                 });
                 cx.run_until_parked();
@@ -569,6 +620,29 @@ fn main() {
                 });
                 cx.run_until_parked();
             }
+            Step::LocalIssues(directory) => {
+                let _ = cx.update_window(window, |_, window, cx| {
+                    root.update(cx, |root, cx| {
+                        root.open_local_issues_in(directory.into(), window, cx)
+                    })
+                });
+                let shown = Instant::now();
+                pump(&mut cx, &|_| shown.elapsed() > STARTUP);
+            }
+            Step::IssuesGraph | Step::IssuesEpic(_) => {
+                let _ = cx.update_window(window, |_, _, cx| {
+                    root.update(cx, |root, cx| {
+                        if let Some(issues) = root.issue_graph_view() {
+                            issues.update(cx, |issues, cx| match step {
+                                Step::IssuesEpic(number) => issues.narrow_to_epic(Some(number), cx),
+                                _ => issues.set_list(false, cx),
+                            });
+                        }
+                    })
+                });
+                let shown = Instant::now();
+                pump(&mut cx, &|_| shown.elapsed() > Duration::from_millis(200));
+            }
             Step::Browse(url) => {
                 let opened = cx.update_window(window, |_, window, cx| {
                     root.update(cx, |root, cx| {
@@ -584,9 +658,11 @@ fn main() {
             Step::Kanban => {
                 let board = cx.update(|cx| root.read(cx).progress_board());
                 let board = board.expect("--kanban is given while the progress board is shown");
-                let (tasks, records) = made_up_tasks();
+                let (tasks, closed, records) = made_up_tasks();
                 cx.update(|cx| {
-                    board.update(cx, |board, cx| board.take_made_up_tasks(tasks, records, cx))
+                    board.update(cx, |board, cx| {
+                        board.take_made_up_tasks(tasks, closed, records, cx)
+                    })
                 });
                 cx.run_until_parked();
             }
@@ -687,8 +763,8 @@ fn main() {
 /// helper of its own and one of which has closed, and what they told
 /// each other in the last half hour.
 /// A made-up checked report: one that passed, or one that ran out of
-/// rounds with problems left.
-fn made_up_checked_report(stopped: bool) -> CheckedReport {
+/// rounds with problems left; with a question, if it `asks`.
+fn made_up_checked_report(stopped: bool, asks: bool) -> CheckedReport {
     let text = |text: &str| text.to_owned();
     let decision = Decision {
         question: text("Should the old settings file still be read?"),
@@ -713,7 +789,7 @@ fn made_up_checked_report(stopped: bool) -> CheckedReport {
             "The settings are read from the new file. The old file is still read \
              when the new one is missing, until it is decided whether to keep it.",
         ),
-        decisions: vec![decision],
+        decisions: if asks { vec![decision] } else { vec![] },
         verified: vec![text(
             "The tests of the settings pass (cargo test -p settings).",
         )],
@@ -741,7 +817,7 @@ fn made_up_checked_report(stopped: bool) -> CheckedReport {
 }
 
 fn made_up_graph() -> (Vec<Node>, Vec<Message>) {
-    use BandState::{Done, Error, Waiting, Working};
+    use WorkState::{AwaitingReview, Error, Waiting, Working};
     let node = |id, parent, name: &str, agent, state| Node {
         id,
         parent,
@@ -755,10 +831,10 @@ fn made_up_graph() -> (Vec<Node>, Vec<Message>) {
         node(1, None, "conductor", "claude", Working),
         node(2, Some(1), "graph-worker", "claude", Working),
         node(3, Some(1), "kanban-worker", "claude", Waiting),
-        node(4, Some(1), "diff-worker", "codex", Done),
+        node(4, Some(1), "diff-worker", "codex", AwaitingReview),
         node(5, Some(2), "graph-reviewer", "codex", Working),
         node(6, Some(1), "browser-worker", "claude", Error),
-        node(7, Some(1), "docs-worker", "claude", Done),
+        node(7, Some(1), "docs-worker", "claude", AwaitingReview),
     ];
     nodes[6].closed = true;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
@@ -831,7 +907,7 @@ fn made_up_graph() -> (Vec<Node>, Vec<Message>) {
 
 /// Tasks in each column of the kanban, as in the mock's progress board,
 /// with what their agents did in the last hour.
-fn made_up_tasks() -> (Vec<BoardTask>, Vec<Record>) {
+fn made_up_tasks() -> (Vec<BoardTask>, HashMap<String, u64>, Vec<Record>) {
     use benterm_session::Agent::{Claude, Codex};
     use benterm_session::history::{State, Waiting};
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
@@ -842,6 +918,7 @@ fn made_up_tasks() -> (Vec<BoardTask>, Vec<Record>) {
         name: name.into(),
         repository: repository.into(),
         closed: None,
+        in_workspace: true,
         panes: panes.iter().map(|pane| pane.to_string()).collect(),
         sends: Vec::new(),
     };
@@ -853,6 +930,7 @@ fn made_up_tasks() -> (Vec<BoardTask>, Vec<Record>) {
         task(5, "refactor-settings", "web", &["k6"]),
         task(6, "fix-login-redirect", "web", &[]),
         task(7, "bump-deps", "api", &[]),
+        task(8, "fix-flaky-test", "api", &["k7"]),
     ];
     tasks[4].sends.push(Sent {
         pane: "k6".into(),
@@ -861,6 +939,9 @@ fn made_up_tasks() -> (Vec<BoardTask>, Vec<Record>) {
     });
     tasks[5].closed = Some(Worktree::Removed);
     tasks[6].closed = Some(Worktree::Kept);
+    for task in &mut tasks[5..7] {
+        task.in_workspace = false;
+    }
     let record = |ago, key: &str, agent, state| Record {
         at_ms: now - ago,
         key: key.into(),
@@ -882,9 +963,15 @@ fn made_up_tasks() -> (Vec<BoardTask>, Vec<Record>) {
         record(35 * minute, "k6", Codex, State::Done),
         record(29 * minute, "k6", Codex, State::Working),
         record(12 * minute, "k6", Codex, State::Done),
+        record(37 * minute, "k7", Codex, State::Working),
+        record(7 * minute, "k7", Codex, State::Error),
+        record(58 * minute, "k8", Claude, State::Working),
+        record(42 * minute, "k8", Claude, State::Done),
     ];
+    // The pane of a task that has been closed.
+    let closed = HashMap::from([("k8".to_owned(), now - 38 * minute)]);
     records.sort_by_key(|record| record.at_ms);
-    (tasks, records)
+    (tasks, closed, records)
 }
 
 /// Writes the window to `out` as a PNG, with `redact` painted over.

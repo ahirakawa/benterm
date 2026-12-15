@@ -7,6 +7,7 @@ mod agent_watch;
 mod agents;
 pub mod answer_copy;
 pub mod attention;
+pub mod auto_issues;
 pub mod browser;
 pub mod checked_reports;
 pub mod command_match;
@@ -29,6 +30,7 @@ pub mod keymap;
 pub mod layout;
 pub mod links;
 pub mod local_issue_form;
+pub mod local_issue_marks;
 pub mod local_issues;
 pub mod login_env;
 pub mod mailbox;
@@ -40,8 +42,10 @@ mod pane_area;
 mod pane_grid;
 mod pane_history;
 mod peek;
+pub mod pickup_list;
 pub mod program_icon;
 mod progress_board;
+mod quit;
 pub mod recording;
 pub mod redraw_stats;
 mod reopen;
@@ -68,6 +72,7 @@ pub mod titlebar;
 pub mod toast;
 pub mod tooltip;
 pub mod viewport;
+pub mod work_state;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -118,7 +123,7 @@ use crate::settings::{ConfigFeed, Settings};
 pub use crate::sidebar::directory_label;
 pub use crate::sidebar::{
     CloseWorkspace, FocusSidebar, NewWorkspace, RenameWorkspace, SelectNextWorkspace,
-    SelectPreviousWorkspace, ToggleSidebarCollapse,
+    SelectPreviousWorkspace, ShownWorkspace, ToggleSidebarCollapse,
 };
 pub use crate::stall::StallMark;
 pub use crate::tab_group::{
@@ -131,7 +136,7 @@ pub use crate::tasks::{IssueAgentState, NewTask, TaskRow};
 pub use crate::terminal_search::{FindNext, FindPrevious, OpenSearch};
 use crate::terminal_view::hsla;
 pub use crate::terminal_view::{
-    Copy, Paste, SYNC_UPDATE_TIMEOUT, StartedTerminal, TerminalEvent, TerminalView,
+    Copy, EnterCopyMode, Paste, SYNC_UPDATE_TIMEOUT, StartedTerminal, TerminalEvent, TerminalView,
 };
 
 /// The application name shown to the user.
@@ -148,6 +153,7 @@ pub fn bind_keys(cx: &mut App) {
     menu::bind_keys(cx);
     name_editor::bind_keys(cx);
     local_issue_form::bind_keys(cx);
+    local_issue_marks::bind_keys(cx);
     pane_grid::bind_keys(cx);
     pane_history::bind_keys(cx);
     peek::bind_keys(cx);
@@ -208,8 +214,11 @@ pub struct BentermWindow {
     issues: Option<main_view::OpenIssues>,
     /// The floating Open Epic prompt, while it is open.
     epic_prompt: Option<issue_graph_view::OpenEpicPrompt>,
-    /// The GitHub reader used by the Issues tab.
-    epic_reader: std::sync::Arc<dyn issue_graph_view::EpicReader>,
+    /// Whether the question before quitting is open.
+    asking_to_quit: bool,
+    /// The GitHub reader a test has set for the Issues tab. Without one,
+    /// the tab reads with `gh` on the panes' `PATH`.
+    epic_reader: Option<std::sync::Arc<dyn issue_graph_view::EpicReader>>,
     /// A press on the empty part of the window's top row, which moves the
     /// window when the mouse moves.
     window_drag: benterm_layout::titlebar::WindowDrag,
@@ -217,6 +226,9 @@ pub struct BentermWindow {
     peek: Option<peek::OpenPeek>,
     /// The panel of a checked report, while it is open.
     report_panel: Option<report_panel::OpenPanel>,
+    /// The answers chosen and the reply written in the panel of each
+    /// report, kept while the panel is closed.
+    report_answers: std::collections::HashMap<PaneId, report_panel::KeptAnswers>,
     settings: Settings,
     /// What the window's background was last set to. The window opens
     /// opaque, and a draw sets it again when the settings change it.
@@ -253,12 +265,19 @@ pub struct BentermWindow {
     login_env_notice: Option<String>,
     /// The tasks, and the form for a new one while it is open.
     tasks: tasks::Tasks,
+    /// The marks the user gave local issues.
+    issue_marks: std::sync::Arc<benterm_task::MarkStore>,
     /// The panes and tabs the user closed, to open again.
     closed: reopen::Closed,
     /// Drops the closed pane or tab kept longest when its time is up.
     closed_expiry: Option<gpui::Task<()>>,
     /// The agents at work, watched for whether they have stalled.
     stalls: stall::WindowStalls,
+    /// The check of the repositories of `[auto_issues]` that runs, or the
+    /// last one.
+    auto_check: Option<gpui::Task<()>>,
+    /// The marked issues of those repositories.
+    pickups: pickup_list::Pickups,
     /// Watches the config file for as long as the window is open.
     _watcher: Option<benterm_config::ConfigWatcher>,
     /// Watches the roles directory for as long as the window is open.
@@ -348,11 +367,13 @@ impl BentermWindow {
             board: None,
             diff: None,
             issues: None,
+            asking_to_quit: false,
             epic_prompt: None,
-            epic_reader: Self::default_epic_reader(),
+            epic_reader: None,
             window_drag: Default::default(),
             peek: None,
             report_panel: None,
+            report_answers: Default::default(),
             settings,
             background_appearance: WindowBackgroundAppearance::Opaque,
             dismissed: false,
@@ -370,13 +391,17 @@ impl BentermWindow {
             role_notice: None,
             login_env_notice: None,
             tasks: tasks::Tasks::default(),
+            issue_marks: std::sync::Arc::default(),
             closed: reopen::Closed::default(),
             closed_expiry: None,
             stalls: Self::watch_stalls(cx),
+            auto_check: None,
+            pickups: pickup_list::Pickups::default(),
             _watcher: watcher,
             _roles_watcher: roles_watcher,
         };
         this.init_mailbox(cx);
+        this.check_auto_repositories(cx);
         this
     }
 
@@ -431,9 +456,23 @@ impl BentermWindow {
         if workspace.is_named() {
             return Some(workspace.name().to_owned());
         }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        Some(self.workspace_folder(id, cx).map_or_else(
+            || workspace.name().to_owned(),
+            |directory| sidebar::directory_label(&directory, home.as_deref()),
+        ))
+    }
+
+    /// The folder a workspace is shown by: the directory of the first
+    /// shell of its first tab. `None` for a workspace with a name the
+    /// user gave, and when the directory is not known.
+    pub(crate) fn workspace_folder(&self, id: WorkspaceId, cx: &App) -> Option<PathBuf> {
+        let workspace = self.workspaces.get(id)?;
+        if workspace.is_named() {
+            return None;
+        }
         let tabs = workspace.content().tabs.read(cx);
-        let directory = tabs
-            .tabs()
+        tabs.tabs()
             .first()
             .and_then(|tab| tabs.grid(*tab))
             .and_then(|grid| {
@@ -445,12 +484,7 @@ impl BentermWindow {
                     .into_iter()
                     .find_map(|pane| grid.terminal(pane))?;
                 first.read(cx).working_directory()
-            });
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        Some(directory.map_or_else(
-            || workspace.name().to_owned(),
-            |directory| sidebar::directory_label(&directory, home.as_deref()),
-        ))
+            })
     }
 
     /// Which of the theme's workspace colors the icon of a workspace has.
@@ -621,6 +655,7 @@ impl BentermWindow {
         let had_focus = renamed || workspace.content().tabs.read(cx).has_focus(window, cx);
         let task = workspace.content().task.get();
         self.forget_closed_in(id, cx);
+        self.remember_task_panes(id, cx);
         match self.workspaces.close(id) {
             Ok(_) => {
                 self.workspace_of_task_closed(task);
@@ -805,6 +840,7 @@ impl BentermWindow {
 
     pub fn apply_config(&mut self, event: ConfigEvent, cx: &mut Context<Self>) {
         let theme_changed = self.settings.apply(event);
+        self.check_auto_repositories(cx);
         // A saved change of the keys applies at once, and the menu bar
         // shows the keys in effect.
         let key_messages = keymap::apply(self.settings.keys(), cx);
@@ -833,6 +869,7 @@ impl BentermWindow {
                     .update(cx, |editor, cx| editor.set_theme(theme, cx));
             }
             self.set_session_theme(&theme.sidebar, cx);
+            self.set_report_panel_theme(&theme.sidebar, cx);
         }
         // The badge may count other states now.
         self.show_badge(cx);
@@ -881,7 +918,8 @@ impl BentermWindow {
         cx.notify();
     }
 
-    /// A temporary bar listing `messages`. It gives way to in-app
+    /// A temporary bar listing `messages`, with a button beside the heading
+    /// of the config file that opens the file. It gives way to in-app
     /// notifications once they exist.
     fn notice_bar(
         &self,
@@ -901,9 +939,41 @@ impl BentermWindow {
                 cx.listener(|this, _, _, cx| this.dismiss_messages(cx)),
             );
         let accent = hsla(notice.accent);
+        let config_file = self.settings.file().map(Path::to_owned);
+        let mut open_config = config_file.map(|path| {
+            div()
+                .id("open-config-file")
+                .debug_selector(|| "open-config-file".into())
+                .flex_none()
+                .px_2()
+                .rounded(px(theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(hsla(notice.border))
+                .text_color(hsla(notice.text))
+                .cursor_pointer()
+                .hover(|button| button.bg(hsla(notice.border)))
+                .child("Open")
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    // The system opens a file URL in the app it opens the
+                    // file with.
+                    if let Ok(url) = url::Url::from_file_path(&path) {
+                        cx.open_url(url.as_str());
+                    }
+                })
+        });
         // Each group of messages under its heading.
-        let lines = groups.into_iter().flat_map(|(heading, messages)| {
-            let heading = div().text_color(accent).child(heading);
+        let lines = groups.into_iter().flat_map(move |(heading, messages)| {
+            let button = if heading == CONFIG_FILE_HEADING {
+                open_config.take()
+            } else {
+                None
+            };
+            let heading = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(accent).child(heading))
+                .children(button);
             let lines = messages.into_iter().map(move |message| {
                 div()
                     .flex()
@@ -944,6 +1014,9 @@ impl BentermWindow {
     }
 }
 
+/// The heading of the messages about the config file in the bar.
+const CONFIG_FILE_HEADING: &str = "Config file";
+
 impl Render for BentermWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Drawn first in every frame: the views it holds are drawn after.
@@ -954,7 +1027,7 @@ impl Render for BentermWindow {
                 "Socket API",
                 self.shown_socket_notice().into_iter().collect(),
             ),
-            ("Config file", self.shown_messages()),
+            (CONFIG_FILE_HEADING, self.shown_messages()),
             ("Roles", self.role_notice.iter().cloned().collect()),
             ("Tasks", self.shown_task_notice().into_iter().collect()),
             (
@@ -1331,6 +1404,39 @@ mod tests {
             .read_with(cx, |root, _| root.shown_messages())
             .unwrap();
         assert_eq!(shown, vec!["terminal.foo: unknown setting"]);
+    }
+
+    /// The bar about the config file has a button that opens the file in
+    /// the app the system opens it with, to fix what the bar says.
+    #[gpui::test]
+    fn the_bar_opens_the_config_file(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[terminal]\nfoo = 1\n").unwrap();
+        let window = open_with("sleep 100", ConfigFeed::watch(&path), cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let button = cx
+            .debug_bounds("open-config-file")
+            .expect("the button is drawn")
+            .center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+
+        let url = url::Url::from_file_path(&path).unwrap();
+        assert_eq!(cx.opened_url(), Some(url.to_string()));
+    }
+
+    /// Without a file, as with the defaults, there is nothing to open.
+    #[gpui::test]
+    fn the_bar_has_no_button_without_a_config_file(cx: &mut TestAppContext) {
+        let feed = ConfigFeed::new(benterm_config::load("[terminal]\nfoo = 1"));
+        let window = open_with("sleep 100", feed, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("notice-bar").is_some());
+        assert!(cx.debug_bounds("open-config-file").is_none());
     }
 
     #[gpui::test]

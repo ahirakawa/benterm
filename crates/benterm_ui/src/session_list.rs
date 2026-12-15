@@ -24,7 +24,7 @@
 //! - [`BentermWindow::select_session`] is where a row is chosen. It tells
 //!   an agent in a pane from one behind the window.
 //! - [`BentermWindow::session_row`] draws a row from its parts: the top
-//!   line (dot, kind, place), the line under it, under that the
+//!   line (state, kind, place), the line under it, under that the
 //!   line that opens the agent's checked report, if it has one, then the
 //!   field and the buttons, and last the agent's plan, if its hooks told
 //!   one. A mark goes into the top line, and another line under the row
@@ -107,8 +107,14 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The space left and right of a row, as that of the workspaces.
 const PADDING: f32 = 12.;
-/// The side of the dot that says what the agent is doing.
-const DOT: f32 = 8.;
+/// The buttons of the question asked before an agent at work is ended.
+const CLOSE_SESSION: &str = "Close";
+const CANCEL: &str = "Cancel";
+/// What a row that asks permission says when its agent did not tell
+/// what Allow allows.
+const ALLOW_HINT: &str = "中身はターミナルで確かめてください";
+/// The side of the mark that says what the agent is doing.
+pub(crate) const STATE_MARK: f32 = 12.;
 /// The side of the icon that says the kind of an agent.
 const ICON: f32 = 16.;
 /// The side of the button that opens a peek.
@@ -155,16 +161,6 @@ struct Reply {
     editor: Entity<NameEditor>,
     _events: Subscription,
     _focus_out: Subscription,
-}
-
-pub(crate) fn state_color(theme: &SidebarTheme, state: SessionState) -> benterm_core::Rgb {
-    match state {
-        SessionState::Working => theme.session_working,
-        SessionState::Waiting(_) => theme.session_waiting,
-        SessionState::Done => theme.session_done,
-        SessionState::Error => theme.session_error,
-        SessionState::Starting | SessionState::Idle => theme.session_idle,
-    }
 }
 
 /// A thin bar filled `ratio` of the way with `fill`, over `track`. It
@@ -645,9 +641,54 @@ impl BentermWindow {
             .on_action(cx.listener(|this, _: &CloseSession, window, cx| {
                 let target = this.peeked().or_else(|| this.sidebar.session_at_cursor());
                 if let Some(pane) = target {
-                    this.close_session(pane, window, cx);
+                    this.ask_to_close_session(pane, window, cx);
                 }
             }))
+    }
+
+    /// Closes the terminal of the agent whose terminal has the id
+    /// `pane`, as [`close_session`](Self::close_session) does, after
+    /// asking whether to, if the agent is in the middle of a turn. What it is doing is
+    /// lost: its conversation is not taken up again.
+    pub(crate) fn ask_to_close_session(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .session_rows(cx)
+            .into_iter()
+            .find(|row| row.pane == pane)
+        else {
+            return self.close_session(pane, window, cx);
+        };
+        // In the middle of a turn: at work, waiting for the user, or
+        // started and not yet seen at work. An agent that ended its turn,
+        // or failed, has nothing under way to lose.
+        let in_turn = matches!(
+            row.state,
+            SessionState::Working | SessionState::Waiting(_) | SessionState::Starting
+        );
+        if !in_turn {
+            return self.close_session(pane, window, cx);
+        }
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("{} を終わらせますか？", row.title()),
+            Some("このエージェントはターンの途中です。終わらせると、進めていた作業は元に戻せません。"),
+            &[
+                gpui::PromptButton::new(CLOSE_SESSION),
+                gpui::PromptButton::cancel(CANCEL),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| this.close_session(pane, window, cx));
+            }
+        })
+        .detach();
     }
 
     /// Closes the terminal of the agent whose terminal has the id
@@ -817,6 +858,17 @@ impl BentermWindow {
                 theme.background_alpha,
             ))
             .child(header)
+            .when(!any, |list| {
+                list.child(
+                    div()
+                        .debug_selector(|| "session-list-empty".into())
+                        .px(px(PADDING))
+                        .pb(px(8.))
+                        .text_size(px(crate::theme::small_text(theme.font_size)))
+                        .text_color(hsla(theme.item_secondary_text))
+                        .child("エージェントを起動すると、その状態がここに並びます。"),
+                )
+            })
             .child(
                 div()
                     .id("session-list")
@@ -839,7 +891,7 @@ impl BentermWindow {
         (list, any)
     }
 
-    /// One row, as a session of the mock: a dot for the state, the kind
+    /// One row, as a session of the mock: a mark for the state, the kind
     /// of the agent and where it is on the top line, the state and the
     /// agent's name or directory under it, and under that the field and
     /// the buttons the row has.
@@ -847,21 +899,13 @@ impl BentermWindow {
         let theme = &self.settings.theme().sidebar;
         let tooltip_theme = self.settings.theme().menu.clone();
         let pane = row.pane;
-        let dot_color = state_color(theme, row.state);
+        let work = row.state.work();
+        let state_color = work.sidebar_color(theme);
         let is_waiting = matches!(row.state, SessionState::Waiting(_));
-        let dot = div()
+        let state = div()
+            .debug_selector(move || format!("session-state-{position}:{}", work.label()))
             .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(DOT + 4.))
-            .rounded_full()
-            .when(is_waiting, |ring| {
-                ring.border_1()
-                    .border_color(crate::design::with_alpha(dot_color, 0.55))
-                    .bg(crate::design::with_alpha(dot_color, 0.14))
-            })
-            .child(div().size(px(DOT)).rounded_full().bg(hsla(dot_color)));
+            .child(crate::icons::state(work, hsla(state_color), STATE_MARK));
         // The kind is an icon, which leaves the line to what tells the
         // agent from the others of its kind.
         let kind = div()
@@ -899,8 +943,9 @@ impl BentermWindow {
         .text_size(px(crate::theme::small_text(theme.font_size)))
         .text_color(hsla(theme.item_secondary_text));
         // The attention mark of the agent's pane, tab and workspace, also
-        // for an agent behind the window, which has none of them.
-        let mark = row.marked.then(|| {
+        // for an agent behind the window, which has none of them. A state
+        // that asks something of the user says it by itself.
+        let mark = (row.marked && !work.needs_user()).then(|| {
             div()
                 .debug_selector(move || format!("session-attention-{position}"))
                 .flex_none()
@@ -955,17 +1000,16 @@ impl BentermWindow {
             .flex()
             .items_center()
             .gap(px(GAP))
-            .child(dot)
+            .child(state)
             .child(kind)
             .child(title)
             .children(mark)
             .children(stalled)
-            .children(report)
             .child(div().flex_1())
             .child(peek);
-        let says = row.state.label().to_owned();
-        // The state in words, and where the agent is at the end of the
-        // line.
+        // The state in words, the status of the last report, and where
+        // the agent is at the end of the line. The status is here and not
+        // by the name, which would leave the name little room.
         let says = div()
             .flex()
             .items_center()
@@ -973,17 +1017,46 @@ impl BentermWindow {
             .mt(px(2.))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.item_secondary_text))
-            .child(div().flex_none().child(says))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(match row.state {
+                        SessionState::Starting | SessionState::Idle => {
+                            hsla(theme.item_secondary_text)
+                        }
+                        _ => hsla(state_color),
+                    })
+                    .child(row.state.label()),
+            )
+            .children(
+                row.state
+                    .detail()
+                    .map(|detail| div().flex_none().child(format!("· {detail}"))),
+            )
+            .children(report)
             .child(place);
+        // What a permission allows is read in full before Allow is
+        // pressed: the row the user chose shows all of it.
+        let asks_permission = row.state == SessionState::Waiting(WaitReason::Permission);
+        let whole = asks_permission && self.reply_chosen(pane);
         let msg = row.msg.as_ref().map(|msg| {
             div()
                 .debug_selector(move || format!("session-msg-{position}"))
                 .min_w_0()
-                .truncate()
+                .when(!whole, |line| line.truncate())
                 .mt(px(2.))
                 .text_size(px(crate::theme::small_text(theme.font_size)))
                 .text_color(hsla(theme.item_text))
                 .child(msg.clone())
+        });
+        let allow_hint = (asks_permission && row.msg.is_none()).then(|| {
+            div()
+                .debug_selector(move || format!("session-allow-hint-{position}"))
+                .min_w_0()
+                .mt(px(2.))
+                .text_size(px(crate::theme::small_text(theme.font_size)))
+                .text_color(hsla(theme.item_secondary_text))
+                .child(ALLOW_HINT)
         });
         let report_line = self.session_report_line(position, row, cx);
         let shown = row.shows_field(self.reply_chosen(pane));
@@ -1054,6 +1127,11 @@ impl BentermWindow {
         div()
             .id(("session", pane.get()))
             .debug_selector(move || format!("session-{position}"))
+            .relative()
+            .child(
+                self.sidebar
+                    .drawn_at(crate::sidebar::SidebarItem::Session(pane)),
+            )
             .flex()
             .flex_col()
             .ml(px(indent))
@@ -1081,6 +1159,7 @@ impl BentermWindow {
             .child(says)
             .children(progress)
             .children(msg)
+            .children(allow_hint)
             .children(report_line)
             .children(reply)
             .children(buttons)

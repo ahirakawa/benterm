@@ -87,6 +87,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum FileBrowserEvent {
     /// The keyboard should go back to the focused pane.
     Leave,
+    /// The panel should close.
+    Close,
 }
 
 /// Reads folder listings and file previews for [`FileBrowser`].
@@ -560,7 +562,10 @@ impl FileBrowser {
                 let _ = sender.send(entries);
             });
         if let Err(error) = spawned {
-            let entries = Err(format!("folder reader thread failed ({})", error.kind()));
+            let entries = Err(format!(
+                "フォルダを読む処理を始められませんでした（{}）",
+                error.kind()
+            ));
             self.apply_root_result(root, generation, req_id, entries, cx);
             return;
         }
@@ -625,7 +630,10 @@ impl FileBrowser {
                 let _ = sender.send(entries);
             });
         if let Err(error) = spawned {
-            let entries = Err(format!("folder reader thread failed ({})", error.kind()));
+            let entries = Err(format!(
+                "フォルダを読む処理を始められませんでした（{}）",
+                error.kind()
+            ));
             self.apply_folder_result(root, generation, folder, req_id, open, entries, cx);
             return;
         }
@@ -865,7 +873,7 @@ impl FileBrowser {
         if let Err(error) = spawned {
             let preview = Preview {
                 content: Content::Unreadable(format!(
-                    "preview reader thread failed ({})",
+                    "ファイルを読む処理を始められませんでした（{}）",
                     error.kind()
                 )),
                 size: 0,
@@ -1062,7 +1070,7 @@ impl FileBrowser {
                         div()
                             .flex_none()
                             .text_color(hsla(theme.item_secondary_text))
-                            .child("cannot read")
+                            .child("読めませんでした")
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1086,18 +1094,43 @@ impl FileBrowser {
                 |name| name.to_string_lossy().into_owned(),
             )
         });
+        let close = div()
+            .id("file-browser-close")
+            .debug_selector(|| "file-browser-close".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(18.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .cursor_pointer()
+            .hover(|close| close.bg(hsla(theme.item_hover_background)))
+            .child(crate::icons::close(hsla(theme.item_secondary_text), 11.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(FileBrowserEvent::Close)),
+            );
         let header = div()
             .flex()
             .flex_none()
-            .justify_between()
+            .items_center()
             .gap(px(8.))
-            .pt(px(10.))
-            .pb(px(6.))
-            .px(px(PADDING))
+            .pt(px(8.))
+            .pb(px(4.))
+            .pl(px(PADDING))
+            .pr(px(PADDING - 4.))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.section_header_text))
             .child("FILES")
-            .child(div().min_w_0().truncate().child(name));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .child(div().min_w_0().truncate().child(name)),
+            )
+            .child(close);
         let message = |text: String| {
             div()
                 .px(px(PADDING))
@@ -1106,10 +1139,10 @@ impl FileBrowser {
                 .child(text)
         };
         let body = match &self.tree {
-            None => message("This pane has no folder.".into()).into_any_element(),
+            None => message("このペインにはフォルダがありません。".into()).into_any_element(),
             Some(tree) => match tree.error() {
                 Some(error) => {
-                    message(format!("Cannot read the folder: {error}")).into_any_element()
+                    message(format!("フォルダを読めませんでした: {error}")).into_any_element()
                 }
                 None => uniform_list(
                     "file-tree",
@@ -1241,15 +1274,15 @@ impl FileBrowser {
                 .into_any_element(),
             Content::NotText => message(
                 "file-preview-not-text",
-                "This is not a text file, so its contents are not shown.".into(),
+                "テキストファイルではないので、中身は表示しません。".into(),
             ),
             Content::NotRegularFile => message(
                 "file-preview-not-regular",
-                "This is not a regular file, so it is not opened.".into(),
+                "通常のファイルではないので、開きません。".into(),
             ),
             Content::Unreadable(error) => message(
                 "file-preview-unreadable",
-                format!("Cannot read the file: {error}"),
+                format!("ファイルを読めませんでした: {error}"),
             ),
         };
         let truncated = opened.preview.truncated.then(|| {
@@ -1263,9 +1296,9 @@ impl FileBrowser {
                 .border_color(hsla(sidebar.border))
                 .text_color(hsla(self.theme_warning()))
                 .child(format!(
-                    "Showing only the first {} of {}.",
-                    size_label(PREVIEW_LIMIT as u64),
-                    size_label(opened.preview.size)
+                    "{} のうち、先頭の {} だけを表示しています。",
+                    size_label(opened.preview.size),
+                    size_label(PREVIEW_LIMIT as u64)
                 ))
         });
         div()
@@ -1372,6 +1405,7 @@ impl BentermWindow {
         });
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             FileBrowserEvent::Leave => this.focus_selected(window, cx),
+            FileBrowserEvent::Close => this.close_file_browser(window, cx),
         });
         self.files = Some(OpenFileBrowser {
             view: view.clone(),
@@ -1405,17 +1439,25 @@ impl BentermWindow {
     /// Shows the file browser with the keyboard in it, or hides it and
     /// gives the keyboard back to the focused pane if it was there.
     pub fn toggle_file_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = self.files.take() {
-            if open.view.read(cx).focus.contains_focused(window, cx) {
-                self.focus_selected(window, cx);
-            }
-            cx.notify();
+        if self.files.is_some() {
+            self.close_file_browser(window, cx);
             return;
         }
         let view = self.ensure_file_browser(None, window, cx);
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
         cx.notify();
+    }
+
+    /// Hides the file browser, and gives the keyboard back to the focused
+    /// pane if it was there.
+    fn close_file_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.files.take() {
+            if open.view.read(cx).focus.contains_focused(window, cx) {
+                self.focus_selected(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     /// The panel right of the tabs, while it is shown, below the window's
