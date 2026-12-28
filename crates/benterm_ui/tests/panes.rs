@@ -304,9 +304,10 @@ fn resizing_the_window_gives_every_pty_the_size_of_its_pane(cx: &mut TestAppCont
                 })
             },
         );
-        // The panes fill the panel below the tab bar. The panel has a 1 px
-        // border, drawn only around the other views, and 8 px of padding
-        // outside it on the right and bottom.
+        // The panes fill the panel below the tab bar and the shelf of the
+        // sessions. The panel has a 1 px border, drawn only around the
+        // other views, and 8 px of padding outside it on the right and
+        // bottom.
         let bar = cx.debug_bounds("tab-bar").expect("the tab bar is drawn");
         let sidebar = cx.debug_bounds("sidebar").expect("the sidebar is drawn");
         assert_eq!(bar.left(), sidebar.right() + px(1.));
@@ -314,8 +315,10 @@ fn resizing_the_window_gives_every_pty_the_size_of_its_pane(cx: &mut TestAppCont
         // sidebar starts below them.
         assert_eq!(bar.top(), px(5.));
         assert_eq!(bar.right(), new_size.width - px(9.));
+        let shelf = cx.debug_bounds("crew-shelf").expect("the shelf is drawn");
+        assert_eq!(shelf.top(), bar.bottom());
         let area = Bounds::from_corners(
-            point(bar.left(), bar.bottom()),
+            point(bar.left(), shelf.bottom()),
             point(bar.right(), new_size.height - px(9.)),
         );
         let grid = grid(window, &mut cx);

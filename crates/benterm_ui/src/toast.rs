@@ -8,9 +8,11 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use benterm_agent::WaitReason;
+use benterm_core::NotificationLog;
+use benterm_ipc::open_url::OpenUrlError;
 use benterm_layout::PaneId;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -18,11 +20,17 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 
-use crate::attention::{AttentionEvent, AttentionKind, PROGRAM_SOURCE, agent_name};
+use crate::attention::{
+    AttentionEvent, AttentionKind, COMMAND, PROGRAM_SOURCE, agent_name, command_outcome, failed,
+};
 use crate::session_list::STATE_MARK;
 use crate::terminal_view::hsla;
 use crate::work_state::WorkState;
 use crate::{APP_NAME, BentermWindow};
+
+/// The title of the notification for a `benterm://` URL that opens
+/// nothing.
+pub const REFUSED_URL: &str = "URL のフォルダーを開けませんでした";
 
 /// How many are shown at once. An older one goes when a newer one would
 /// be one too many.
@@ -281,6 +289,9 @@ const GAP: f32 = 8.;
 #[derive(Default)]
 pub(crate) struct WindowToasts {
     toasts: Toasts,
+    /// The ones shown, kept after they went for the list of
+    /// notifications.
+    log: NotificationLog<Toast>,
     /// Takes away the next one whose time is up.
     _expiry: Option<Task<()>>,
 }
@@ -294,11 +305,49 @@ impl BentermWindow {
         toasts.shown(now).into_iter().cloned().collect()
     }
 
+    /// The notifications shown, kept in memory for the list of
+    /// notifications.
+    pub fn notification_log(&self) -> &NotificationLog<Toast> {
+        &self.attention.toasts.log
+    }
+
     pub(crate) fn show_toast(&mut self, event: &AttentionEvent, cx: &mut Context<Self>) {
         let toast = self.toast_of(event, cx);
+        self.push_toast(toast, event.at, cx);
+    }
+
+    /// Shows `toast` in the corner and keeps it in the log, as shown at
+    /// `at`.
+    fn push_toast(&mut self, toast: Toast, at: SystemTime, cx: &mut Context<Self>) {
+        let at_ms = at
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.attention.toasts.log.push(at_ms, toast.clone());
         let now = cx.background_executor().now();
         self.attention.toasts.toasts.push(toast, now);
         self.expire_toasts(cx);
+    }
+
+    /// Shows a notification of the app itself, and keeps it in the log.
+    /// It goes to the focused pane, as it is from no pane.
+    pub(crate) fn show_app_toast(
+        &mut self,
+        kind: ToastKind,
+        title: String,
+        body: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.grid(cx).read(cx).focused();
+        let toast = Toast {
+            pane,
+            kind,
+            source: APP_NAME.into(),
+            title,
+            body,
+        };
+        self.push_toast(toast, SystemTime::now(), cx);
     }
 
     /// Shows an in-app notification for a pane's program that failed on
@@ -310,9 +359,20 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         let toast = self.failure_toast(pane, failure, cx);
-        let now = cx.background_executor().now();
-        self.attention.toasts.toasts.push(toast, now);
-        self.expire_toasts(cx);
+        self.push_toast(toast, SystemTime::now(), cx);
+    }
+
+    /// Shows why a `benterm://` URL opened nothing. A click goes to the
+    /// pane the user is in, as the URL is no pane's.
+    pub(crate) fn show_refused_url(&mut self, error: &OpenUrlError, cx: &mut Context<Self>) {
+        let toast = Toast {
+            pane: self.grid(cx).read(cx).focused(),
+            kind: ToastKind::Error,
+            source: APP_NAME.into(),
+            title: REFUSED_URL.into(),
+            body: Some(error.to_string()),
+        };
+        self.push_toast(toast, SystemTime::now(), cx);
     }
 
     fn failure_toast(&self, pane: PaneId, failure: &StartupFailure, cx: &App) -> Toast {
@@ -405,6 +465,20 @@ impl BentermWindow {
                 Some(title) => (ToastKind::Osc, None, title.clone(), Some(body.clone())),
                 None => (ToastKind::Osc, None, body.clone(), None),
             },
+            AttentionKind::Command {
+                line,
+                ran,
+                exit_code,
+            } => {
+                let kind = if failed(*exit_code) {
+                    ToastKind::Error
+                } else {
+                    ToastKind::Done
+                };
+                let title = line.clone().unwrap_or_else(|| COMMAND.into());
+                let body = command_outcome(*ran, *exit_code);
+                (kind, None, title, Some(body))
+            }
         };
         let source = match &event.kind {
             AttentionKind::Osc { .. } => self.toast_source(event.pane, Some(PROGRAM_SOURCE), cx),

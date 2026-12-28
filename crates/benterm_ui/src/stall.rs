@@ -244,7 +244,7 @@ impl BentermWindow {
 
     /// Every terminal of the window: those in the panes, and those
     /// behind the window.
-    fn all_terminals(&self, cx: &App) -> Vec<(PaneId, Entity<TerminalView>)> {
+    pub(crate) fn all_terminals(&self, cx: &App) -> Vec<(PaneId, Entity<TerminalView>)> {
         let mut terminals = Vec::new();
         for workspace in self.workspaces.iter() {
             let tabs = workspace.content().tabs.read(cx);

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use benterm_core::{BlockKind, ProgramRecord, Row, Snapshot};
+use benterm_core::{BlockKind, ProgramRecord, ProgramState, Row, Snapshot};
 
 use crate::definition::{AgentDefinition, HookEvent, screen_lines};
 use crate::state::{AgentState, WaitReason};
@@ -196,6 +196,9 @@ struct Told {
     state: AgentState,
     /// It told that it has a question, which may be one of choices.
     question: bool,
+    /// It told that it is idle, which the agent's
+    /// [`program_idle`](AgentDefinition::program_idle) makes a state.
+    idle: bool,
 }
 
 impl Told {
@@ -489,16 +492,19 @@ impl Detector {
         self.pending.map(|(_, since)| since + self.settle)
     }
 
-    pub fn observe_hook(&mut self, event: &HookEvent, _now: Instant) {
+    /// Takes a hook event. Returns whether the pane took the state it
+    /// tells: `false` for an event of another agent, session or subagent
+    /// that the pane leaves out, and for one that tells no state.
+    pub fn observe_hook(&mut self, event: &HookEvent, _now: Instant) -> bool {
         let Some(index) = self
             .definitions
             .iter()
             .position(|definition| definition.id == event.agent)
         else {
-            return;
+            return false;
         };
         if event.subagent {
-            return;
+            return false;
         }
         // The agent in front is the pane's agent. A hook of another one
         // comes from an agent it runs as a tool, or late from one that
@@ -506,7 +512,7 @@ impl Detector {
         if let Front::Agent(front) = self.front
             && front != index
         {
-            return;
+            return false;
         }
         let reported = self.definitions[index].hook_state(event);
         let ends_session = reported == Some(AgentState::Unknown);
@@ -515,13 +521,13 @@ impl Detector {
             if self.agent == Some(index) && event.session == self.owner {
                 self.forget_agent(index);
             }
-            return;
+            return false;
         }
         let other_agent = self.agent.is_some_and(|agent| agent != index);
         let other_session = self.owner.is_some() && event.session != self.owner;
         let in_a_turn = matches!(self.state, AgentState::Working | AgentState::Waiting(_));
         if in_a_turn && (other_agent || (other_session && !self.turn_unclaimed)) {
-            return;
+            return false;
         }
         let Some(state) = reported else {
             // An event that tells no state, such as the start of a
@@ -531,13 +537,13 @@ impl Detector {
                 self.set_agent(index);
                 self.owner.clone_from(&event.session);
                 self.named_by_screen = false;
-                return;
+                return false;
             }
             // The agent the front or the screen named has no session
             // yet: this is its own, to take up again after a restart.
             if self.agent == Some(index) && self.owner.is_none() {
                 self.owner.clone_from(&event.session);
-                return;
+                return false;
             }
             // The start of a session that is not the owner's is the
             // start of the next run, where no agent in front tells the
@@ -552,7 +558,7 @@ impl Detector {
                 self.start_run(index);
                 self.owner.clone_from(&event.session);
             }
-            return;
+            return false;
         };
         self.set_agent(index);
         self.owner.clone_from(&event.session);
@@ -567,6 +573,7 @@ impl Detector {
         if is_turn_state(state) && is_turn_state(self.state()) {
             self.turns_begun += 1;
         }
+        true
     }
 
     /// Takes what the terminal holds of the program itself: its last
@@ -597,11 +604,13 @@ impl Detector {
             self.turn_unclaimed =
                 !matches!(state_before, AgentState::Working | AgentState::Waiting(_));
         }
-        let told = Told {
+        let raw = Told {
             state: AgentState::of_program(&record.status),
             question: record.status.kind == Some(BlockKind::Question),
+            idle: record.status.state == ProgramState::Idle,
         };
-        self.program = Some(told);
+        self.program = Some(raw);
+        let told = self.as_agent_tells(raw);
         if self.agent.is_some() && !self.told_before_hook(told) {
             // Behind the record, a report counts as a hook of the agent
             // does, except where it would take away what only they tell.
@@ -686,8 +695,22 @@ impl Detector {
 
     pub fn state(&self) -> AgentState {
         match self.program {
-            Some(told) if !self.told_before_hook(told) => told.refined_by(self.state),
+            Some(told) if !self.told_before_hook(told) => {
+                self.as_agent_tells(told).refined_by(self.state)
+            }
             _ => self.state,
+        }
+    }
+
+    /// What the program told, as the agent in front means it. Which
+    /// agent that is may be read after the record came.
+    fn as_agent_tells(&self, told: Told) -> Told {
+        match self.agent() {
+            Some(definition) if told.idle => Told {
+                state: definition.program_idle,
+                ..told
+            },
+            _ => told,
         }
     }
 

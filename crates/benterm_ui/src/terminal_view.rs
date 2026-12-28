@@ -5,6 +5,7 @@
 //! so the platform gives it to the input method, and the view sends what
 //! the input method commits. A paste is sent as [`paste_bytes`] has it.
 
+use std::collections::HashSet;
 use std::io;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -15,24 +16,29 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use benterm_config::PtyLogSettings;
+use benterm_core::clipboard::{Answer, ClipboardGate, Offered, PendingWrite};
 use benterm_core::copy_mode::{self, Command, CopyMode, Grid, Position, Shape};
-use benterm_core::{CellWidth, CursorShape, Damage, GridSize, MouseTracking, Rgb, Row, Underline};
+use benterm_core::fold::{Fold, FoldMap, Folds};
+use benterm_core::{
+    CellWidth, CommandLines, CommandPart, CursorShape, Damage, GridSize, MouseTracking, NoCommand,
+    Rgb, Row, Underline,
+};
 use benterm_terminal::{
-    CommandEnd, ForegroundProcess, LockMeter, Notification, PtyConfig, Recorder, Screen,
-    SyncOutcome, Terminal, TerminalConfig, WindowSize, WriteError,
+    CommandEnd, FinishedCommand, ForegroundProcess, LockMeter, Notification, PtyConfig, Recorder,
+    Screen, SyncOutcome, Terminal, TerminalConfig, WindowSize, WriteError,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, DispatchPhase,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
-    Font, FontStyle, FontWeight, Global, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, Rgba, ScrollEvent, ShapedLine,
-    SharedString, Size, StrikethroughStyle, Styled, Subscription, Task, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, font, outline, point, px,
-    size,
+    Action, App, AppContext, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Corners,
+    DispatchPhase, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths,
+    FocusHandle, Font, FontStyle, FontWeight, Global, Hsla, InteractiveElement, IntoElement,
+    KeyBinding, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, Rgba,
+    ScrollEvent, ShapedLine, SharedString, Size, StrikethroughStyle, Styled, Subscription, Task,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, canvas, div, fill, font,
+    outline, point, px, size,
 };
 
 use crate::agent_watch::{AgentListener, AgentStatus, AgentWatch};
@@ -53,6 +59,7 @@ use crate::selection::{
     Change, DRAG_SCROLL_INTERVAL, Hit, MAX_CHECKED_LINES, Selection, Side, Unit, drag_scroll_lines,
     fingerprint, hit, selects_on_drag, survives,
 };
+use crate::terminal_pictures;
 use crate::terminal_search::{self, FindNext, FindPrevious, OpenSearch, SearchMatch, SearchState};
 use crate::theme::{RADIUS_CARD, RADIUS_CONTROL, TerminalTheme, Theme};
 use crate::viewport::{Scroll, terminal_size};
@@ -71,6 +78,16 @@ actions!(
         ScrollToNextPrompt,
         /// Selects and copies text with keys alone, until Escape.
         EnterCopyMode,
+        /// Copies the output of a command, as the shell marks it: the
+        /// one at the cursor of copy mode, the one at the top of the view
+        /// when it is scrolled back, or else the last one.
+        CopyCommandOutput,
+        /// Copies a command's prompt and command line with its output,
+        /// from the same command as Copy Command Output.
+        CopyCommandAndOutput,
+        /// Folds the output of a finished command away from view, or
+        /// shows it again: the same command as Copy Command Output.
+        ToggleOutputFold,
     ]
 );
 
@@ -85,6 +102,7 @@ const COPY_MODE_KEYS: &[(&str, &str)] = &[
     ("v", "Select"),
     ("⇧V", "Lines"),
     ("⌃V", "Block"),
+    ("o", "Output"),
     ("y", "Copy"),
     ("/", "Search"),
     ("Esc", "Exit"),
@@ -101,6 +119,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-down", ScrollToNextPrompt, context),
         // As in iTerm2.
         KeyBinding::new("cmd-shift-c", EnterCopyMode, context),
+        KeyBinding::new("cmd-alt-c", CopyCommandOutput, context),
+        KeyBinding::new("cmd-alt-shift-c", CopyCommandAndOutput, context),
+        KeyBinding::new("cmd-alt-o", ToggleOutputFold, context),
         // A terminal has nothing to undo, cut or select all of, as in
         // Ghostty. The keys are bound so that the terminal takes them
         // and sends nothing, and so that the Edit menu shows them.
@@ -267,8 +288,12 @@ pub enum TerminalEvent {
     /// The program asked for a notification.
     Notified(Notification),
     /// The shell told that a command ended. See
-    /// [`TerminalView::last_command_end`].
-    CommandFinished(CommandEnd),
+    /// [`TerminalView::last_command_end`]. `agent` says that the
+    /// command was an agent's, or that an agent printed the end itself.
+    CommandFinished {
+        command: FinishedCommand,
+        agent: bool,
+    },
     Exited,
     /// The agent the terminal was started for has ended, and the shell
     /// it gave way to runs in the terminal now. See
@@ -291,6 +316,16 @@ pub struct TerminalView {
     /// API without a role. A pane opened again cannot start it with the
     /// arguments it had, so it does not take its conversation up.
     pub(crate) own_command: bool,
+    /// The program is a bot's agent. Its conversation is not kept: a bot
+    /// starts a new one each time.
+    pub(crate) bot: bool,
+    /// The name and the character of the bot whose agent this is, which
+    /// its header shows.
+    pub(crate) bot_face: Option<(String, benterm_characters::Character)>,
+    /// The program is a worker the app started for a bot. Its
+    /// conversation is not kept: work cut off by a restart is not taken
+    /// up again by itself.
+    pub(crate) worker: bool,
     terminal: Terminal,
     /// The size the terminal was last given, at its start or by
     /// [`fit`](Self::fit). The program may have set another since then. The view
@@ -391,6 +426,24 @@ pub struct TerminalView {
     /// Copy mode, while the keys select text instead of going to the
     /// program.
     copy_mode: Option<CopyMode>,
+    /// What the bar at the bottom of the pane says about the last copy
+    /// or fold of a command's output: why there was none, or that a part
+    /// was missing. It stays until the next key.
+    copy_notice: Option<&'static str>,
+    /// The notice was given by the key that is being handled, which the
+    /// observer of keys hears of after its action.
+    copy_notice_fresh: bool,
+    /// The output of commands folded away from view. The terminal keeps
+    /// the lines; the view does not draw them.
+    folds: Folds,
+    /// The labels of the folds on view in the last frame, and the prompts
+    /// of their commands.
+    fold_labels: Vec<(String, Bounds<Pixels>, u64)>,
+    /// The line the last right click was on, for the menu it opens.
+    menu_line: Option<u64>,
+    /// Decides on the writes to the clipboard the program asks for, and
+    /// holds the one that waits for the user.
+    clipboard: ClipboardGate,
     /// The left button went down in copy mode and has not come up;
     /// moving the pointer selects from where it went down.
     copy_dragging: bool,
@@ -402,6 +455,14 @@ pub struct TerminalView {
     /// Forces a sync once [`SYNC_UPDATE_TIMEOUT`] has elapsed since
     /// `sync_update_started`.
     sync_update_timer: Option<Task<()>>,
+    /// The size of a cell in pixels the core reads images with, `None`
+    /// while images are off.
+    cell_pixels: Option<(u16, u16)>,
+    /// The keys of the images this view holds pictures of.
+    pictures: HashSet<u64>,
+    /// The images drawn in the last frame: where the part of each image
+    /// goes, and the part of that drawn.
+    drawn_images: Vec<(Bounds<Pixels>, Bounds<Pixels>)>,
 }
 
 /// The open in-pane search bar: its input field, match state, and event
@@ -503,6 +564,40 @@ struct Frame {
     link: Option<SelectionPaint>,
     cursor: Option<CursorPaint>,
     composition: Option<CompositionPaint>,
+    fold_labels: Vec<FoldLabelPaint>,
+    /// In the order they are drawn in.
+    pictures: Vec<PicturePaint>,
+}
+
+/// A part of an image and where it goes.
+struct PicturePaint {
+    /// What is drawn: the part of the image inside the terminal.
+    bounds: Bounds<Pixels>,
+    /// Where the whole image would go.
+    image_bounds: Bounds<Pixels>,
+    picture: Arc<RenderImage>,
+    /// Drawn under the text.
+    below: bool,
+}
+
+/// The label at the right end of the command line of folded output.
+struct FoldLabelPaint {
+    text: String,
+    /// The prompt of the folded command.
+    prompt: u64,
+    bounds: Bounds<Pixels>,
+    shaped: ShapedLine,
+    padding: Pixels,
+    background: Hsla,
+    border: Hsla,
+}
+
+/// The space between the text of a fold's label and its border.
+const FOLD_LABEL_PADDING: f32 = 6.;
+
+/// What the label of `fold` says.
+fn fold_label(fold: &Fold) -> String {
+    format!("{} 行をたたんでいます", fold.hidden_count())
 }
 
 /// Rectangles filled with one color: the selected cells, covered with a
@@ -545,6 +640,13 @@ fn program_name(args: &[std::ffi::OsString]) -> Option<String> {
     let name = name.to_string_lossy();
     let name = name.trim_start_matches('-');
     (!name.is_empty()).then(|| crate::pane_grid::header_text(name))
+}
+
+/// The size of a cell in whole pixels, as a program reckons it from the
+/// size in pixels it is told the terminal has, or `None` with images off.
+fn cell_pixels_of(metrics: &Metrics, images: bool) -> Option<(u16, u16)> {
+    let whole = |side: Pixels| (f32::from(side) as u16).max(1);
+    images.then(|| (whole(metrics.cell_width), whole(metrics.line_height)))
 }
 
 pub(crate) fn hsla(color: Rgb) -> Hsla {
@@ -621,9 +723,11 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         install_terminal_reapers(cx);
-        cx.on_release(|view, cx| {
+        let owner = cx.entity_id().as_u64();
+        cx.on_release(move |view, cx| {
             view.stop_selecting();
             reap_terminal(&mut view.terminal, cx);
+            terminal_pictures::forget_owner(owner, cx);
         })
         .detach();
         let StartedTerminal {
@@ -645,6 +749,11 @@ impl TerminalView {
                 drawn_in: None,
             }
         });
+        // Images are read from the first output on.
+        let metrics = Metrics::new(&theme.terminal, cx);
+        let cell_pixels = cell_pixels_of(&metrics, theme.images);
+        let (width, height) = cell_pixels.unwrap_or_default();
+        terminal.set_cell_pixels(width, height);
         // From here on the output of the program is fed, below what the
         // terminal is to show first.
         terminal.release(history);
@@ -674,6 +783,14 @@ impl TerminalView {
             cx.notify();
         })
         .detach();
+        // The notice of the bar goes at the next key. Observers hear of a
+        // key after its action, and also of a key bound to one.
+        cx.observe_keystrokes(|this, _, _, cx| {
+            if !std::mem::take(&mut this.copy_notice_fresh) && this.copy_notice.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.notify())
             .detach();
@@ -686,10 +803,12 @@ impl TerminalView {
         })
         .detach();
 
-        let metrics = Metrics::new(&theme.terminal, cx);
         Self {
             restricted,
             own_command: false,
+            bot: false,
+            bot_face: None,
+            worker: false,
             terminal,
             fitted,
             screen: Screen::default(),
@@ -733,10 +852,19 @@ impl TerminalView {
             counting,
             search: None,
             copy_mode: None,
+            copy_notice: None,
+            copy_notice_fresh: false,
+            folds: Folds::default(),
+            fold_labels: Vec::new(),
+            menu_line: None,
+            clipboard: ClipboardGate::default(),
             copy_dragging: false,
             sync_update_started: None,
             sync_deferred: false,
             sync_update_timer: None,
+            cell_pixels,
+            pictures: HashSet::new(),
+            drawn_images: Vec::new(),
         }
     }
 
@@ -795,6 +923,7 @@ impl TerminalView {
     /// padding also changes the grid, which the next frame fits to the
     /// pane.
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.clipboard.set_policy(theme.clipboard_write);
         if let Some(search) = &self.search {
             let search_theme = theme.search.clone();
             search
@@ -803,6 +932,7 @@ impl TerminalView {
         }
         if theme.terminal == self.theme.terminal {
             self.theme = theme;
+            self.tell_cell_pixels();
             cx.notify();
             return;
         }
@@ -817,6 +947,7 @@ impl TerminalView {
         // Every shaped row has the old colors or font.
         self.row_cache.iter_mut().for_each(|row| *row = None);
         self.theme = theme;
+        self.tell_cell_pixels();
         cx.notify();
     }
 
@@ -891,6 +1022,29 @@ impl TerminalView {
         }
     }
 
+    /// Tells the core the size of a cell in pixels if it changed, or
+    /// that images are off.
+    fn tell_cell_pixels(&mut self) {
+        let cell = cell_pixels_of(&self.metrics, self.theme.images);
+        if cell != self.cell_pixels {
+            self.cell_pixels = cell;
+            let (width, height) = cell.unwrap_or_default();
+            self.terminal.set_cell_pixels(width, height);
+        }
+    }
+
+    /// The size of a cell in pixels the core reads images with, `None`
+    /// while images are off.
+    pub fn cell_pixels(&self) -> Option<(u32, u32)> {
+        self.terminal.cell_pixels()
+    }
+
+    /// The images drawn in the last frame: where the part of each image
+    /// goes, and the part of that drawn, inside the terminal.
+    pub fn drawn_images(&self) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
+        self.drawn_images.clone()
+    }
+
     /// The size of a place in which the terminal has the rows and the
     /// columns it was last given, for one who draws it without changing
     /// them. Half a cell is added each way, so that rounding cannot cost
@@ -934,8 +1088,11 @@ impl TerminalView {
     /// Shows the agent watch what the terminal holds of its program and
     /// of the program's parts. Returns whether anything shown changed.
     fn observe_program_records(&mut self) -> bool {
-        let (record, parts) = self.terminal.program_records(self.agent.parts_seen());
-        self.agent.observe_program(record, parts)
+        let (record, parts, progress) = self
+            .terminal
+            .program_records_and_progress(self.agent.parts_seen());
+        let progress_changed = self.agent.observe_osc_progress(progress, Instant::now());
+        self.agent.observe_program(record, parts) || progress_changed
     }
 
     /// The end of the last command, as the shell told it. `None` before
@@ -964,11 +1121,26 @@ impl TerminalView {
         self.agent.msg().map(str::to_owned)
     }
 
+    /// What the permission the agent waits for asks, as its hook told,
+    /// with the number of the hook that told it, which a later permission
+    /// does not share. It is kept in memory while the agent waits, for
+    /// the notification, and nothing else reads it.
+    pub(crate) fn permission_ask(&self) -> Option<(u64, benterm_agent::Ask)> {
+        let (number, ask) = self.agent.permission_ask()?;
+        Some((number, ask.clone()))
+    }
+
     /// How far the work of the terminal's program is, in percent, as it
     /// told with OSC 7501, while it is at work: `None` when it told no
     /// value.
     pub fn agent_progress(&self) -> Option<u8> {
         self.agent.progress()
+    }
+
+    /// How far the terminal's program is, as its tab shows it: what it
+    /// told with OSC 7501 first, then what it told with OSC 9;4.
+    pub fn tab_progress(&self) -> Option<benterm_core::Progress> {
+        self.agent.tab_progress()
     }
 
     /// The parts of the terminal's program that told of themselves with
@@ -1181,7 +1353,7 @@ impl TerminalView {
     }
 
     /// The terminal changed: copy the changes and ask for a frame.
-    fn woken(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn woken(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let locks_before = self
             .counting
             .as_ref()
@@ -1194,8 +1366,13 @@ impl TerminalView {
         self.watch_agent(cx);
         self.schedule_header_look(cx);
         self.emit_screen_events(cx);
-        for notification in self.terminal.take_notifications() {
+        let (notifications, clipboard_write) =
+            self.terminal.take_notifications_and_clipboard_write();
+        for notification in notifications {
             cx.emit(TerminalEvent::Notified(notification));
+        }
+        if let Some(text) = clipboard_write {
+            self.offer_clipboard_write(text, window, cx);
         }
         if !self.sync_deferred {
             cx.notify();
@@ -1225,16 +1402,19 @@ impl TerminalView {
     /// Hands the ends of commands the shell told to the agent watch and
     /// to whoever listens to the view.
     fn take_command_ends(&mut self, cx: &mut Context<Self>) {
-        let ends = self.terminal.take_command_ends();
+        let ends = self.terminal.take_finished_commands();
         if ends.is_empty() {
             return;
         }
         let front = self.terminal.foreground_process();
-        for end in ends {
-            if self.agent.observe_command_end(end, front.clone()) {
+        for command in ends {
+            // Before the watch takes the end, which forgets the agent
+            // the command started.
+            let agent = self.agent.runs_agent();
+            if self.agent.observe_command_end(command.end, front.clone()) {
                 cx.notify();
             }
-            cx.emit(TerminalEvent::CommandFinished(end));
+            cx.emit(TerminalEvent::CommandFinished { command, agent });
         }
     }
 
@@ -1258,6 +1438,8 @@ impl TerminalView {
         let old_size = self.screen.size;
         let old_modes = self.screen.modes;
         let old_switches = self.screen.screen_switches;
+        let old_map = self.fold_map();
+        let old_history = self.view_history(&old_map);
         let damage = match self.terminal.sync_if_ready(&mut self.screen, force) {
             SyncOutcome::Unchanged => return,
             SyncOutcome::Deferred => {
@@ -1316,12 +1498,20 @@ impl TerminalView {
         {
             self.discard_copy_mode(cx);
         }
+        // Lines wrapped anew are counted anew, and the marks are not.
+        if self.screen.size.cols != old_size.cols {
+            self.folds.clear();
+        }
+        self.check_folds();
+        let new_history = self.view_history(&self.fold_map());
+        // The rows of the lines dropped, of which hidden lines had none.
+        let evicted_rows = old_map.rows(evicted);
         if let Some(mode) = &mut self.copy_mode {
             // The view stays on the lines it shows, as if scrolled back.
             self.scroll.keep_lines(
-                old_scrollback,
-                self.screen.scrollback_len,
-                evicted,
+                old_history,
+                new_history,
+                evicted_rows,
                 self.metrics.line_height.into(),
             );
             mode.shift_up(evicted);
@@ -1335,9 +1525,9 @@ impl TerminalView {
             }
         } else {
             self.scroll.scrollback_changed(
-                old_scrollback,
-                self.screen.scrollback_len,
-                evicted,
+                old_history,
+                new_history,
+                evicted_rows,
                 self.metrics.line_height.into(),
             );
         }
@@ -1399,18 +1589,31 @@ impl TerminalView {
 
     /// The cell under `position`, a point in the window.
     fn hit_at(&self, position: Point<Pixels>) -> Hit {
-        let line_height = self.metrics.line_height;
         let rows = self.screen.size.rows;
         let history = self.screen.scrollback_len;
-        let visible = self.scroll.visible(line_height.into(), rows, history);
         let offset = position - self.grid_origin;
+        let (line, within) = self.line_at(offset.y);
         hit(
             f32::from(offset.x) / f32::from(self.metrics.cell_width),
-            (f32::from(offset.y) + visible.shift) / f32::from(line_height),
-            visible.first_line,
+            within,
+            line,
             self.screen.size.cols,
             history + usize::from(rows),
         )
+    }
+
+    /// The line `y` below the top of the grid is on, and how far down
+    /// from it `y` is, in lines: less than one, or below zero above the
+    /// oldest line.
+    fn line_at(&self, y: Pixels) -> (usize, f32) {
+        let (visible, map) = self.visible_rows();
+        let rows = (f32::from(y) + visible.shift) / f32::from(self.metrics.line_height);
+        let whole = rows.floor();
+        let row = visible.first_line as f64 + f64::from(whole);
+        if row < 0.0 {
+            return (0, row as f32 + (rows - whole));
+        }
+        (map.line_of(row as usize), rows - whole)
     }
 
     /// Makes `selection` the selection, and remembers what its lines hold.
@@ -1428,16 +1631,14 @@ impl TerminalView {
     /// cells. While the view is scrolled back, rows above the screen are
     /// negative.
     fn pointer_at(&self, position: Point<Pixels>) -> mouse::Pointer {
-        let line_height = f32::from(self.metrics.line_height);
         let history = self.screen.scrollback_len;
-        let visible = self
-            .scroll
-            .visible(line_height, self.screen.size.rows, history);
         let offset = position - self.grid_origin;
         mouse::Pointer {
             x: f32::from(offset.x) / f32::from(self.metrics.cell_width),
-            y: (f32::from(offset.y) + visible.shift) / line_height + visible.first_line as f32
-                - history as f32,
+            y: {
+                let (line, within) = self.line_at(offset.y);
+                (line as f64 - history as f64) as f32 + within
+            },
         }
     }
 
@@ -1509,9 +1710,6 @@ impl TerminalView {
         Some(
             div()
                 .debug_selector(|| "terminal-link-target".into())
-                .absolute()
-                .left_2()
-                .bottom_2()
                 .max_w(gpui::relative(0.9))
                 .px_2()
                 .py_0p5()
@@ -1642,6 +1840,10 @@ impl TerminalView {
                 }
             }
         }
+        // The label of a fold is the app's, not the program's.
+        if event.button == MouseButton::Left && self.unfold_label_at(event.position, cx) {
+            return;
+        }
         if self.copy_mode_takes_input(cx) {
             self.copy_mode_press(event, cx);
             return;
@@ -1651,6 +1853,7 @@ impl TerminalView {
             return;
         }
         if event.button == MouseButton::Right {
+            self.note_menu_line(event.position);
             cx.emit(TerminalEvent::MenuRequested(event.position));
             return;
         }
@@ -1757,11 +1960,9 @@ impl TerminalView {
         }
         let line_height = f32::from(self.metrics.line_height);
         let before = self.scroll;
-        self.scroll.scroll_by(
-            lines as f32 * line_height,
-            line_height,
-            self.screen.scrollback_len,
-        );
+        let history = self.view_history(&self.fold_map());
+        self.scroll
+            .scroll_by(lines as f32 * line_height, line_height, history);
         if self.scroll != before {
             self.drag_to(self.pointer, cx);
             self.awaiting_drag_scroll_frame = true;
@@ -1897,8 +2098,8 @@ impl TerminalView {
             PageScroll::Down => -page,
         };
         let before = self.scroll;
-        self.scroll
-            .scroll_by(delta, line_height, self.screen.scrollback_len);
+        let history = self.view_history(&self.fold_map());
+        self.scroll.scroll_by(delta, line_height, history);
         if self.scroll != before {
             cx.notify();
         }
@@ -1935,27 +2136,26 @@ impl TerminalView {
     /// nothing moves.
     fn scroll_to_prompt(&mut self, direction: PageScroll, cx: &mut Context<Self>) {
         let line_height = f32::from(self.metrics.line_height);
-        let history = self.screen.scrollback_len;
-        let visible = self
-            .scroll
-            .visible(line_height, self.screen.size.rows, history);
+        let (visible, map) = self.visible_rows();
+        let history = self.view_history(&map);
         // A line cut off at the top is above the top line: going up
         // shows it whole, and going down starts from it, so the prompt on
         // the line below it is next.
         let evicted = self.screen.scrollback_evicted;
-        let first = evicted + visible.first_line as u64;
+        let line_of = |row: usize| evicted + map.line_of(row) as u64;
         let prompt = match direction {
-            PageScroll::Up => self
-                .terminal
-                .prompt_before(first + u64::from(visible.shift > 0.0)),
-            PageScroll::Down => self.terminal.prompt_after(first),
+            PageScroll::Up => self.terminal.prompt_before(line_of(
+                visible.first_line + usize::from(visible.shift > 0.0),
+            )),
+            PageScroll::Down => self.terminal.prompt_after(line_of(visible.first_line)),
         };
         let Some(line) = prompt.and_then(|line| usize::try_from(line.checked_sub(evicted)?).ok())
         else {
             return;
         };
+        let row = map.row_of(line).unwrap_or_else(|row| row);
         let before = self.scroll;
-        self.scroll.scroll_line_to_top(line, line_height, history);
+        self.scroll.scroll_line_to_top(row, line_height, history);
         if self.scroll != before {
             cx.notify();
         }
@@ -2035,6 +2235,11 @@ impl TerminalView {
         self.screen.exit.is_some()
     }
 
+    /// The code the program exited with, once it has.
+    pub(crate) fn exit_code(&self) -> Option<i32> {
+        self.screen.exit.and_then(|status| status.code())
+    }
+
     /// Whether the program has asked for pastes to be marked, so that it
     /// can tell a line break in one from Enter.
     pub(crate) fn takes_marked_pastes(&self) -> bool {
@@ -2078,13 +2283,11 @@ impl TerminalView {
     }
 
     /// The range of lines currently visible in the viewport (0 = oldest scrollback row).
+    /// With output folded away, the lines folded within it count.
     pub fn visible_lines(&self) -> Range<usize> {
-        let visible = self.scroll.visible(
-            self.metrics.line_height.into(),
-            self.screen.size.rows,
-            self.screen.scrollback_len,
-        );
-        visible.first_line..visible.first_line + visible.line_count
+        let (visible, map) = self.visible_rows();
+        map.line_of(visible.first_line)
+            ..map.line_of(visible.first_line + visible.line_count.saturating_sub(1)) + 1
     }
 
     /// Whether the view is currently auto-scrolling for a selection drag
@@ -2230,6 +2433,7 @@ impl TerminalView {
         let rows = usize::from(self.screen.size.rows);
         let cursor_line = history + usize::from(self.screen.cursor.row);
         let visible = self.visible_lines();
+        let whole = self.whole_lines();
         let start = if visible.contains(&cursor_line) {
             Position {
                 line: cursor_line,
@@ -2240,7 +2444,7 @@ impl TerminalView {
                     .min(self.screen.size.cols.saturating_sub(1)),
             }
         } else {
-            let last = (visible.start + rows).min(history + rows);
+            let last = whole.end.min(history + rows);
             Position {
                 line: last.saturating_sub(1),
                 col: 0,
@@ -2276,6 +2480,18 @@ impl TerminalView {
                 mode.move_by(motion, &grid, |line| self.line_rows(line..=line).pop());
                 self.copy_mode = Some(mode);
                 self.show_copy_mode();
+            }
+            Command::SelectOutput => {
+                let line = self.screen.scrollback_evicted + mode.cursor().line as u64;
+                let found = self.terminal.command_at(line, CommandPart::Output);
+                if let Some(lines) = self.command_lines(
+                    found,
+                    "出力の初めはスクロールバックから流れたので、残っている分だけを選びました。",
+                ) {
+                    mode.select_lines(lines);
+                    self.copy_mode = Some(mode);
+                    self.show_copy_mode();
+                }
             }
             Command::Select(shape) => {
                 mode.select(shape);
@@ -2370,14 +2586,43 @@ impl TerminalView {
     }
 
     /// The lines wholly on view.
+    /// With output folded away, the lines folded within them count.
     fn whole_lines(&self) -> Range<usize> {
+        let (visible, map) = self.visible_rows();
+        let first = visible.first_line + usize::from(visible.shift > 0.0);
+        let end = visible.first_line + usize::from(self.screen.size.rows);
+        if end <= first {
+            return map.line_of(first)..map.line_of(first);
+        }
+        map.line_of(first)..map.line_of(end - 1) + 1
+    }
+
+    /// The rows of the view past the folds. On the alternate screen
+    /// nothing is folded.
+    fn fold_map(&self) -> FoldMap {
+        if self.folds.is_empty() || self.screen.modes.alternate_screen {
+            return FoldMap::default();
+        }
+        self.folds.map(self.screen.scrollback_evicted)
+    }
+
+    /// The rows on view above the last screenful: what the view scrolls
+    /// through, as the scrollback is without folds.
+    fn view_history(&self, map: &FoldMap) -> usize {
+        let rows = usize::from(self.screen.size.rows);
+        map.rows(self.screen.scrollback_len + rows)
+            .saturating_sub(rows)
+    }
+
+    /// The rows on view, counted past the folds of `FoldMap`.
+    fn visible_rows(&self) -> (crate::viewport::Visible, FoldMap) {
+        let map = self.fold_map();
         let visible = self.scroll.visible(
             self.metrics.line_height.into(),
             self.screen.size.rows,
-            self.screen.scrollback_len,
+            self.view_history(&map),
         );
-        let first = visible.first_line + usize::from(visible.shift > 0.0);
-        first..visible.first_line + usize::from(self.screen.size.rows)
+        (visible, map)
     }
 
     /// The cell under `position` for copy mode's cursor: the start of a
@@ -2412,7 +2657,10 @@ impl TerminalView {
                 self.copy_dragging = true;
                 cx.notify();
             }
-            MouseButton::Right => cx.emit(TerminalEvent::MenuRequested(event.position)),
+            MouseButton::Right => {
+                self.note_menu_line(event.position);
+                cx.emit(TerminalEvent::MenuRequested(event.position));
+            }
             _ => {}
         }
     }
@@ -2452,6 +2700,451 @@ impl TerminalView {
         };
         self.jump_copy_cursor(Position { line, col: 0 });
         cx.notify();
+    }
+
+    fn on_copy_command_output(
+        &mut self,
+        _: &CopyCommandOutput,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_command(CommandPart::Output, cx);
+    }
+
+    fn on_copy_command_and_output(
+        &mut self,
+        _: &CopyCommandAndOutput,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_command(CommandPart::CommandAndOutput, cx);
+    }
+
+    /// Copies `part` of the command at the cursor of copy mode, at the
+    /// top of the view when it is scrolled back, as after Cmd-Up, or else
+    /// of the last command.
+    fn copy_command(&mut self, part: CommandPart, cx: &mut Context<Self>) {
+        self.sync(cx);
+        let evicted = self.screen.scrollback_evicted;
+        let found = match self.copy_mode {
+            Some(mode) => self
+                .terminal
+                .command_at(evicted + mode.cursor().line as u64, part),
+            None if !self.scroll.is_at_bottom() => self
+                .terminal
+                .command_at(evicted + self.whole_lines().start as u64, part),
+            None => self.terminal.last_command(part),
+        };
+        if let Some(lines) = self.command_lines(
+            found,
+            "出力の初めはスクロールバックから流れたので、残っている分だけをコピーしました。",
+        ) {
+            let last = Position {
+                line: lines.end - 1,
+                col: self.screen.size.cols.saturating_sub(1),
+            };
+            let selection = copy_selection(
+                Position {
+                    line: lines.start,
+                    col: 0,
+                },
+                last,
+                Shape::Lines,
+            );
+            let colors = self.theme.terminal.reported_colors();
+            if let Some(span) = selection.span(|line| self.line_rows(line..=line).pop()) {
+                let rows = self.line_rows(lines.start..=lines.end - 1);
+                let text = span.text_with(&rows, Some(&colors));
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_output_fold(
+        &mut self,
+        _: &ToggleOutputFold,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync(cx);
+        let evicted = self.screen.scrollback_evicted;
+        let line = match self.copy_mode {
+            Some(mode) => Some(evicted + mode.cursor().line as u64),
+            None if !self.scroll.is_at_bottom() => Some(evicted + self.whole_lines().start as u64),
+            None => None,
+        };
+        self.toggle_fold(line, cx);
+    }
+
+    /// Folds the output of the command at `line`, or of the last command
+    /// without one, or shows it again if it is folded. A command still
+    /// running is not folded, nor anything on the alternate screen; the
+    /// bar at the bottom of the pane says why.
+    fn toggle_fold(&mut self, line: Option<u64>, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.screen.modes.alternate_screen {
+            self.give_notice("全画面のプログラムが動いている間は、出力をたためません。");
+            return;
+        }
+        // The prompt of the command, and its output.
+        let (prompt, found) = match line {
+            Some(line) => (
+                self.terminal.prompt_before(line.saturating_add(1)),
+                self.terminal.command_at(line, CommandPart::Output),
+            ),
+            None => (
+                self.terminal
+                    .prompt_before(u64::MAX)
+                    .and_then(|last| self.terminal.prompt_before(last)),
+                self.terminal.last_command(CommandPart::Output),
+            ),
+        };
+        if let Some(prompt) = prompt
+            && self.folds.of_prompt(prompt).is_some()
+        {
+            self.keeping_top_line(|this| {
+                this.folds.remove(prompt);
+            });
+            return;
+        }
+        if let Some(prompt) = prompt
+            && found.is_ok()
+            && self.terminal.prompt_after(prompt).is_none()
+        {
+            self.give_notice("動いている途中のコマンドは、たためません。");
+            return;
+        }
+        let Ok(output) = found.clone() else {
+            self.command_lines(found, "");
+            return;
+        };
+        let cut = "出力の初めはスクロールバックから流れたので、残っている分だけをたたみました。";
+        if self.command_lines(found, cut).is_none() {
+            return;
+        }
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let evicted = self.screen.scrollback_evicted;
+        match Fold::new(prompt, output, evicted) {
+            Some(fold) => self.keeping_top_line(|this| this.folds.add(fold)),
+            None => self.give_notice("このコマンドの出力は、たためるほど残っていません。"),
+        }
+    }
+
+    /// Runs `change` to the folds, and keeps the line at the top of the
+    /// view there if the view is scrolled back.
+    fn keeping_top_line(&mut self, change: impl FnOnce(&mut Self)) {
+        let top = (!self.scroll.is_at_bottom()).then(|| {
+            let (visible, map) = self.visible_rows();
+            self.screen.scrollback_evicted + map.line_of(visible.first_line) as u64
+        });
+        change(self);
+        if let Some(top) = top {
+            let map = self.fold_map();
+            let line = usize::try_from(top.saturating_sub(self.screen.scrollback_evicted))
+                .unwrap_or(usize::MAX);
+            let row = map.row_of(line).unwrap_or_else(|row| row);
+            let history = self.view_history(&map);
+            self.scroll
+                .scroll_line_to_top(row, self.metrics.line_height.into(), history);
+        } else {
+            let history = self.view_history(&self.fold_map());
+            self.scroll
+                .scroll_by(0., self.metrics.line_height.into(), history);
+        }
+    }
+
+    /// Puts `notice` in the bar at the bottom of the pane, until the next
+    /// key.
+    fn give_notice(&mut self, notice: &'static str) {
+        self.copy_notice = Some(notice);
+        self.copy_notice_fresh = true;
+    }
+
+    /// Drops the folds that no longer fit their commands: lines dropped
+    /// from the scrollback, or erased, or a command found otherwise.
+    fn check_folds(&mut self) {
+        if self.folds.is_empty() || self.screen.modes.alternate_screen {
+            return;
+        }
+        let evicted = self.screen.scrollback_evicted;
+        let terminal = &self.terminal;
+        self.folds.retain(|fold| {
+            fold.command_line() >= evicted
+                && terminal.prompt_after(fold.prompt).is_some()
+                && terminal
+                    .command_at(fold.prompt, CommandPart::Output)
+                    .is_ok_and(|found| found == fold.output)
+        });
+    }
+
+    /// What the menu of the pane offers for the output under the right
+    /// click that opened it: `None` when the shell marks no prompts or
+    /// the alternate screen is on, or else whether it is folded.
+    pub(crate) fn menu_fold(&self) -> Option<bool> {
+        let line = self.menu_line?;
+        if self.screen.modes.alternate_screen {
+            return None;
+        }
+        let prompt = self.terminal.prompt_before(line.saturating_add(1));
+        if prompt.is_none() && self.terminal.prompt_after(line).is_none() {
+            return None;
+        }
+        Some(prompt.is_some_and(|prompt| self.folds.of_prompt(prompt).is_some()))
+    }
+
+    /// Folds or shows again the output under the right click that opened
+    /// the menu of the pane.
+    pub(crate) fn toggle_fold_at_menu_line(&mut self, cx: &mut Context<Self>) {
+        self.sync(cx);
+        if let Some(line) = self.menu_line {
+            self.toggle_fold(Some(line), cx);
+        }
+    }
+
+    /// Remembers the line under `position` for the menu a right click
+    /// there opens.
+    fn note_menu_line(&mut self, position: Point<Pixels>) {
+        let line = self.hit_at(position).point.line as u64;
+        self.menu_line = Some(self.screen.scrollback_evicted + line);
+    }
+
+    /// Shows again the output whose label is under `position`, if one is.
+    fn unfold_label_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self
+            .fold_labels
+            .iter()
+            .find(|(_, bounds, _)| bounds.contains(&position))
+            .map(|&(_, _, prompt)| prompt)
+        else {
+            return false;
+        };
+        self.keeping_top_line(|this| {
+            this.folds.remove(prompt);
+        });
+        cx.notify();
+        true
+    }
+
+    /// The text of the rows on view, top to bottom, as the view draws
+    /// them: output folded away is left out.
+    pub fn rows_on_view(&self) -> Vec<String> {
+        let (visible, map) = self.visible_rows();
+        let total = self.screen.scrollback_len + usize::from(self.screen.size.rows);
+        let lines: Vec<usize> = (visible.first_line..visible.first_line + visible.line_count)
+            .map(|row| map.line_of(row))
+            .take_while(|&line| line < total)
+            .collect();
+        let history = self.scrollback_rows_of(&lines);
+        lines
+            .iter()
+            .enumerate()
+            .map(
+                |(index, &line)| match line.checked_sub(self.screen.scrollback_len) {
+                    Some(row) => self.screen.rows[row].text(),
+                    None => history[index].text(),
+                },
+            )
+            .collect()
+    }
+
+    /// What the labels of the folds on view in the last frame say, and
+    /// where they are in the window.
+    pub fn fold_labels(&self) -> Vec<(String, Bounds<Pixels>)> {
+        self.fold_labels
+            .iter()
+            .map(|(text, bounds, _)| (text.clone(), *bounds))
+            .collect()
+    }
+
+    /// The lines of the view that `found` has, which are not empty, and
+    /// the notice of the bar: why there are none, or `cut` when the first
+    /// of them have been dropped.
+    fn command_lines(
+        &mut self,
+        found: Result<CommandLines, NoCommand>,
+        cut: &'static str,
+    ) -> Option<Range<usize>> {
+        let evicted = self.screen.scrollback_evicted;
+        let (notice, lines) = match found {
+            Err(NoCommand::NoMarks) => (
+                Some("このシェルはプロンプトに印を付けないので、コマンドの単位では選べません。"),
+                None,
+            ),
+            Err(NoCommand::NotYet) => (Some("ここには、終わったコマンドがありません。"), None),
+            Ok(found) if found.lines.is_empty() && found.cut => (
+                Some("このコマンドの出力は、スクロールバックから流れて残っていません。"),
+                None,
+            ),
+            Ok(found) if found.lines.is_empty() => {
+                (Some("このコマンドは何も出力していません。"), None)
+            }
+            Ok(found) => {
+                let line = |line: u64| usize::try_from(line.saturating_sub(evicted)).ok();
+                let lines = line(found.lines.start).zip(line(found.lines.end));
+                (
+                    found.cut.then_some(cut),
+                    lines.map(|(start, end)| start..end),
+                )
+            }
+        };
+        self.copy_notice = notice;
+        self.copy_notice_fresh = notice.is_some();
+        lines
+    }
+
+    /// What the bar at the bottom of the pane says about the last copy
+    /// or fold of a command, until the next key.
+    pub fn copy_notice(&self) -> Option<&str> {
+        self.copy_notice
+    }
+
+    fn render_copy_notice(&self) -> Option<impl IntoElement + use<>> {
+        let notice = self.copy_notice?;
+        let theme = &self.theme.search;
+        Some(
+            div()
+                .debug_selector(|| "terminal-copy-notice".into())
+                .max_w(gpui::relative(0.9))
+                .px_2()
+                .py_0p5()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(hsla(theme.background))
+                .border_1()
+                .border_color(hsla(theme.accent))
+                .font_family(SharedString::from(theme.font_family.clone()))
+                .text_size(px(theme.font_size))
+                .text_color(hsla(theme.text))
+                .child(notice),
+        )
+    }
+
+    /// Writes `text`, which the program asked to put on the clipboard,
+    /// if the pane has the focus and the setting lets it, or asks first.
+    fn offer_clipboard_write(&mut self, text: String, window: &Window, cx: &mut Context<Self>) {
+        let focused = window.is_window_active() && self.focus.contains_focused(window, cx);
+        match self
+            .clipboard
+            .offer(self.theme.clipboard_write, focused, text)
+        {
+            Offered::Write(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Offered::Asked => cx.notify(),
+            Offered::Refused => {}
+        }
+    }
+
+    /// The write to the clipboard that waits for the user to answer.
+    pub fn clipboard_prompt(&self) -> Option<&PendingWrite> {
+        self.clipboard.pending()
+    }
+
+    /// Answers the write to the clipboard that waits, as the buttons of
+    /// its bar do.
+    pub fn answer_clipboard(&mut self, answer: Answer, cx: &mut Context<Self>) {
+        if let Some(text) = self.clipboard.answer(answer) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// The bar over the top of the pane that asks before a write to the
+    /// clipboard. It leaves the keys to the program.
+    fn render_clipboard_prompt(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let pending = self.clipboard.pending()?;
+        let theme = &self.theme.search;
+        let button = |id: &'static str, label: &'static str, answer: Answer, primary: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .border_color(hsla(theme.border))
+                .when(primary, |button| {
+                    button
+                        .bg(hsla(theme.accent))
+                        .text_color(hsla(theme.input_background))
+                })
+                .when(!primary, |button| {
+                    button.hover(|b| b.bg(hsla(theme.border)))
+                })
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.answer_clipboard(answer, cx);
+                    }),
+                )
+                .child(label)
+        };
+        let message = format!(
+            "このペインのプログラムが、クリップボードに{}文字を書き込もうとしています。Always Allow を押すと、このペインでは次から聞きません。",
+            pending.chars
+        );
+        Some(
+            div()
+                .id("terminal-clipboard-prompt")
+                .debug_selector(|| "terminal-clipboard-prompt".into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .relative()
+                .overflow_hidden()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(RADIUS_CARD))
+                .bg(hsla(theme.background))
+                .border_1()
+                .border_color(hsla(theme.accent))
+                .shadow_lg()
+                .font_family(SharedString::from(theme.font_family.clone()))
+                .text_size(px(theme.font_size))
+                .text_color(hsla(theme.text))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().child(message))
+                .child(
+                    div()
+                        .px_1()
+                        .rounded(px(RADIUS_CONTROL))
+                        .bg(hsla(theme.input_background))
+                        .text_color(hsla(theme.secondary_text))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(pending.preview.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_1()
+                        .child(button(
+                            "terminal-clipboard-deny",
+                            "Deny",
+                            Answer::Deny,
+                            false,
+                        ))
+                        .child(button(
+                            "terminal-clipboard-always",
+                            "Always Allow",
+                            Answer::AlwaysAllow,
+                            false,
+                        ))
+                        .child(button(
+                            "terminal-clipboard-allow",
+                            "Allow",
+                            Answer::Allow,
+                            true,
+                        )),
+                ),
+        )
     }
 
     /// Whether the keys select text instead of going to the program.
@@ -2523,10 +3216,7 @@ impl TerminalView {
             .child(label);
         Some(
             div()
-                .absolute()
-                .left_2()
-                .right_2()
-                .bottom_2()
+                .w_full()
                 .flex()
                 .justify_end()
                 .items_end()
@@ -2583,6 +3273,22 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// A reader of the terminal, for the search of all panes.
+    pub(crate) fn terminal_reader(&self) -> benterm_terminal::TerminalReader {
+        self.terminal.reader()
+    }
+
+    /// Scrolls so that `line` is on view: a line counted from the first
+    /// line the terminal had, as the search of all panes counts it. A
+    /// line that has left the scrollback since shows the oldest line.
+    pub fn show_line(&mut self, line: u64, cx: &mut Context<Self>) {
+        // What a pane of a tab not on view has not copied yet.
+        self.sync(cx);
+        let index = line.saturating_sub(self.screen.scrollback_evicted);
+        self.scroll_to_match_line(usize::try_from(index).unwrap_or(usize::MAX));
+        cx.notify();
+    }
+
     /// Collects all rows from scrollback and the active screen in order.
     fn all_rows(&self) -> Vec<Row> {
         let history = self.screen.scrollback_len;
@@ -2627,16 +3333,26 @@ impl TerminalView {
         }
     }
 
+    /// Scrolls so that `line` is on view, and shows the output folded
+    /// around it again.
     fn scroll_to_match_line(&mut self, line: usize) {
+        if self.fold_map().row_of(line).is_err() {
+            let at = self.screen.scrollback_evicted + line as u64;
+            if let Some(prompt) = self.folds.containing(at).map(|fold| fold.prompt) {
+                self.folds.remove(prompt);
+            }
+        }
+        let map = self.fold_map();
+        let row = map.row_of(line).unwrap_or_else(|row| row);
         self.scroll.scroll_to_line(
-            line,
+            row,
             self.metrics.line_height.into(),
             self.screen.size.rows,
-            self.screen.scrollback_len,
+            self.view_history(&map),
         );
     }
 
-    /// Renders the floating search bar over the top-right corner of the pane.
+    /// Renders the floating search bar at the top-right of the pane.
     fn render_search_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let search = self.search.as_ref()?;
         let theme = &self.theme.search;
@@ -2659,10 +3375,9 @@ impl TerminalView {
                 .on_action(cx.listener(Self::on_find_previous))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .absolute()
+                .relative()
                 .overflow_hidden()
-                .top_2()
-                .right_2()
+                .flex_none()
                 .w(px(320.))
                 .px_2()
                 .py_1()
@@ -2946,8 +3661,9 @@ impl TerminalView {
         // A positive delta moves the content down, toward older lines.
         let delta = event.delta.pixel_delta(line_height).y;
         let before = self.scroll;
+        let history = self.view_history(&self.fold_map());
         self.scroll
-            .scroll_by(delta.into(), line_height.into(), self.screen.scrollback_len);
+            .scroll_by(delta.into(), line_height.into(), history);
         if self.scroll != before {
             if self.selecting {
                 // The lines move under a pointer that holds still.
@@ -2985,28 +3701,28 @@ impl TerminalView {
         }
 
         let scrollback_len = self.screen.scrollback_len;
-        let visible =
-            self.scroll
-                .visible(line_height.into(), self.screen.size.rows, scrollback_len);
-        let last_line = visible.first_line + visible.line_count;
-        let history = if visible.first_line < scrollback_len {
-            self.terminal
-                .scrollback_rows(visible.first_line..last_line.min(scrollback_len))
-        } else {
-            Vec::new()
+        let (visible, map) = self.visible_rows();
+        let total = scrollback_len + usize::from(self.screen.size.rows);
+        // The line of each row on view, top to bottom.
+        let lines: Vec<usize> = (visible.first_line..visible.first_line + visible.line_count)
+            .map(|row| map.line_of(row))
+            .take_while(|&line| line < total)
+            .collect();
+        let history = self.scrollback_rows_of(&lines);
+        // The row on view of `line`, if it is drawn.
+        let row_on_view = |line: usize| {
+            map.row_of(line)
+                .ok()
+                .and_then(|row| row.checked_sub(visible.first_line))
+                .filter(|&row| row < lines.len())
         };
 
         let theme = &self.theme.terminal;
         let metrics = &self.metrics;
         let mut rows = Vec::with_capacity(visible.line_count);
-        for line in visible.first_line..last_line {
+        for (index, &line) in lines.iter().enumerate() {
             let shaped = if line < scrollback_len {
-                Rc::new(shape_row(
-                    &history[line - visible.first_line],
-                    theme,
-                    metrics,
-                    window,
-                ))
+                Rc::new(shape_row(&history[index], theme, metrics, window))
             } else {
                 let index = line - scrollback_len;
                 let Some(row) = self.screen.rows.get(index) else {
@@ -3024,9 +3740,10 @@ impl TerminalView {
         let origin = self.grid_origin - point(px(0.), px(visible.shift));
         let selection = self.selected_span().map(|span| {
             let cols = self.screen.size.cols;
-            let rects = (visible.first_line..last_line)
+            let rects = lines
+                .iter()
                 .enumerate()
-                .filter_map(|(index, line)| {
+                .filter_map(|(index, &line)| {
                     let columns = span.columns(line, cols);
                     (!columns.is_empty()).then(|| {
                         Bounds::new(
@@ -3052,10 +3769,10 @@ impl TerminalView {
                 for (idx, m) in search.state.matches().iter().enumerate() {
                     let is_current = current_idx == Some(idx);
                     for &(line, ref cols) in &m.spans {
-                        if line < visible.first_line || line >= last_line || cols.is_empty() {
+                        let Some(row_offset) = row_on_view(line).filter(|_| !cols.is_empty())
+                        else {
                             continue;
-                        }
-                        let row_offset = line - visible.first_line;
+                        };
                         let rect = Bounds::new(
                             origin
                                 + point(
@@ -3090,9 +3807,10 @@ impl TerminalView {
         };
         let link = self.hovered_link.as_ref().map(|link| {
             let cols = self.screen.size.cols;
-            let rects = (visible.first_line..last_line)
+            let rects = lines
+                .iter()
                 .enumerate()
-                .filter_map(|(index, line)| {
+                .filter_map(|(index, &line)| {
                     let columns = link.columns(line, cols);
                     (!columns.is_empty()).then(|| {
                         let top = line_height * (index + 1) as f32 - LINK_THICKNESS;
@@ -3107,14 +3825,14 @@ impl TerminalView {
             SelectionPaint { rects, color }
         });
         let cursor_line = scrollback_len + usize::from(self.screen.cursor.row);
-        let cursor_on_view = (visible.first_line..last_line).contains(&cursor_line);
+        let cursor_row = row_on_view(cursor_line);
         // Kept whether or not the program shows its cursor: programs that
         // draw a cursor of their own still park the real one where text
         // goes.
-        self.cursor_cell = cursor_on_view.then(|| {
+        self.cursor_cell = cursor_row.map(|row| {
             let cell = point(
                 cell_width * f32::from(self.screen.cursor.col),
-                line_height * (cursor_line - visible.first_line) as f32,
+                line_height * row as f32,
             );
             Bounds::new(origin + cell, size(cell_width, line_height))
         });
@@ -3124,13 +3842,18 @@ impl TerminalView {
         // The composition has a caret of its own, and copy mode a cursor of
         // its own.
         let cursor = match self.copy_mode {
-            Some(mode) => {
-                self.copy_cursor_paint(mode.cursor(), origin, visible.first_line..last_line)
-            }
-            None => (self.screen.cursor.visible && cursor_on_view && composition.is_none())
-                .then(|| self.cursor_paint(origin, cursor_line - visible.first_line, window))
-                .flatten(),
+            Some(mode) => row_on_view(mode.cursor().line)
+                .and_then(|row| self.copy_cursor_paint(mode.cursor(), origin, row)),
+            None => cursor_row
+                .filter(|_| self.screen.cursor.visible && composition.is_none())
+                .and_then(|row| self.cursor_paint(origin, row, window)),
         };
+        let fold_labels = self.fold_label_paints(&lines, &map, origin, window);
+        let pictures = self.picture_paints(visible.first_line, &map, origin, window, cx);
+        self.fold_labels = fold_labels
+            .iter()
+            .map(|label| (label.text.clone(), label.bounds, label.prompt))
+            .collect();
 
         Frame {
             clip: bounds,
@@ -3144,7 +3867,211 @@ impl TerminalView {
             link,
             cursor,
             composition,
+            fold_labels,
+            pictures,
         }
+    }
+
+    /// The images on view and where they go, in the order they are drawn
+    /// in, and the pictures of images no longer shown dropped. A screen
+    /// without images costs nothing here.
+    fn picture_paints(
+        &mut self,
+        first_line: usize,
+        map: &FoldMap,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<PicturePaint> {
+        self.drawn_images.clear();
+        let owner = cx.entity_id().as_u64();
+        let cell_pixels = self
+            .cell_pixels
+            .filter(|_| !self.screen.placements.is_empty());
+        if !self.pictures.is_empty() {
+            let images = &self.screen.images;
+            let gone: Vec<u64> = self
+                .pictures
+                .iter()
+                .copied()
+                .filter(|key| cell_pixels.is_none() || !images.contains_key(key))
+                .collect();
+            for key in &gone {
+                self.pictures.remove(key);
+            }
+            terminal_pictures::forget(owner, gone, Some(window), cx);
+        }
+        let (Some((pixel_width, pixel_height)), Some(pane)) = (cell_pixels, self.pane_bounds)
+        else {
+            return Vec::new();
+        };
+        let (cell_width, line_height) = (self.metrics.cell_width, self.metrics.line_height);
+        // What one pixel of an image the program sent covers.
+        let per_pixel = (
+            cell_width / f32::from(pixel_width),
+            line_height / f32::from(pixel_height),
+        );
+        let grid = self.screen.size;
+        let area = Bounds::new(
+            self.grid_origin,
+            size(
+                cell_width * f32::from(grid.cols),
+                line_height * f32::from(grid.rows),
+            ),
+        )
+        .intersect(&pane);
+        let screen_line = self.screen.scrollback_len as i128;
+        let top = i128::from(self.screen.images_top_line);
+        // The row on view of a line, which may be above the view.
+        let row_of = |line: i128| -> Option<i128> {
+            if map.is_empty() {
+                return Some(line - first_line as i128);
+            }
+            let row = map.row_of(usize::try_from(line).ok()?).ok()?;
+            Some(row as i128 - first_line as i128)
+        };
+        let mut placements: Vec<_> = self.screen.placements.iter().collect();
+        // Lower ones first; kept in the order they came otherwise.
+        placements.sort_by_key(|placement| placement.z);
+        let mut paints = Vec::new();
+        let mut drawn = Vec::new();
+        let mut held = Vec::new();
+        for placement in placements {
+            let Some(image) = self.screen.images.get(&placement.image) else {
+                continue;
+            };
+            let line = screen_line + i128::from(placement.line) - top;
+            let Some(row) = row_of(line) else {
+                continue;
+            };
+            let rows = i128::from(placement.rows);
+            // Folded lines inside the image would leave it over others.
+            if !map.is_empty() && row_of(line + rows - 1) != Some(row + rows - 1) {
+                continue;
+            }
+            let cells = origin
+                + point(
+                    cell_width * f32::from(placement.col),
+                    line_height * row as f32,
+                );
+            let offset = point(
+                per_pixel.0 * placement.offset.0 as f32,
+                per_pixel.1 * placement.offset.1 as f32,
+            );
+            let source = placement.source;
+            let whole = if placement.scaled {
+                size(
+                    cell_width * placement.cols as f32 - offset.x,
+                    line_height * placement.rows as f32 - offset.y,
+                )
+            } else {
+                size(
+                    per_pixel.0 * source.width as f32,
+                    per_pixel.1 * source.height as f32,
+                )
+            };
+            let goes = Bounds::new(cells + offset, whole);
+            let part = goes.intersect(&area);
+            if part.size.width <= px(0.) || part.size.height <= px(0.) {
+                continue;
+            }
+            let Some(picture) = terminal_pictures::draw(owner, image, window, cx) else {
+                continue;
+            };
+            held.push(image.key);
+            // Of the image, `source` goes where `goes` is.
+            let scale = (
+                goes.size.width / source.width as f32,
+                goes.size.height / source.height as f32,
+            );
+            let image_bounds = Bounds::new(
+                goes.origin - point(scale.0 * source.x as f32, scale.1 * source.y as f32),
+                size(scale.0 * image.width as f32, scale.1 * image.height as f32),
+            );
+            drawn.push((goes, part));
+            paints.push(PicturePaint {
+                bounds: part,
+                image_bounds,
+                picture,
+                below: placement.z < 0,
+            });
+        }
+        self.pictures.extend(held);
+        self.drawn_images = drawn;
+        paints
+    }
+
+    /// The labels of the folds whose command lines are among `lines`,
+    /// the lines of the rows on view: how many lines are folded there.
+    fn fold_label_paints(
+        &self,
+        lines: &[usize],
+        map: &FoldMap,
+        origin: Point<Pixels>,
+        window: &mut Window,
+    ) -> Vec<FoldLabelPaint> {
+        if map.is_empty() {
+            return Vec::new();
+        }
+        let evicted = self.screen.scrollback_evicted;
+        let theme = &self.theme.search;
+        let right = origin.x + self.metrics.cell_width * f32::from(self.screen.size.cols);
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &line)| {
+                let fold = self.folds.on_command_line(evicted + line as u64)?;
+                let text = fold_label(fold);
+                let font_size = px(theme.font_size);
+                let run = TextRun {
+                    len: text.len(),
+                    font: font(SharedString::from(theme.font_family.clone())),
+                    color: hsla(theme.text),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(text.clone()),
+                    font_size,
+                    &[run],
+                    None,
+                );
+                let padding = px(FOLD_LABEL_PADDING);
+                let width = shaped.width + padding * 2.;
+                let height = self.metrics.line_height;
+                let top = origin.y + height * index as f32;
+                let bounds = Bounds::new(point(right - width, top), size(width, height));
+                Some(FoldLabelPaint {
+                    text,
+                    prompt: fold.prompt,
+                    bounds,
+                    shaped,
+                    padding,
+                    background: hsla(theme.background),
+                    border: hsla(theme.accent),
+                })
+            })
+            .collect()
+    }
+
+    /// The rows of the scrollback among `lines`, in their order, read a
+    /// run of lines one after another at a time: a fold between them may
+    /// hide many.
+    fn scrollback_rows_of(&self, lines: &[usize]) -> Vec<Row> {
+        let history = self.screen.scrollback_len;
+        let mut rows = Vec::with_capacity(lines.len());
+        let mut at = 0;
+        while at < lines.len() && lines[at] < history {
+            let start = lines[at];
+            let mut end = at + 1;
+            while end < lines.len() && lines[end] == lines[end - 1] + 1 && lines[end] < history {
+                end += 1;
+            }
+            rows.extend(self.terminal.scrollback_rows(start..lines[end - 1] + 1));
+            at = end;
+        }
+        rows
     }
 
     /// The text being composed, starting at the cursor's `cell`.
@@ -3189,17 +4116,14 @@ impl TerminalView {
     }
 
     /// The cursor, `line` rows below `origin`.
-    /// The cursor of copy mode, a hollow block in the accent color, if
-    /// it is on one of the `lines` on view.
+    /// The cursor of copy mode, a hollow block in the accent color, on
+    /// the `row`th row on view.
     fn copy_cursor_paint(
         &self,
         at: Position,
         origin: Point<Pixels>,
-        lines: Range<usize>,
+        row: usize,
     ) -> Option<CursorPaint> {
-        if !lines.contains(&at.line) {
-            return None;
-        }
         let wide = self
             .line_rows(at.line..=at.line)
             .pop()
@@ -3209,11 +4133,7 @@ impl TerminalView {
         let (cell_width, line_height) = (self.metrics.cell_width, self.metrics.line_height);
         Some(CursorPaint {
             bounds: Bounds::new(
-                origin
-                    + point(
-                        cell_width * f32::from(at.col),
-                        line_height * (at.line - lines.start) as f32,
-                    ),
+                origin + point(cell_width * f32::from(at.col), line_height * row as f32),
                 size(cell_width * columns, line_height),
             ),
             shape: CursorShape::Block,
@@ -3424,6 +4344,9 @@ impl Frame {
                     window.paint_quad(fill(bounds, hsla(span.color)));
                 }
             }
+            for picture in self.pictures.iter().filter(|picture| picture.below) {
+                picture.paint(window);
+            }
             // Under the text, so that the text stays readable.
             if let Some(selection) = &self.selection {
                 for rect in &selection.rects {
@@ -3449,6 +4372,9 @@ impl Frame {
                     let _ = line.paint(origin, self.line_height, TextAlign::Left, None, window, cx);
                 }
             }
+            for picture in self.pictures.iter().filter(|picture| !picture.below) {
+                picture.paint(window);
+            }
             if let Some(link) = &self.link {
                 for rect in &link.rects {
                     window.paint_quad(fill(*rect, link.color));
@@ -3460,7 +4386,35 @@ impl Frame {
             if let Some(composition) = &self.composition {
                 composition.paint(self.cell_width, self.line_height, window, cx);
             }
+            for label in &self.fold_labels {
+                window.paint_quad(
+                    fill(label.bounds, label.background)
+                        .corner_radii(px(RADIUS_CONTROL))
+                        .border_widths(px(1.))
+                        .border_color(label.border),
+                );
+                let origin = label.bounds.origin + point(label.padding, px(0.));
+                let _ =
+                    label
+                        .shaped
+                        .paint(origin, self.line_height, TextAlign::Left, None, window, cx);
+            }
         });
+    }
+}
+
+impl PicturePaint {
+    fn paint(&self, window: &mut Window) {
+        // Fails only if the picture cannot be put on the GPU; the rest
+        // of the frame is still worth drawing.
+        let _ = window.paint_image(
+            self.bounds,
+            self.image_bounds,
+            Corners::default(),
+            self.picture.clone(),
+            0,
+            false,
+        );
     }
 }
 
@@ -3512,6 +4466,18 @@ impl CompositionPaint {
             size(CURSOR_THICKNESS, area.height),
         );
         window.paint_quad(fill(caret, self.caret));
+    }
+}
+
+impl TerminalView {
+    /// A view laid over the window takes the keyboard, and the input
+    /// method would lose what it is composing here. While it composes,
+    /// the command waits, and the composition goes on; otherwise the
+    /// command goes on to the window.
+    fn wait_while_composing<A: Action>(&mut self, _: &A, _: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.marked().is_none() {
+            cx.propagate();
+        }
     }
 }
 
@@ -3625,7 +4591,41 @@ impl Render for TerminalView {
         let focus = self.focus.clone();
         let search_bar = self.render_search_bar(cx);
         let link_target = self.render_link_target();
+        let clipboard_prompt = self.render_clipboard_prompt(cx);
+        let copy_notice = self.render_copy_notice();
         let copy_mode_label = self.render_copy_mode_label();
+        // The bars at the top go one under another, the search bar
+        // first, so that a bar that comes later does not move it.
+        let top = (search_bar.is_some() || clipboard_prompt.is_some()).then(|| {
+            div()
+                .absolute()
+                .top_2()
+                .left_2()
+                .right_2()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap_2()
+                .children(search_bar)
+                .children(clipboard_prompt)
+        });
+        // At the bottom, the notice, then the address of a link, then the
+        // row of copy mode.
+        let bottom = (copy_notice.is_some() || link_target.is_some() || copy_mode_label.is_some())
+            .then(|| {
+                div()
+                    .absolute()
+                    .left_2()
+                    .right_2()
+                    .bottom_2()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .children(copy_notice)
+                    .children(link_target)
+                    .children(copy_mode_label)
+            });
         let search_ticks = self.search.as_ref().and_then(|search| {
             let matches = search.state.matches();
             if matches.is_empty() {
@@ -3676,7 +4676,20 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_scroll_to_previous_prompt))
             .on_action(cx.listener(Self::on_scroll_to_next_prompt))
+            .on_action(cx.listener(Self::on_copy_command_output))
+            .on_action(cx.listener(Self::on_copy_command_and_output))
+            .on_action(cx.listener(Self::on_toggle_output_fold))
             .on_action(cx.listener(Self::on_enter_copy_mode))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ToggleCommandPalette>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ShowKeys>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ShowSettings>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::SearchAllPanes>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::CaptureIssue>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ShowNotifications>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ShowPastConversations>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::ShowUsage>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::PeekNextAgent>))
+            .on_action(cx.listener(Self::wait_while_composing::<crate::NewTask>))
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_action(|_: &Undo, _, _| {})
             .on_action(|_: &Redo, _, _| {})
@@ -3716,9 +4729,8 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .when_some(search_ticks, |this, ticks| this.child(ticks))
-            .when_some(search_bar, |this, bar| this.child(bar))
-            .when_some(link_target, |this, target| this.child(target))
-            .when_some(copy_mode_label, |this, label| this.child(label))
+            .when_some(top, |this, top| this.child(top))
+            .when_some(bottom, |this, bottom| this.child(bottom))
     }
 }
 
@@ -3910,12 +4922,29 @@ while IFS= read -r line; do eval "$line"; done
         wait_until(&mut vcx, "core working text", Duration::ZERO, |vcx| {
             view.read_with(vcx, |view, _| view.text(None).contains("esc to interrupt"))
         });
+        // The core can hold the screen before the view has taken the wake
+        // for it. Once the agent watch has looked at it, Working is pending
+        // and due after the settle window (500ms) of real time, and the
+        // agent timer is set for that on the test clock.
+        let mut due = None;
+        wait_until(
+            &mut vcx,
+            "agent watch to see working",
+            Duration::ZERO,
+            |vcx| {
+                due = view.read_with(vcx, |view, _| view.agent.pending_deadline());
+                due.is_some()
+            },
+        );
 
-        // Let real time pass the agent detector's settle window (500ms), then
-        // advance the test clock past the agent timer (500ms) while staying
-        // under SYNC_UPDATE_TIMEOUT (1s). `agent_status` must become Working
-        // even though `self.screen` is still frozen at the pre-2026 screen.
-        std::thread::sleep(Duration::from_millis(550));
+        // Let real time pass the settle window, then advance the test clock
+        // past the agent timer while staying under SYNC_UPDATE_TIMEOUT (1s).
+        // `agent_status` must become Working even though `self.screen` is
+        // still frozen at the pre-2026 screen.
+        let due = due.unwrap();
+        while Instant::now() <= due {
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
         vcx.executor().advance_clock(Duration::from_millis(600));
         vcx.run_until_parked();
         vcx.update(|window, cx| window.draw(cx).clear(cx));

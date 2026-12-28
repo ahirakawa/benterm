@@ -102,6 +102,7 @@ impl Place {
             worktree: self.root.join("trees").join(number.to_string()),
             role: None,
             issue: Some(IssueOrigin { source, number }),
+            batch: None,
         };
         self.tasks.add(recorded).unwrap().id
     }
@@ -114,6 +115,9 @@ impl Place {
                 without_approval: *without_approval,
                 role: "worker".into(),
                 heavy_role: "worker".into(),
+                checks: Vec::new(),
+                allow_codex_worker: false,
+                allow_antigravity_worker: false,
             })
             .collect();
         read(&repositories, &self.marks, &self.tasks)
@@ -401,8 +405,8 @@ fn a_mark_is_listed_while_the_issues_tab_is_closed_and_a_row_opens_its_issue(
     app.show(MainView::ProgressBoard);
     assert!(app.drawn("pickups"));
     assert!(!app.drawn("pickup-0"));
-    // No agent is started for them yet, which the list says.
-    assert!(app.drawn("pickups-not-started"));
+    // The list says what becomes of them.
+    assert!(app.drawn("pickups-bots"));
 
     place.mark(&repository, 2, &[Mark::Plan]);
     place.mark(&repository, 3, &[Mark::Plan]);

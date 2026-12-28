@@ -8,8 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use benterm_github::{
-    ClosedReason, Github, GithubError, IssueRef, IssueState, PullRequest, PullRequestState,
-    Repository,
+    Checks, ChecksSummary, ClosedReason, Github, GithubError, IssueRef, IssueState, PullRequest,
+    PullRequestState, Repository,
 };
 use tempfile::TempDir;
 
@@ -222,6 +222,7 @@ EOF\n\
             state: PullRequestState::Merged,
             head_ref_name: "issue-10".to_owned(),
             url: "https://github.com/octo/demo/pull/42".to_owned(),
+            checks: Checks::default(),
         }]
     );
 
@@ -448,75 +449,102 @@ exit 1
 
 #[test]
 fn unresponsive_gh_times_out_and_reaps_children() {
-    let dir = TempDir::new().unwrap();
-    let pid_file = dir.path().join("gh.pids");
-    let script = format!(
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n\
-         sleep 30 &\n\
-         child=$!\n\
-         printf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
-         mv \"{tmp}\" \"{pid}\"\n\
-         wait \"$child\"\n",
-        tmp = format!("{}.tmp", pid_file.display()),
-        pid = pid_file.display(),
-    );
-    let (_gh_dir, mut github) = fake_gh(&script);
-    github.timeout = Duration::from_millis(300);
-    let repo = Repository::parse("octo/demo").unwrap();
+    // Under load the fake gh can miss the 300ms timeout before it records its
+    // pids, even in `gh auth status`. The whole process group is stopped by the
+    // time `fetch_epic` returns, so a missing pid file then means this attempt
+    // never got far enough to check the reaping, and the test tries again.
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("gh.pids");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n\
+             sleep 30 &\n\
+             child=$!\n\
+             printf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
+             mv \"{tmp}\" \"{pid}\"\n\
+             wait \"$child\"\n",
+            tmp = format!("{}.tmp", pid_file.display()),
+            pid = pid_file.display(),
+        );
+        let (_gh_dir, mut github) = fake_gh(&script);
+        github.timeout = Duration::from_millis(300);
+        let repo = Repository::parse("octo/demo").unwrap();
 
-    let start = Instant::now();
-    let error = github.fetch_epic(&repo, 1).unwrap_err();
-    let elapsed = start.elapsed();
+        let start = Instant::now();
+        let error = github.fetch_epic(&repo, 1).unwrap_err();
+        let elapsed = start.elapsed();
 
-    assert!(
-        matches!(error, GithubError::TimedOut(_)),
-        "expected TimedOut, got: {error:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "timeout took too long: {elapsed:?}"
-    );
-    #[cfg(unix)]
-    assert_all_pids_reaped(&pid_file);
+        assert!(
+            matches!(error, GithubError::TimedOut(_)),
+            "expected TimedOut, got: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout took too long: {elapsed:?}"
+        );
+        #[cfg(unix)]
+        if !pid_file.exists() {
+            continue;
+        }
+        #[cfg(unix)]
+        assert_all_pids_reaped(&pid_file);
+        return;
+    }
+    panic!("the fake gh did not record its pids before the timeout in {ATTEMPTS} attempts");
 }
 
 #[test]
 fn oversized_stdout_aborts_and_reaps_children() {
-    let dir = TempDir::new().unwrap();
-    let pid_file = dir.path().join("huge.pids");
-    let script = format!(
-        "#!/bin/sh\n\
-         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n\
-         yes \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" &\n\
-         child=$!\n\
-         printf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
-         mv \"{tmp}\" \"{pid}\"\n\
-         wait \"$child\"\n",
-        tmp = format!("{}.tmp", pid_file.display()),
-        pid = pid_file.display(),
-    );
-    let (_gh_dir, mut github) = fake_gh(&script);
-    github.output_limit = 4096;
-    github.timeout = Duration::from_secs(5);
-    let repo = Repository::parse("octo/demo").unwrap();
+    // `yes` passes the output limit before the shell can record its pids, and
+    // the whole process group is stopped by then. So the child waits for the
+    // pid file before it starts `yes`. A missing pid file after `fetch_epic`
+    // returns still means this attempt never got far enough to check the
+    // reaping, and the test tries again.
+    const ATTEMPTS: usize = 5;
+    for _ in 0..ATTEMPTS {
+        let dir = TempDir::new().unwrap();
+        let pid_file = dir.path().join("huge.pids");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n\
+             sh -c 'while [ ! -e \"$1\" ]; do sleep 0.01; done; \
+             exec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+             sh \"{pid}\" &\n\
+             child=$!\n\
+             printf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\"\n\
+             mv \"{tmp}\" \"{pid}\"\n\
+             wait \"$child\"\n",
+            tmp = format!("{}.tmp", pid_file.display()),
+            pid = pid_file.display(),
+        );
+        let (_gh_dir, mut github) = fake_gh(&script);
+        github.output_limit = 4096;
+        github.timeout = Duration::from_secs(5);
+        let repo = Repository::parse("octo/demo").unwrap();
 
-    let start = Instant::now();
-    let error = github.fetch_epic(&repo, 1).unwrap_err();
-    let elapsed = start.elapsed();
+        let start = Instant::now();
+        let error = github.fetch_epic(&repo, 1).unwrap_err();
+        let elapsed = start.elapsed();
 
-    assert!(
-        matches!(error, GithubError::OutputTooLarge(4096)),
-        "expected OutputTooLarge(4096), got: {error:?}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "output limit abort took too long: {elapsed:?}"
-    );
-    #[cfg(unix)]
-    if pid_file.exists() {
+        assert!(
+            matches!(error, GithubError::OutputTooLarge(4096)),
+            "expected OutputTooLarge(4096), got: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "output limit abort took too long: {elapsed:?}"
+        );
+        #[cfg(unix)]
+        if !pid_file.exists() {
+            continue;
+        }
+        #[cfg(unix)]
         assert_all_pids_reaped(&pid_file);
+        return;
     }
+    panic!("the fake gh did not record its pids before the output limit in {ATTEMPTS} attempts");
 }
 
 #[test]
@@ -803,4 +831,273 @@ exit 1
 
     let error = github.fetch_repository_issues(&repo).unwrap_err();
     assert_eq!(error, GithubError::RepositoryNotFound { repository: repo });
+}
+
+#[test]
+fn lists_the_branches_of_the_open_pull_requests_of_the_repository_itself() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("gh.log");
+    let (_gh, github) = fake_gh(&format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> {}
+printf '%s' '[{{"headRefName":"bot-work-1","isCrossRepository":false}},{{"headRefName":"fork","isCrossRepository":true}},{{"headRefName":"bot-work-2","isCrossRepository":false}}]'
+"#,
+        log.display()
+    ));
+    let repo = Repository::parse("octo/demo").unwrap();
+    let branches = github.open_pull_request_branches(&repo).unwrap();
+    assert_eq!(branches, ["bot-work-1", "bot-work-2"]);
+    let asked = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        asked.starts_with("pr list --repo octo/demo --state open"),
+        "{asked}"
+    );
+}
+
+/// A made-up `gh` that writes each of its calls to `calls.log` beside
+/// it, each argument ended by U+001F and each call by U+001E, as an
+/// argument may have lines, and answers a read of an
+/// issue with `issue.json`.
+fn logging_gh() -> (TempDir, Github, PathBuf) {
+    let (dir, github) = fake_gh(
+        r#"#!/bin/sh
+here=$(dirname "$0")/..
+{ for arg in "$@"; do printf '%s\037' "$arg"; done; printf '\036'; } >> "$here/calls.log"
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+cat "$here/issue.json"
+"#,
+    );
+    let log = dir.path().join("calls.log");
+    (dir, github, log)
+}
+
+/// Whether every call of `log` only read: `gh auth status`, or a query
+/// of `gh api graphql` that is no mutation and has no other method.
+fn assert_only_reads(log: &Path) {
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(!calls.is_empty());
+    for call in calls.split('\u{1e}').filter(|call| !call.is_empty()) {
+        let args: Vec<&str> = call
+            .strip_suffix('\u{1f}')
+            .unwrap()
+            .split('\u{1f}')
+            .collect();
+        match args.as_slice() {
+            ["auth", "status"] => {}
+            ["api", "graphql", rest @ ..] => {
+                assert!(
+                    !rest
+                        .iter()
+                        .any(|arg| *arg == "-X" || arg.starts_with("--method")),
+                    "{call}"
+                );
+                let query = rest
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("query="))
+                    .unwrap();
+                assert!(query.trim_start().starts_with("query"), "{query}");
+                assert!(!query.contains("mutation"), "{query}");
+            }
+            _ => panic!("gh was called otherwise than to read: {call}"),
+        }
+    }
+}
+
+#[test]
+fn reads_one_issue_with_its_body_and_its_closing_pull_requests_and_writes_nothing() {
+    let (dir, github, log) = logging_gh();
+    std::fs::write(
+        dir.path().join("issue.json"),
+        r#"{"data":{"repository":{"issue":{
+            "number": 12, "title": "Fix login", "state": "CLOSED", "stateReason": "COMPLETED",
+            "url": "https://github.com/octo/demo/issues/12", "body": "Steps\n1. open",
+            "closedByPullRequestsReferences": {"nodes": [
+                {"number": 40, "state": "MERGED", "isDraft": false, "headRefName": "fix",
+                 "url": "https://github.com/octo/demo/pull/40"}
+            ]}
+        }}}}"#,
+    )
+    .unwrap();
+    let repo = Repository::parse("octo/demo").unwrap();
+    let issue = github.fetch_issue(&repo, 12).unwrap();
+    assert_eq!(issue.number, 12);
+    assert_eq!(issue.title, "Fix login");
+    assert_eq!(issue.body, "Steps\n1. open");
+    assert_eq!(
+        issue.state,
+        IssueState::Closed(Some(ClosedReason::Completed))
+    );
+    assert_eq!(issue.url, "https://github.com/octo/demo/issues/12");
+    assert_eq!(
+        issue.closing_prs,
+        [PullRequest {
+            number: 40,
+            state: PullRequestState::Merged,
+            head_ref_name: "fix".to_owned(),
+            url: "https://github.com/octo/demo/pull/40".to_owned(),
+            checks: Checks::default(),
+        }]
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("owner=octo"), "{calls}");
+    assert!(calls.contains("name=demo"), "{calls}");
+    assert!(calls.contains("number=12"), "{calls}");
+    assert_only_reads(&log);
+}
+
+#[test]
+fn an_issue_that_is_not_there_is_said_to_be_not_found() {
+    let (dir, github, log) = logging_gh();
+    std::fs::write(
+        dir.path().join("issue.json"),
+        r#"{"data":{"repository":{"issue":null}},"errors":[{"type":"NOT_FOUND","message":"Could not resolve to an Issue with the number of 9."}]}"#,
+    )
+    .unwrap();
+    let repo = Repository::parse("octo/demo").unwrap();
+    assert_eq!(
+        github.fetch_issue(&repo, 9).unwrap_err(),
+        GithubError::IssueNotFound {
+            repository: repo,
+            number: 9,
+        }
+    );
+    assert_only_reads(&log);
+}
+
+/// The calls of `log`, each as its arguments.
+fn calls_of(log: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .split('\u{1e}')
+        .filter(|call| !call.is_empty())
+        .map(|call| {
+            call.strip_suffix('\u{1f}')
+                .unwrap()
+                .split('\u{1f}')
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_pull_request_of_a_task_comes_with_its_checks_in_the_one_read() {
+    let (dir, github, log) = logging_gh();
+    std::fs::write(
+        dir.path().join("issue.json"),
+        r#"{"number":12,"state":"OPEN","isDraft":false,"headRefName":"task",
+            "url":"https://github.com/octo/demo/pull/12","isCrossRepository":false,
+            "statusCheckRollup":[
+              {"__typename":"CheckRun","name":"lint\u001b[31m\u0007","status":"COMPLETED","conclusion":"FAILURE"},
+              {"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS"},
+              {"__typename":"CheckRun","name":"docs","status":"IN_PROGRESS","conclusion":""},
+              {"__typename":"StatusContext","context":"ci/build\r\n","state":"ERROR"}
+            ]}"#,
+    )
+    .unwrap();
+    let repo = Repository::parse("octo/demo").unwrap();
+    let pr = github
+        .task_pull_request(&repo, "task", "main", Some(12))
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.checks.failed, 2);
+    assert_eq!(pr.checks.passed, 1);
+    assert_eq!(pr.checks.pending, 1);
+    assert_eq!(pr.checks.summary(), ChecksSummary::Failing(2));
+    assert_eq!(pr.checks.failed_names, ["lint[31m", "ci/build"]);
+
+    let calls = calls_of(&log);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let call = &calls[0];
+    assert_eq!(&call[..2], ["pr", "view"]);
+    assert!(
+        call.iter().any(|arg| arg.contains("statusCheckRollup")),
+        "{call:?}"
+    );
+}
+
+#[test]
+fn a_pull_request_without_checks_has_no_summary() {
+    let (dir, github, log) = logging_gh();
+    std::fs::write(
+        dir.path().join("issue.json"),
+        r#"[{"number":4,"state":"OPEN","isDraft":false,"headRefName":"task",
+             "url":"https://github.com/octo/demo/pull/4","isCrossRepository":false,
+             "statusCheckRollup":[]}]"#,
+    )
+    .unwrap();
+    let repo = Repository::parse("octo/demo").unwrap();
+    let pr = github
+        .task_pull_request(&repo, "task", "main", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.checks, Checks::default());
+    assert_eq!(pr.checks.summary(), ChecksSummary::None);
+    let calls = calls_of(&log);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(&calls[0][..2], ["pr", "list"]);
+}
+
+#[test]
+fn checks_that_pass_or_run_are_summed_up_so() {
+    let passing = Checks {
+        passed: 3,
+        ..Checks::default()
+    };
+    assert_eq!(passing.summary(), ChecksSummary::Passing);
+    let running = Checks {
+        passed: 3,
+        pending: 1,
+        ..Checks::default()
+    };
+    assert_eq!(running.summary(), ChecksSummary::Pending);
+}
+
+#[test]
+fn the_closing_pull_requests_of_an_issue_come_with_their_checks_and_nothing_is_written() {
+    let (dir, github, log) = logging_gh();
+    std::fs::write(
+        dir.path().join("issue.json"),
+        r#"{"data":{"repository":{"issue":{
+            "number": 12, "title": "Fix login", "state": "OPEN", "stateReason": null,
+            "url": "https://github.com/octo/demo/issues/12", "body": "",
+            "closedByPullRequestsReferences": {"nodes": [
+                {"number": 40, "state": "OPEN", "isDraft": false, "headRefName": "fix",
+                 "url": "https://github.com/octo/demo/pull/40",
+                 "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                    "checkRunCountsByState": [
+                        {"state": "SUCCESS", "count": 5},
+                        {"state": "FAILURE", "count": 1},
+                        {"state": "QUEUED", "count": 1}
+                    ],
+                    "statusContextCountsByState": [{"state": "ERROR", "count": 1}],
+                    "nodes": [
+                        {"__typename": "CheckRun", "name": "unit\u001b]0;x\u0007", "status": "COMPLETED", "conclusion": "FAILURE"},
+                        {"__typename": "CheckRun", "name": "fmt", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "StatusContext", "context": "deploy", "state": "ERROR"}
+                    ]
+                 }}}}]}},
+                {"number": 41, "state": "CLOSED", "isDraft": false, "headRefName": "old",
+                 "url": "https://github.com/octo/demo/pull/41",
+                 "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}}
+            ]}
+        }}}}"#,
+    )
+    .unwrap();
+    let repo = Repository::parse("octo/demo").unwrap();
+    let issue = github.fetch_issue(&repo, 12).unwrap();
+    let checks = &issue.closing_prs[0].checks;
+    assert_eq!((checks.passed, checks.failed, checks.pending), (5, 2, 1));
+    assert_eq!(checks.failed_names, ["unit]0;x", "deploy"]);
+    assert_eq!(issue.closing_prs[1].checks, Checks::default());
+
+    let calls = calls_of(&log);
+    let reads: Vec<_> = calls.iter().filter(|call| call[0] != "auth").collect();
+    assert_eq!(reads.len(), 1, "{calls:?}");
+    let query = reads[0]
+        .iter()
+        .find_map(|arg| arg.strip_prefix("query="))
+        .unwrap();
+    assert!(query.contains("statusCheckRollup"), "{query}");
+    assert_only_reads(&log);
 }

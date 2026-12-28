@@ -1,5 +1,5 @@
 //! The menu a right click opens on a tab, a row of the workspaces, a row
-//! of the session list or a terminal pane.
+//! of the session list, or a terminal pane or its header.
 //!
 //! An item is an action that the menu bar, the keys and the command
 //! palette run too, and it shows the keys bound to that action, unless
@@ -23,9 +23,10 @@ use gpui::{
 };
 
 use crate::command_match::key_label;
+use crate::past_conversations::ForkConversation;
 use crate::session_list::CloseSession;
 use crate::sidebar::SidebarItem;
-use crate::terminal_view::hsla;
+use crate::terminal_view::{ToggleOutputFold, hsla};
 use crate::theme::MenuTheme;
 use crate::{
     BentermWindow, Close, CloseOtherTabs, CloseWorkspace, Copy, NewTab, NewWorkspace,
@@ -67,6 +68,8 @@ pub(crate) enum MenuTarget {
     /// The row of the agent whose terminal has this id.
     Session(PaneId),
     Pane(PaneId),
+    /// The card of the bot at this place of the list of the bots.
+    Bot(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,15 +318,43 @@ impl BentermWindow {
                     entry("Close", CloseSession, true),
                 ]
             }
+            MenuTarget::Bot(at) => {
+                let bot = self.bots().get(at)?;
+                crate::bot_commands::bot_menu(&bot.name, bot.stopped)
+                    .into_iter()
+                    .map(|(name, action)| MenuEntry {
+                        name,
+                        action,
+                        enabled: true,
+                        keys: false,
+                    })
+                    .collect()
+            }
             MenuTarget::Pane(pane) => {
-                let selection = self.terminal_with_id(pane, cx)?.read(cx).has_selection();
-                vec![
+                let view = self.terminal_with_id(pane, cx)?.read(cx);
+                let selection = view.has_selection();
+                let fork = Self::fork_of(view).is_some();
+                let mut items = vec![
                     entry("Split Right", SplitRight, true),
                     entry("Split Down", SplitDown, true),
                     entry("Close", Close, true),
                     entry("Copy", Copy, selection),
                     entry("Paste", Paste, true),
-                ]
+                ];
+                // Only where the shell marks its commands.
+                if let Some(folded) = view.menu_fold() {
+                    let name = if folded {
+                        "Unfold Output"
+                    } else {
+                        "Fold Output"
+                    };
+                    items.push(entry(name, ToggleOutputFold, true));
+                }
+                // Only where the agent's hooks named a conversation to fork.
+                if fork {
+                    items.push(entry("Fork Conversation", ForkConversation, true));
+                }
+                items
             }
         })
     }
@@ -425,6 +456,11 @@ impl BentermWindow {
             return;
         };
         self.close_context_menu(window, cx);
+        if let MenuTarget::Bot(_) = target {
+            self.run_bot_command(action.as_ref(), window, cx);
+            cx.notify();
+            return;
+        }
         let action = action.as_any();
         match target {
             MenuTarget::Tab(workspace, tab) => {
@@ -463,6 +499,8 @@ impl BentermWindow {
                     self.ask_to_close_session(pane, window, cx);
                 }
             }
+            // Run above, as they are.
+            MenuTarget::Bot(_) => {}
             MenuTarget::Pane(pane) => {
                 let Some(place) = self.locate(pane.get(), cx) else {
                     return;
@@ -480,11 +518,20 @@ impl BentermWindow {
                     place
                         .grid
                         .update(cx, |grid, cx| grid.close_pane(pane, window, cx));
+                } else if action.is::<ForkConversation>() {
+                    let fork = self
+                        .terminal_with_id(pane, cx)
+                        .and_then(|view| Self::fork_of(view.read(cx)));
+                    if let Some((conversation, folder)) = fork {
+                        self.fork_conversation(conversation, folder, window, cx);
+                    }
                 } else if let Some(view) = self.terminal_with_id(pane, cx) {
                     if action.is::<Copy>() {
                         view.update(cx, |view, cx| view.copy_or_leave(window, cx));
                     } else if action.is::<Paste>() {
                         view.update(cx, |view, cx| view.paste(cx));
+                    } else if action.is::<ToggleOutputFold>() {
+                        view.update(cx, |view, cx| view.toggle_fold_at_menu_line(cx));
                     }
                 }
             }

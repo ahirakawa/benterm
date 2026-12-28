@@ -116,7 +116,8 @@ impl PickupIssue {
 }
 
 /// How far Benterm goes with an issue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PickupMode {
     PlanOnly,
     WithApproval,

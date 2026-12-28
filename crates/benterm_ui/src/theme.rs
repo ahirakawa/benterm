@@ -3,7 +3,8 @@
 //! Views read these values from a [`Theme`] and never hard-code them. A
 //! theme is built from the user's config by [`Theme::from_config`].
 
-use benterm_config::{Config, Rgba};
+use benterm_config::{CardColors, ClipboardWrite, Config, Rgba, Shape};
+use benterm_core::clipboard::ClipboardPolicy;
 use benterm_core::{Color, ReportedColors, Rgb};
 use benterm_layout::WorkspaceColor;
 
@@ -79,9 +80,18 @@ pub struct Theme {
     pub board: BoardTheme,
     pub diff: DiffTheme,
     pub search: SearchTheme,
+    /// The corners, gaps and lines of the parts made from the mock of
+    /// 2026-12-26. What was drawn before keeps its own.
+    pub shape: Shape,
+    /// The cards of those parts.
+    pub card: CardTheme,
     /// Not a look, but read by the terminals from the same config and
     /// applied in the same way when the file is saved.
     pub keys: KeyOptions,
+    /// Not a look either: whether a program may write to the clipboard.
+    pub clipboard_write: ClipboardPolicy,
+    /// Whether the images programs send are shown.
+    pub images: bool,
 }
 
 impl Default for Theme {
@@ -146,9 +156,17 @@ impl Theme {
             board: BoardTheme::from_config(config),
             diff: DiffTheme::from_config(config),
             search: SearchTheme::from_config(config),
+            shape: Shape::default(),
+            card: CardTheme::from_config(config),
             keys: KeyOptions {
                 option_as_meta: settings.option_as_meta,
             },
+            clipboard_write: match settings.clipboard_write {
+                ClipboardWrite::Ask => ClipboardPolicy::Ask,
+                ClipboardWrite::Allow => ClipboardPolicy::Allow,
+                ClipboardWrite::Deny => ClipboardPolicy::Deny,
+            },
+            images: settings.images,
         }
     }
 }
@@ -165,6 +183,41 @@ fn background_alpha(color: Rgba, blurred: bool) -> f32 {
         f32::from(color.a) / 255.
     } else {
         1.
+    }
+}
+
+/// The face and border of a card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CardTheme {
+    pub face: Rgb,
+    pub border: Rgb,
+    /// Behind the picture of a bot.
+    pub disc: Rgb,
+    pub disc_border: Rgb,
+    /// How solid the border of the disc is: on a dark theme it is a
+    /// thin light line over the card.
+    pub disc_border_alpha: f32,
+    /// The record of a workspace on the rack.
+    pub record: Rgb,
+    pub record_rim: Rgb,
+    pub groove: Rgb,
+    pub groove_alpha: f32,
+}
+
+impl CardTheme {
+    fn from_config(config: &Config) -> Self {
+        let c = CardColors::from_palette(&config.palette);
+        Self {
+            face: rgb(c.face),
+            border: rgb(c.border),
+            disc: rgb(c.disc),
+            disc_border: rgb(c.disc_border),
+            disc_border_alpha: f32::from(c.disc_border.a) / 255.,
+            record: rgb(c.record),
+            record_rim: rgb(c.record_rim),
+            groove: rgb(c.groove),
+            groove_alpha: f32::from(c.groove.a) / 255.,
+        }
     }
 }
 
@@ -308,6 +361,8 @@ pub struct TabTheme {
     pub separator: Rgb,
     /// The mark of a tab with a pane that needs the user.
     pub attention: Rgb,
+    /// The progress of a tab whose program told an error (OSC 9;4).
+    pub error: Rgb,
     /// The background of the + button for a new tab under the mouse.
     pub button_hover_background: Rgb,
     pub font_family: String,
@@ -329,6 +384,7 @@ impl TabTheme {
             program_colors: ProgramColors::from_config(config),
             separator: rgb(c.separator),
             attention: rgb(c.attention),
+            error: rgb(config.colors.status.error),
             // The config has no tab color for it, so it takes the palette
             // color the sidebar's buttons take by default.
             button_hover_background: rgb(config.palette.elevated),

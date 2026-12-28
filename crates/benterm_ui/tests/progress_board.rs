@@ -104,6 +104,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }
@@ -177,9 +178,11 @@ fn the_views_are_switched_from_the_right_end_of_the_one_bar(cx: &mut TestAppCont
     assert!(benterm.drawn("progress-board"));
     let after = switches.map(|switch| benterm.cx.debug_bounds(switch).unwrap());
     assert_eq!(after, before);
-    // The board starts under that one bar.
+    // The board starts under that one bar and the shelf of the sessions.
     let board = benterm.cx.debug_bounds("progress-board").unwrap();
-    assert_eq!(board.top(), bar.bottom());
+    let shelf = benterm.cx.debug_bounds("crew-shelf").unwrap();
+    assert_eq!(shelf.top(), bar.bottom());
+    assert_eq!(board.top(), shelf.bottom());
 }
 
 #[gpui::test]

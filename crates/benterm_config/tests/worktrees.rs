@@ -68,3 +68,27 @@ fn bad_values_keep_the_default_and_are_reported() {
         ]
     );
 }
+
+#[test]
+fn worktrees_are_not_cleaned_up_by_themselves_unless_turned_on() {
+    let settings = Config::default().worktrees;
+    assert!(!settings.clean_up);
+    assert_eq!(settings.clean_up_after_minutes, 60);
+
+    let loaded = parse("[worktrees]\nclean_up = true\nclean_up_after_minutes = 15\n").unwrap();
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(loaded.config.worktrees.clean_up);
+    assert_eq!(loaded.config.worktrees.clean_up_after_minutes, 15);
+}
+
+#[test]
+fn a_bad_cleanup_setting_keeps_the_default_and_is_reported() {
+    let loaded = parse("[worktrees]\nclean_up = \"yes\"\nclean_up_after_minutes = 0\n").unwrap();
+    assert_eq!(loaded.config.worktrees, WorktreeSettings::default());
+    let mut keys: Vec<String> = loaded.warnings.into_iter().map(|w| w.key).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["worktrees.clean_up", "worktrees.clean_up_after_minutes"]
+    );
+}

@@ -9,12 +9,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use benterm_github::{Epic, Github, IssueState, PullRequestState, Repository, RepositoryIssues};
+use benterm_github::{
+    ChecksSummary, Epic, Github, IssueState, PullRequestState, Repository, RepositoryIssues,
+};
 use benterm_layout::WorkspaceId;
 use benterm_task::{
     Git, InGit, IssueOrigin, IssueSource, LOCAL_ISSUES_DIRECTORY, LOCAL_ISSUES_FILE, LocalIssue,
-    LocalIssueChange, LocalIssueState, LocalIssuesChanged, LocalIssuesError, Mark, MarkStore,
-    MarkedIssue, NewLocalIssue, Task as BentermTask, TaskError,
+    LocalIssueChange, LocalIssuePriority, LocalIssueState, LocalIssues, LocalIssuesChanged,
+    LocalIssuesError, Mark, MarkStore, MarkedIssue, NewLocalIssue, Task as BentermTask, TaskError,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -30,7 +32,7 @@ use crate::issue_graph::{
     IssueAction, IssueGraphLayout, IssueGraphModel, IssueGraphScope, IssueGroup, IssueNode,
     IssueNodeStatus, IssueReadError, NavDirection, build_model, build_repository_model,
     epic_progress, epics, issue_note, layout_graph, list_rows, move_selection, next_action,
-    parse_epic_number, read_error_guidance,
+    next_ready, parse_epic_number, rank_local_issues, read_error_guidance,
 };
 use crate::local_issue_form::{IssueDraft, IssueFormEvent, IssueFormKind, LocalIssueForm};
 use crate::local_issue_marks::{
@@ -48,6 +50,15 @@ use crate::theme::{BoardTheme, CommandPaletteTheme, MenuTheme};
 use crate::tooltip::Tooltip;
 use crate::work_state::WorkState;
 
+mod all_local;
+mod github_links;
+
+pub(crate) use all_local::arrange_together;
+
+use all_local::AllLocal;
+pub(crate) use all_local::IssueTaskStates;
+use github_links::OpenLinkPrompt;
+
 actions!(
     issues,
     [
@@ -59,6 +70,9 @@ actions!(
         OpenLocalEpic,
         /// Opens all issues of the local issues file of the focused repository.
         OpenLocalIssues,
+        /// Opens the local issues of the repositories of `[auto_issues]`
+        /// and of the open workspaces, together.
+        OpenAllLocalIssues,
         /// Opens the form for a new Epic of the local issues file, with
         /// the local issues of the focused repository on the Issues tab.
         NewLocalEpic,
@@ -69,6 +83,10 @@ actions!(
         NewChildOnGraph,
         EditLocalIssue,
         ToggleLocalIssueState,
+        /// Give the selected local issue a priority.
+        SetIssuePriorityHigh,
+        SetIssuePriorityNormal,
+        SetIssuePriorityLow,
         /// Moves the keyboard to the marks of the selected local issue.
         FocusIssueMarks,
         SelectLeftNode,
@@ -147,6 +165,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("a", NewChildOnGraph, context),
         KeyBinding::new("e", EditLocalIssue, context),
         KeyBinding::new("c", ToggleLocalIssueState, context),
+        KeyBinding::new("1", SetIssuePriorityHigh, context),
+        KeyBinding::new("2", SetIssuePriorityNormal, context),
+        KeyBinding::new("3", SetIssuePriorityLow, context),
         KeyBinding::new("m", FocusIssueMarks, context),
     ]);
 }
@@ -182,6 +203,12 @@ pub trait EpicReader: Send + Sync {
     /// The issue `number` as the local file had it when it was last
     /// read or changed. Nothing for an issue of GitHub.
     fn local_issue(&self, _repository: &Repository, _number: u64) -> Option<LocalIssue> {
+        None
+    }
+
+    /// The local issues of the repository as the file had them when it
+    /// was last read or changed. Nothing for the issues of GitHub.
+    fn local_issues(&self, _repository: &Repository) -> Option<LocalIssues> {
         None
     }
 
@@ -245,6 +272,10 @@ pub enum IssueGraphEvent {
     OpenFile(PathBuf),
     ShowTask(WorkspaceId, bool),
     NewTask(crate::task_form::TaskFormValues),
+    /// Asks to hand the failed checks of the pull request with this
+    /// number in this repository to the agent of the task the workspace
+    /// shows.
+    HandFailures(WorkspaceId, Repository, u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,12 +293,14 @@ enum DetailAction {
     OpenFile(PathBuf),
     OpenUrl(String),
     ShowTask(WorkspaceId, bool),
+    HandFailures(WorkspaceId, Repository, u64),
     NewTask(u64),
     /// The rest change the local issues file.
     NewEpic,
     AddChild(u64),
     Edit(u64),
     SetState(u64, LocalIssueState),
+    SetPriority(u64, Option<LocalIssuePriority>),
     ClearParent(u64),
     RemoveBlocker {
         number: u64,
@@ -280,6 +313,11 @@ enum DetailAction {
     /// Asks to confirm the marks an issue had before it changed.
     MarkAgain(u64),
     ClearMarks(u64),
+    /// Opens the field that links a local issue to an issue of GitHub.
+    LinkGithub(u64),
+    UnlinkGithub(u64),
+    /// Makes a local issue of the issue of GitHub.
+    MakeLocal(u64),
 }
 
 /// The form for a local issue, while it is open over the graph.
@@ -331,6 +369,13 @@ pub enum EpicTarget {
     RepositoryAll {
         repository: Repository,
     },
+    /// The local issues of the repositories of the folders `listed` in
+    /// `[auto_issues]` and of the directories of the open `workspaces`,
+    /// together.
+    LocalRepositories {
+        listed: Vec<PathBuf>,
+        workspaces: Vec<PathBuf>,
+    },
 }
 
 impl EpicTarget {
@@ -343,14 +388,45 @@ impl EpicTarget {
             Self::Directory { directory, .. } | Self::RepositoryDirectory { directory } => {
                 Some(directory)
             }
-            Self::Repository { .. } | Self::RepositoryAll { .. } => None,
+            Self::Repository { .. }
+            | Self::RepositoryAll { .. }
+            | Self::LocalRepositories { .. } => None,
         }
     }
 }
 
-enum LoadedIssues {
+pub(crate) enum LoadedIssues {
     Epic(Epic),
     Repository(RepositoryIssues),
+}
+
+/// The model of `loaded`, with what the tasks say of its issues: the
+/// states of their agents, and `has_task` of each issue an open task
+/// of a workspace is for. `reader` is the one that read `loaded`.
+pub(crate) fn issue_model(
+    reader: &dyn EpicReader,
+    loaded: &LoadedIssues,
+    agent_states: &BTreeMap<u64, IssueAgentState>,
+    has_task: impl Fn(u64) -> bool,
+) -> IssueGraphModel {
+    let mut model = match loaded {
+        LoadedIssues::Epic(epic) => build_model(epic, agent_states),
+        LoadedIssues::Repository(repo_issues) => build_repository_model(repo_issues, agent_states),
+    };
+    let repository = model.repository.clone();
+    rank_local_issues(&mut model, |number| reader.local_issue(&repository, number));
+    for node in &mut model.nodes {
+        if matches!(
+            node.status,
+            IssueNodeStatus::Ready | IssueNodeStatus::NotReady
+        ) && has_task(node.number)
+        {
+            model.summary.uncount(node.status);
+            node.status = IssueNodeStatus::NoAgent;
+            model.summary.no_agent += 1;
+        }
+    }
+    model
 }
 
 fn now_ms() -> u64 {
@@ -437,6 +513,23 @@ pub struct IssueGraphView {
     tasks: Vec<BentermTask>,
     /// Why a change to the local issues was not made.
     notice: Option<String>,
+    /// The local issues of several repositories, while they are shown
+    /// together. The fields above are then of the repository of the
+    /// selected row.
+    all: Option<AllLocal>,
+    /// Reads the issues of GitHub that local issues are linked to.
+    linked_reader: Arc<dyn crate::github_links::LinkedIssueReader>,
+    /// What is known of each linked issue.
+    links: BTreeMap<benterm_task::GithubLink, crate::github_links::LinkRead>,
+    /// The repository on GitHub of each repository of local issues, by
+    /// its top directory: none for one without.
+    own_repositories: BTreeMap<PathBuf, Option<String>>,
+    link_prompt: Option<OpenLinkPrompt>,
+    /// What was made, which is no error.
+    told: Option<String>,
+    _links_read: Vec<Task<()>>,
+    _links_poll: Option<Task<()>>,
+    _made_local: Option<Task<()>>,
     focus: FocusHandle,
     _poll: Option<Task<()>>,
     _fetch: Option<Task<()>>,
@@ -484,6 +577,15 @@ impl IssueGraphView {
             marks_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             tasks: Vec::new(),
             notice: None,
+            all: None,
+            linked_reader: Arc::new(Github::default()),
+            links: BTreeMap::new(),
+            own_repositories: BTreeMap::new(),
+            link_prompt: None,
+            told: None,
+            _links_read: Vec::new(),
+            _links_poll: None,
+            _made_local: None,
             focus: cx.focus_handle(),
             _poll: None,
             _fetch: None,
@@ -746,6 +848,7 @@ impl IssueGraphView {
                 match saved {
                     Ok(marked) => {
                         this.marked = Ok(marked);
+                        this.keep_in_all();
                         // A read that began before would put the old marks back.
                         this._fetch = None;
                         this.loading = false;
@@ -773,6 +876,12 @@ impl IssueGraphView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !child && self.all.is_some() {
+            self.notice = Some(
+                "Epic を作るには、Open Local Issues で1つのリポジトリを開いてください。".to_owned(),
+            );
+            return cx.notify();
+        }
         if !child {
             return self.open_issue_form(IssueFormKind::NewEpic, window, cx);
         }
@@ -820,6 +929,9 @@ impl IssueGraphView {
                     description: issue.description,
                     parent: issue.parent,
                     blocked_by: issue.blocked_by,
+                    priority: issue.priority,
+                    github: issue.github,
+                    bot: issue.bot,
                 }
             }
         };
@@ -866,6 +978,9 @@ impl IssueGraphView {
             | EpicTarget::RepositoryDirectory { directory } => directory.clone(),
             EpicTarget::Repository { repository, .. }
             | EpicTarget::RepositoryAll { repository } => PathBuf::from(&repository.name),
+            EpicTarget::LocalRepositories { .. } => {
+                local_root(self.resolved_repo.as_ref()?)?.to_path_buf()
+            }
         };
         Some(DraftOf {
             kind,
@@ -919,6 +1034,9 @@ impl IssueGraphView {
                     EpicTarget::Repository { repository, .. }
                     | EpicTarget::RepositoryAll { repository },
                 ) => repository,
+                (None, EpicTarget::LocalRepositories { .. }) => {
+                    return Err(LocalIssuesError::Refused("no issue is selected".to_owned()).into());
+                }
             };
             let changed = reader.change_local_issues(&repository, change)?;
             Ok::<_, IssueReadError>((repository, changed))
@@ -959,6 +1077,14 @@ impl IssueGraphView {
         cx: &mut Context<Self>,
     ) {
         let LocalIssuesChanged { issues, number } = changed;
+        // Together with others, the change is of the repository of the
+        // row that was selected then.
+        if self.all.is_some()
+            && self.resolved_repo.as_ref() != Some(&repository)
+            && let Some(root) = local_root(&repository).map(Path::to_path_buf)
+        {
+            self.focus_repository(&root);
+        }
         // A read that began before the change would put the old issues back.
         self._fetch = None;
         self.loading = false;
@@ -1009,6 +1135,7 @@ impl IssueGraphView {
         if created && self.layout().spot(number).is_some() {
             self.selected = Some(number);
         }
+        self.read_links(false, cx);
         if self.close_form(Some(window), cx) {
             window.focus(&self.focus, cx);
         }
@@ -1059,6 +1186,24 @@ impl IssueGraphView {
         self.change(LocalIssueChange::SetState { number, state }, window, cx);
     }
 
+    fn set_selected_priority(
+        &mut self,
+        priority: LocalIssuePriority,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(issue) = self.selected.and_then(|number| self.local_issue(number)) else {
+            return;
+        };
+        let number = issue.number;
+        let priority = Some(priority);
+        self.change(
+            LocalIssueChange::SetPriority { number, priority },
+            window,
+            cx,
+        );
+    }
+
     /// Starts or stops reading and 60-second polling as the tab is shown or hidden.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         if shown == self.shown {
@@ -1070,8 +1215,10 @@ impl IssueGraphView {
             if self.target.is_some() {
                 self.fetch_now(cx);
                 self.start_polling(cx);
+                self.start_link_polling(cx);
             }
         } else {
+            self.stop_link_polling();
             self._poll = None;
             self._fetch = None;
             self._match_tasks = None;
@@ -1095,10 +1242,14 @@ impl IssueGraphView {
     /// Points the view at a new target (Epic or repository). Fetches immediately if currently shown.
     pub fn open_target(&mut self, target: EpicTarget, cx: &mut Context<Self>) {
         self.close_form(None, cx);
+        self.all = matches!(target, EpicTarget::LocalRepositories { .. })
+            .then(|| AllLocal::new(self.form_theme.clone(), cx));
         self.target = Some(target);
         self.mark_form = None;
+        self.link_prompt = None;
         self.marked = Ok(Vec::new());
         self.notice = None;
+        self.told = None;
         self.resolved_repo = None;
         self._match_tasks = None;
         self.matching_repositories.clear();
@@ -1116,6 +1267,7 @@ impl IssueGraphView {
         if self.shown {
             self.fetch_now(cx);
             self.start_polling(cx);
+            self.start_link_polling(cx);
         }
         cx.notify();
     }
@@ -1264,26 +1416,25 @@ impl IssueGraphView {
             .unwrap_or_default()
     }
 
+    /// The model of `loaded`, with what the tasks say of its issues.
+    fn model_of(
+        &self,
+        loaded: &LoadedIssues,
+        agent_states: &BTreeMap<u64, IssueAgentState>,
+        task_details: &BTreeMap<u64, IssueTaskDetails>,
+    ) -> IssueGraphModel {
+        issue_model(&*self.reader, loaded, agent_states, |number| {
+            task_details.contains_key(&number)
+        })
+    }
+
     fn rebuild_model(&mut self) {
-        self.model = self.loaded.as_ref().map(|loaded| match loaded {
-            LoadedIssues::Epic(epic) => build_model(epic, &self.agent_states),
-            LoadedIssues::Repository(repo_issues) => {
-                build_repository_model(repo_issues, &self.agent_states)
-            }
-        });
-        if let Some(model) = &mut self.model {
-            for node in &mut model.nodes {
-                if matches!(
-                    node.status,
-                    IssueNodeStatus::Ready | IssueNodeStatus::NotReady
-                ) && self.task_details.contains_key(&node.number)
-                {
-                    model.summary.uncount(node.status);
-                    node.status = IssueNodeStatus::NoAgent;
-                    model.summary.no_agent += 1;
-                }
-            }
-        }
+        let model = self
+            .loaded
+            .as_ref()
+            .map(|loaded| self.model_of(loaded, &self.agent_states, &self.task_details));
+        self.model = model;
+        self.keep_in_all();
         let filter_there = self
             .epic_filter
             .is_some_and(|epic| self.model.as_ref().is_some_and(|m| m.node(epic).is_some()));
@@ -1336,6 +1487,12 @@ impl IssueGraphView {
         }));
     }
 
+    /// Reads the issues again at once, as a file of them was changed from
+    /// outside the tab, if the tab is shown.
+    pub(crate) fn issues_changed(&mut self, cx: &mut Context<Self>) {
+        self.poll_tick(cx);
+    }
+
     fn poll_tick(&mut self, cx: &mut Context<Self>) {
         if self.shown && self.target.is_some() {
             self.fetch_now(cx);
@@ -1346,6 +1503,9 @@ impl IssueGraphView {
         let Some(target) = self.target.clone() else {
             return;
         };
+        if let EpicTarget::LocalRepositories { listed, workspaces } = target {
+            return self.fetch_together(listed, workspaces, cx);
+        }
         let reader = self.reader.clone();
         let mark_store = self.mark_store.clone();
         let cached_repo = self.resolved_repo.clone();
@@ -1384,6 +1544,7 @@ impl IssueGraphView {
                     let issues = reader.fetch_repository_issues(&repo)?;
                     (repo, LoadedIssues::Repository(issues))
                 }
+                EpicTarget::LocalRepositories { .. } => unreachable!("read together"),
             };
             let marked = match local_root(&repo) {
                 Some(root) => mark_store.local_issues(root),
@@ -1409,6 +1570,7 @@ impl IssueGraphView {
                         this.last_fetched_ms = Some(now_ms());
                         this.rebuild_model();
                         this.select_wanted();
+                        this.read_links(false, cx);
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -1422,6 +1584,9 @@ impl IssueGraphView {
     fn refresh_matching_task_repositories(&mut self, cx: &mut Context<Self>) {
         if !self.shown || self.target.is_none() {
             return;
+        }
+        if self.all.is_some() {
+            return self.refresh_matching_together(cx);
         }
         let Some(repo) = self.resolved_repo.clone() else {
             return;
@@ -1450,7 +1615,7 @@ impl IssueGraphView {
     }
 
     fn navigate(&mut self, direction: NavDirection, cx: &mut Context<Self>) {
-        if self.list {
+        if self.list || self.all.is_some() {
             match direction {
                 NavDirection::Up => self.navigate_rows(false, cx),
                 NavDirection::Down => self.navigate_rows(true, cx),
@@ -1773,7 +1938,15 @@ impl IssueGraphView {
     }
 
     fn task_values(&self, number: u64) -> Option<crate::task_form::TaskFormValues> {
-        let model = self.model.as_ref()?;
+        self.task_values_in(self.model.as_ref()?, number)
+    }
+
+    /// The values of the form of a task for the issue `number` of `model`.
+    fn task_values_in(
+        &self,
+        model: &IssueGraphModel,
+        number: u64,
+    ) -> Option<crate::task_form::TaskFormValues> {
         let node = model.node(number)?;
         if !matches!(
             node.status,
@@ -1797,6 +1970,7 @@ impl IssueGraphView {
             EpicTarget::Repository { .. } | EpicTarget::RepositoryAll { .. } => {
                 self.matching_repositories.first()?
             }
+            EpicTarget::LocalRepositories { .. } => local_root(&model.repository)?,
         };
         let source = if local {
             IssueSource::Local
@@ -1814,32 +1988,38 @@ impl IssueGraphView {
             },
             branch: benterm_task::default_issue_branch(source, number),
             role: None,
+            layout: None,
             issue: Some(IssueOrigin { source, number }),
-            work: self
-                .reader
-                .issue_work(&model.repository, number, &node.title, &node.url),
+            work: match self.closes_in(model, number) {
+                Some((description, closes)) => crate::local_issues::local_issue_work(
+                    number,
+                    &node.title,
+                    description.as_deref(),
+                    Some(&closes),
+                ),
+                None => self
+                    .reader
+                    .issue_work(&model.repository, number, &node.title, &node.url),
+            },
         })
     }
 
-    /// The ready issue with the least number. An issue with sub-issues is
-    /// no piece of work of its own, so it is left out.
+    /// The description of the local issue `number` of `model`, and what
+    /// its pull request writes to close the issue of GitHub it is linked
+    /// to, when it is linked to one.
+    fn closes_in(&self, model: &IssueGraphModel, number: u64) -> Option<(Option<String>, String)> {
+        let root = local_root(&model.repository)?;
+        let issue = self.reader.local_issue(&model.repository, number)?;
+        let closes = self.closes_of(root, &issue)?;
+        Some((issue.description, closes))
+    }
+
+    /// The ready issue to give an agent: the first of the Ready heading
+    /// for local issues, and the one of the least number on GitHub.
     fn next_issue_to_assign(&self) -> Option<u64> {
-        let issues = match self.loaded.as_ref()? {
-            LoadedIssues::Epic(epic) => epic.sub_issues.as_slice(),
-            LoadedIssues::Repository(repo_issues) => repo_issues.issues.as_slice(),
-        };
-        issues
-            .iter()
-            .filter(|issue| !issue.has_sub_issues)
-            .filter(|issue| {
-                issue
-                    .blocked_by
-                    .iter()
-                    .all(|blocker| matches!(blocker.state, IssueState::Closed(_)))
-            })
-            .filter(|issue| self.task_values(issue.number).is_some())
-            .map(|issue| issue.number)
-            .min()
+        next_ready(self.model.as_ref()?, |number| {
+            self.task_values(number).is_some()
+        })
     }
 
     /// The buttons over the graph when `floating`, or at the top of the
@@ -1871,6 +2051,9 @@ impl IssueGraphView {
                 .child(label)
         };
 
+        // Together with others, the issue to give away and the
+        // repository of a new Epic are not one.
+        let together = self.all.is_some();
         let next = self.next_issue_to_assign();
         let label = "Ready の Issue を1件、エージェントに渡す";
         let assign = match next {
@@ -1909,8 +2092,8 @@ impl IssueGraphView {
             .gap(px(6.))
             .flex_wrap()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(assign)
-            .when(self.can_edit(), |el| {
+            .when(!together, |el| el.child(assign))
+            .when(self.can_edit() && !together, |el| {
                 el.child(self.detail_button(
                     "issue-graph-new-epic".into(),
                     "Epic を作る".into(),
@@ -1974,13 +2157,17 @@ impl IssueGraphView {
 
     fn statusbar(&self) -> impl IntoElement + use<> {
         let theme = &self.theme;
-        let counted = self.model.as_ref().map(|model| {
-            IssueGroup::ALL
+        let models: Vec<&IssueGraphModel> = match &self.all {
+            Some(all) => all.models().collect(),
+            None => self.model.iter().collect(),
+        };
+        let counted = (!models.is_empty() || self.all.is_some()).then(|| {
+            IssueGroup::LOCAL
                 .into_iter()
                 .map(|group| {
-                    let count = model
-                        .nodes
+                    let count = models
                         .iter()
+                        .flat_map(|model| &model.nodes)
                         .filter(|node| node.group() == Some(group))
                         .count();
                     (group, count)
@@ -1989,6 +2176,21 @@ impl IssueGraphView {
                 .collect::<Vec<_>>()
         });
         let left_text = match &self.model {
+            _ if self.all.is_some() => {
+                let counts = counted
+                    .iter()
+                    .flatten()
+                    .map(|(group, count)| format!(" · {} {count}", group.label()))
+                    .collect::<String>();
+                let issues: usize = models
+                    .iter()
+                    .map(|model| model.summary.total_children)
+                    .sum();
+                format!(
+                    "ローカルの Issue — リポジトリ {} · Issue {issues}{counts}",
+                    models.len()
+                )
+            }
             Some(model) => {
                 let s = model.summary;
                 let counts = counted
@@ -2307,6 +2509,9 @@ impl IssueGraphView {
             DetailAction::ShowTask(workspace, diff) => {
                 cx.emit(IssueGraphEvent::ShowTask(*workspace, *diff))
             }
+            DetailAction::HandFailures(workspace, repository, number) => cx.emit(
+                IssueGraphEvent::HandFailures(*workspace, repository.clone(), *number),
+            ),
             DetailAction::NewEpic => self.open_issue_form(IssueFormKind::NewEpic, window, cx),
             DetailAction::AddChild(parent) => {
                 self.open_issue_form(IssueFormKind::NewChild(*parent), window, cx)
@@ -2318,6 +2523,14 @@ impl IssueGraphView {
                 LocalIssueChange::SetState {
                     number: *number,
                     state: *state,
+                },
+                window,
+                cx,
+            ),
+            DetailAction::SetPriority(number, priority) => self.change(
+                LocalIssueChange::SetPriority {
+                    number: *number,
+                    priority: *priority,
                 },
                 window,
                 cx,
@@ -2346,6 +2559,16 @@ impl IssueGraphView {
                 }
             }
             DetailAction::ClearMarks(number) => self.clear_marks(*number, window, cx),
+            DetailAction::LinkGithub(number) => self.open_link_prompt(*number, window, cx),
+            DetailAction::UnlinkGithub(number) => self.change(
+                LocalIssueChange::SetGithub {
+                    number: *number,
+                    github: None,
+                },
+                window,
+                cx,
+            ),
+            DetailAction::MakeLocal(number) => self.make_local(*number, cx),
         }
     }
 
@@ -2368,6 +2591,51 @@ impl IssueGraphView {
                     .flex_none()
                     .child(self.detail_button(id, "外す".into(), action, cx)),
             )
+    }
+
+    /// The priority of a local issue, with a button for each and one to
+    /// take it away; the one in use is marked.
+    fn priority_controls(&self, issue: &LocalIssue, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = &self.theme;
+        let number = issue.number;
+        let choices = LocalIssuePriority::ALL
+            .map(|priority| (Some(priority), priority.label()))
+            .into_iter()
+            .chain([(None, "なし")]);
+        let mut buttons = div().flex().flex_wrap().gap(px(4.));
+        for (priority, label) in choices {
+            let name = priority.map_or("none", LocalIssuePriority::label);
+            let on = issue.priority == priority;
+            let button = self
+                .detail_button(
+                    format!("issue-priority-{name}"),
+                    if on {
+                        format!("✓ {label}")
+                    } else {
+                        label.to_owned()
+                    },
+                    DetailAction::SetPriority(number, priority),
+                    cx,
+                )
+                .when(on, |button| {
+                    button
+                        .bg(hsla(theme.range_active_background))
+                        .font_weight(FontWeight::SEMIBOLD)
+                });
+            buttons = buttons.child(
+                div()
+                    .when(on, |el| {
+                        el.debug_selector(move || format!("issue-priority-{name}:current"))
+                    })
+                    .child(button),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child("優先度")
+            .child(buttons)
     }
 
     /// The buttons that change the selected local issue.
@@ -2615,8 +2883,21 @@ impl IssueGraphView {
         // What the file says of a local issue, and nothing for GitHub.
         let local = self.local_issue(node.number);
         // In the order: the next step, the description, the children, the
-        // dependencies, the parent, the marks and the buttons to change it.
+        // dependencies, the parent, the marks and the buttons to change it,
+        // and the issue of GitHub it is linked to.
         let mut content = div().flex().flex_col().gap(px(8.));
+        // Together with others, which repository it is of.
+        if self.all.is_some()
+            && let Some(root) = local_root(&model.repository)
+        {
+            let name = crate::sidebar_rows::repository_name(root);
+            let selector = format!("issue-graph-detail-repository:{name}");
+            content = content.child(
+                div()
+                    .debug_selector(move || selector.clone())
+                    .child(format!("リポジトリ {name}")),
+            );
+        }
         let (done, all) = epic_progress(model, node.number);
         if all > 0 {
             content = content.child(
@@ -2677,25 +2958,52 @@ impl IssueGraphView {
                     cx,
                 ));
             }
-            content = content.children(node.closing_prs.iter().map(|pr| {
-                let (state, color) = match pr.state {
-                    PullRequestState::Draft => ("draft", theme.idle),
-                    PullRequestState::Open => ("open", theme.working),
-                    PullRequestState::Merged => ("merged", theme.done),
-                    PullRequestState::Closed => ("closed", theme.error),
-                };
-                let selector = format!("issue-graph-pr-{}-{state}", pr.number);
-                div()
-                    .debug_selector(move || selector.clone())
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(format!("PR #{}", pr.number))
-                    .child(crate::design::pill(state, color, theme.font_size, false))
-            }));
+            content = content.children(
+                node.closing_prs
+                    .iter()
+                    .map(|pr| pull_request_row(pr, "issue-graph-pr", theme)),
+            );
+            // The failed checks go to the agent of the issue's task.
+            let task = self
+                .task_details
+                .get(&node.number)
+                .filter(|task| task.agents.iter().any(|status| status.agent.is_some()));
+            if let Some(task) = task {
+                let failing = node.closing_prs.iter().filter(|pr| {
+                    matches!(pr.checks.summary(), ChecksSummary::Failing(_))
+                        && pr.state != PullRequestState::Merged
+                });
+                for pr in failing {
+                    let Some(repository) = pull_request_repository(&pr.url) else {
+                        continue;
+                    };
+                    content = content.child(div().flex().child(self.detail_button(
+                        format!("issue-graph-hand-failures-{}", pr.number),
+                        crate::kanban::HAND_FAILURES.into(),
+                        DetailAction::HandFailures(task.workspace, repository, pr.number),
+                        cx,
+                    )));
+                }
+            }
         }
         if let Some(issue) = &local {
-            content = content.children(self.description(issue));
+            content = content.children(issue.bot.clone().map(|bot| {
+                let selector = format!("issue-graph-detail-bot:{bot}");
+                div()
+                    .debug_selector(move || selector.clone())
+                    .child(format!("Bot「{bot}」が書いた Issue です。"))
+            }));
+            content = content
+                .child(self.priority_controls(issue, cx))
+                .children(self.description(issue));
+        }
+        if self.github_link_of(node.number).is_some() {
+            content = content.child(div().flex().child(self.detail_button(
+                "issue-graph-make-local".into(),
+                "ローカルの Issue にする".into(),
+                DetailAction::MakeLocal(node.number),
+                cx,
+            )));
         }
         {
             let children: Vec<&IssueNode> = model
@@ -2836,6 +3144,8 @@ impl IssueGraphView {
                     .child(self.local_controls(issue, cx))
                     .child(self.mark_controls(issue, cx))
             };
+            // The issue of GitHub it is linked to is looked at less.
+            content = content.child(self.github_section(issue, cx));
         }
         let note = issue_note(model, node).map(|note| {
             div()
@@ -2957,6 +3267,17 @@ impl IssueGraphView {
                             .child("まだ Issue がありません"),
                     )
                     .child(div().text_color(hsla(theme.label_text)).child(text))
+                    .children(crate::hints::hint_line(
+                        benterm_layout::Hint::Issues,
+                        issues_hint(cx),
+                        &crate::hints::HintColors {
+                            text: theme.label_text,
+                            muted: theme.axis_text,
+                            border: theme.border,
+                            font_size: theme.font_size,
+                        },
+                        cx,
+                    ))
                     .when(self.can_edit(), |el| {
                         el.child(div().mt(px(6.)).flex().child(self.detail_button(
                             "issue-graph-first-epic".into(),
@@ -2971,6 +3292,10 @@ impl IssueGraphView {
 
     /// The list or the graph, with the switch between them.
     fn main_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        // The graph is of one repository alone.
+        if self.all.is_some() {
+            return self.list_together(cx);
+        }
         if let Some(panel) = self.state_panel(cx) {
             return panel;
         }
@@ -3038,6 +3363,9 @@ impl IssueGraphView {
     /// The issues under the five headings, and above them what is done
     /// to all of them.
     fn list_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.all.is_some() {
+            return self.list_together(cx);
+        }
         let theme = &self.theme;
         let Some(model) = self.model.as_ref() else {
             return div().into_any_element();
@@ -3079,7 +3407,7 @@ impl IssueGraphView {
                 );
             }
             for node in numbers.iter().filter_map(|&number| model.node(number)) {
-                section = section.child(self.row(model, node, cx));
+                section = section.child(self.row(model, node, None, cx));
             }
             list = list.child(section);
         }
@@ -3162,21 +3490,54 @@ impl IssueGraphView {
 
     /// The row of an issue: its title, its Epic, what is going on and the
     /// one thing to do next.
-    fn row(&self, model: &IssueGraphModel, node: &IssueNode, cx: &mut Context<Self>) -> AnyElement {
+    /// `of` is the main checkout of the repository of the issue, when
+    /// the issues of several are shown together.
+    fn row(
+        &self,
+        model: &IssueGraphModel,
+        node: &IssueNode,
+        of: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.theme;
         let number = node.number;
         let color = hsla(node.status.color(theme));
-        let selected = self.selected == Some(number);
+        let current = self.resolved_repo.as_ref().and_then(local_root);
+        let selected = self.selected == Some(number) && (of.is_none() || current == of);
         let note = issue_note(model, node).unwrap_or_default();
         let mark = node
             .status
             .work()
             .map(|state| crate::icons::state(state, color, STATE_MARK));
+        let name = of.map(crate::sidebar_rows::repository_name);
+        // The selectors of a row of several repositories say which.
+        let key = match &name {
+            Some(name) => format!("{name}#{number}"),
+            None => number.to_string(),
+        };
+        let task_details = match of {
+            Some(root) => self.task_details_together(root),
+            None => &self.task_details,
+        };
+        let root = of.map(Path::to_path_buf);
         let action = self
-            .row_action(number)
-            .map(|(label, action)| self.row_button(number, label, action, cx));
+            .row_action_in(model, task_details, number)
+            .map(|(label, action)| {
+                let of = root.clone().map(|root| (root, number));
+                self.row_button(&key, of, label, action, cx)
+            });
+        let repository = name.map(|name| {
+            let selector = format!("issue-row-repository-{key}:{name}");
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .max_w(px(160.))
+                .truncate()
+                .text_color(hsla(theme.title_text))
+                .child(name)
+        });
         let epic = node.epic_title.clone().map(|epic| {
-            let selector = format!("issue-row-epic-{number}:{epic}");
+            let selector = format!("issue-row-epic-{key}:{epic}");
             div()
                 .debug_selector(move || selector.clone())
                 .flex_none()
@@ -3184,10 +3545,42 @@ impl IssueGraphView {
                 .truncate()
                 .child(one_line(&epic))
         });
-        let note_selector = format!("issue-row-note-{number}:{note}");
+        let note_selector = format!("issue-row-note-{key}:{note}");
+        let priority = node.local.and_then(|local| local.priority).map(|priority| {
+            let label = priority.label();
+            let selector = format!("issue-row-priority-{key}:{label}");
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .text_size(px(crate::theme::small_text(theme.font_size)))
+                .text_color(hsla(theme.label_text))
+                .child(label)
+        });
+        let github_closed = local_root(&model.repository)
+            .is_some_and(|root| self.link_closed(root, number))
+            .then(|| {
+                let selector = format!("issue-row-github-closed-{key}");
+                div()
+                    .debug_selector(move || selector.clone())
+                    .flex_none()
+                    .text_size(px(crate::theme::small_text(theme.font_size)))
+                    .text_color(hsla(theme.label_text))
+                    .child("GitHub で Closed")
+            });
+        let make_local = self.github_link_of(number).map(|_| {
+            self.row_button(
+                &format!("make-local-{key}"),
+                None,
+                "ローカルの Issue にする".to_owned(),
+                DetailAction::MakeLocal(number),
+                cx,
+            )
+        });
+        let row_selector = format!("issue-row-{key}");
+        let with_repository = repository.is_some();
         div()
-            .id(ElementId::Name(format!("issue-row-{number}").into()))
-            .debug_selector(move || format!("issue-row-{number}"))
+            .id(ElementId::Name(row_selector.clone().into()))
+            .debug_selector(move || row_selector.clone())
             .flex()
             .items_center()
             .gap(px(10.))
@@ -3244,6 +3637,8 @@ impl IssueGraphView {
                             .gap(px(6.))
                             .text_size(px(crate::theme::small_text(theme.font_size)))
                             .text_color(hsla(theme.label_text))
+                            .children(repository)
+                            .when(with_repository, |el| el.child("·"))
                             .children(epic)
                             .when(node.epic_title.is_some(), |el| el.child("·"))
                             .child(
@@ -3255,12 +3650,18 @@ impl IssueGraphView {
                             ),
                     ),
             )
+            .children(github_closed)
+            .children(priority)
             .children(mark)
             .children(action)
+            .children(make_local)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
+                    if let Some(root) = &root {
+                        this.focus_repository(root);
+                    }
                     this.selected = Some(number);
                     this.detail_open = this.narrow;
                     cx.notify();
@@ -3271,17 +3672,22 @@ impl IssueGraphView {
 
     /// The button of a row. It is not on the way of Tab, which goes from
     /// the list to the details; Enter presses the one of the chosen row.
+    /// `of` is the main checkout of the repository of the row and its
+    /// number, which the button selects first, when several are shown
+    /// together.
     fn row_button(
         &self,
-        number: u64,
+        key: &str,
+        of: Option<(PathBuf, u64)>,
         label: String,
         action: DetailAction,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = &self.theme;
+        let selector = format!("issue-row-action-{key}");
         div()
-            .id(ElementId::Name(format!("issue-row-action-{number}").into()))
-            .debug_selector(move || format!("issue-row-action-{number}"))
+            .id(ElementId::Name(selector.clone().into()))
+            .debug_selector(move || selector.clone())
             .flex_none()
             .px(px(8.))
             .py(px(3.))
@@ -3294,25 +3700,39 @@ impl IssueGraphView {
             .cursor_pointer()
             .hover(|el| el.border_color(hsla(theme.selected_border)))
             .child(label)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.activate_detail(&action, window, cx)),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some((root, number)) = &of {
+                    this.focus_repository(root);
+                    this.selected = Some(*number);
+                }
+                this.activate_detail(&action, window, cx)
+            }))
     }
 
     /// What the button of the row of `number` says and does.
     fn row_action(&self, number: u64) -> Option<(String, DetailAction)> {
-        let model = self.model.as_ref()?;
+        self.row_action_in(self.model.as_ref()?, &self.task_details, number)
+    }
+
+    /// What the button of the row of the issue `number` of `model` says
+    /// and does, with `task_details` the tasks of its issues.
+    fn row_action_in(
+        &self,
+        model: &IssueGraphModel,
+        task_details: &BTreeMap<u64, IssueTaskDetails>,
+        number: u64,
+    ) -> Option<(String, DetailAction)> {
         let node = model.node(number)?;
         match next_action(model, node)? {
             IssueAction::ShowTerminal => {
-                let task = self.task_details.get(&number)?;
+                let task = task_details.get(&number)?;
                 Some((
                     "ターミナルに移る".to_owned(),
                     DetailAction::ShowTask(task.workspace, false),
                 ))
             }
             IssueAction::NewTask => {
-                self.task_values(number)?;
+                self.task_values_in(model, number)?;
                 Some((
                     "エージェントに渡す".to_owned(),
                     DetailAction::NewTask(number),
@@ -3338,6 +3758,9 @@ impl IssueGraphView {
     }
 
     fn navigate_rows(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.all.is_some() {
+            return self.navigate_together(down, cx);
+        }
         let rows = self.row_order();
         let at = self
             .selected
@@ -3601,6 +4024,45 @@ impl Render for IssueGraphView {
                         .child(form.view.clone()),
                 )
         });
+        // So is the field that links a local issue to one of GitHub.
+        let link_prompt = self.link_prompt.as_ref().map(|open| {
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .child(crate::design::modal_scrim(theme.background))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(PROMPT_TOP))
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(open.view.clone()),
+                )
+        });
+        let told = self
+            .told
+            .clone()
+            .filter(|_| self.notice.is_none())
+            .map(|told| {
+                div()
+                    .id("issue-graph-told")
+                    .debug_selector(|| "issue-graph-told".into())
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .max_w(px(520.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(crate::theme::RADIUS_CONTROL))
+                    .bg(hsla(theme.panel))
+                    .border_1()
+                    .border_color(hsla(theme.border))
+                    .text_color(hsla(theme.title_text))
+                    .child(told)
+            });
         let notice = self.notice.clone().map(|notice| {
             div()
                 .id("issue-graph-notice")
@@ -3675,6 +4137,15 @@ impl Render for IssueGraphView {
                     this.open_issue_form(IssueFormKind::Edit(number), window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &SetIssuePriorityHigh, window, cx| {
+                this.set_selected_priority(LocalIssuePriority::High, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetIssuePriorityNormal, window, cx| {
+                this.set_selected_priority(LocalIssuePriority::Normal, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetIssuePriorityLow, window, cx| {
+                this.set_selected_priority(LocalIssuePriority::Low, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleLocalIssueState, window, cx| {
                 this.toggle_selected_state(window, cx)
             }))
@@ -3715,6 +4186,19 @@ impl Render for IssueGraphView {
                 .children(details)
             }))
             .child(self.statusbar());
+        // The search takes letters, which are keys of the graph, so it is
+        // beside the graph and not in it.
+        let graph = match self.filter_bar(cx) {
+            Some(bar) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(hsla(theme.background))
+                .child(bar)
+                .child(div().flex_1().min_h_0().child(graph))
+                .into_any_element(),
+            None => graph.into_any_element(),
+        };
         div()
             .relative()
             .size_full()
@@ -3722,8 +4206,10 @@ impl Render for IssueGraphView {
             .text_size(px(theme.font_size))
             .child(graph)
             .children(notice)
+            .children(told)
             .children(form)
             .children(mark_form)
+            .children(link_prompt)
     }
 }
 
@@ -3870,6 +4356,71 @@ fn node_color(node: &IssueNode, theme: &BoardTheme) -> benterm_core::Rgb {
     }
 }
 
+/// The repository of the pull request at `url`, as
+/// `https://github.com/owner/name/pull/1`.
+fn pull_request_repository(url: &str) -> Option<Repository> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let (Some(owner), Some(name), Some("pull")) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    Repository::parse(&format!("{owner}/{name}")).ok()
+}
+
+/// A pull request that closes an issue, as its details show it: its
+/// number, its state, how its checks came out, and under them the names
+/// of the failed ones. `prefix` begins the selectors of the row.
+fn pull_request_row(
+    pr: &benterm_github::PullRequest,
+    prefix: &str,
+    theme: &BoardTheme,
+) -> gpui::Div {
+    let (state, color) = match pr.state {
+        PullRequestState::Draft => ("draft", theme.idle),
+        PullRequestState::Open => ("open", theme.working),
+        PullRequestState::Merged => ("merged", theme.done),
+        PullRequestState::Closed => ("closed", theme.error),
+    };
+    let checks_color = match pr.checks.summary() {
+        ChecksSummary::None | ChecksSummary::Passing => theme.done,
+        ChecksSummary::Pending => theme.working,
+        ChecksSummary::Failing(_) => theme.error,
+    };
+    let selector = format!("{prefix}-{}-{state}", pr.number);
+    let checks_selector = format!("{prefix}-{}-checks", pr.number);
+    let failed_selector = format!("{prefix}-{}-failed-checks", pr.number);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .debug_selector(move || selector.clone())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(format!("PR #{}", pr.number))
+                .child(crate::design::pill(state, color, theme.font_size, false))
+                .children(crate::kanban::checks_label(&pr.checks).map(|label| {
+                    let selector = format!("{checks_selector}:{label}");
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .child(crate::design::pill(
+                            label,
+                            checks_color,
+                            theme.font_size,
+                            false,
+                        ))
+                })),
+        )
+        .children(crate::kanban::failed_checks_line(&pr.checks).map(|line| {
+            div()
+                .debug_selector(move || failed_selector.clone())
+                .text_color(hsla(theme.error))
+                .child(line)
+        }))
+}
+
 pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .filter(|ch| !crate::agents::changes_direction(*ch))
@@ -3919,4 +4470,14 @@ pub(crate) fn prompt_overlay(prompt: &OpenEpicPrompt) -> impl IntoElement + use<
         .justify_center()
         .child(crate::browser::covers())
         .child(prompt.view.clone())
+}
+
+/// How to make an issue from what comes to mind, with the key of Capture
+/// Issue as it is bound.
+fn issues_hint(cx: &App) -> String {
+    let capture = crate::keymap::shortcut(&crate::issue_capture::CaptureIssue, cx).map_or_else(
+        || "パレットの Main View: Capture Issue".to_owned(),
+        |keys| format!("{keys} の Capture Issue"),
+    );
+    format!("思いついたことは、{capture} でその場で Issue にできます。")
 }

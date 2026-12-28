@@ -10,6 +10,10 @@
 #[allow(dead_code)]
 mod scenes;
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -53,6 +57,15 @@ fn write_frames(dir: &Path) {
 
 /// A window whose settings mark an agent after `after_seconds`.
 fn open(cx: &mut TestAppContext, after_seconds: u64) -> App {
+    open_with(cx, after_seconds, str::to_owned)
+}
+
+/// The window of before, whose sidebar has the Sessions part.
+fn open_old(cx: &mut TestAppContext, after_seconds: u64) -> App {
+    open_with(cx, after_seconds, old_look)
+}
+
+fn open_with(cx: &mut TestAppContext, after_seconds: u64, look: fn(&str) -> String) -> App {
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let dir = tempfile::Builder::new()
@@ -62,7 +75,10 @@ fn open(cx: &mut TestAppContext, after_seconds: u64) -> App {
     write_frames(dir.path());
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
-    let settings = parse(&format!("[stall]\nafter_seconds = {after_seconds}\n")).unwrap();
+    let settings = parse(&look(&format!(
+        "[stall]\nafter_seconds = {after_seconds}\n"
+    )))
+    .unwrap();
     assert_eq!(settings.warnings, vec![]);
     let window = cx
         .update(|cx| {
@@ -245,4 +261,26 @@ fn an_agent_at_work_is_not_marked_before_the_threshold(cx: &mut TestAppContext) 
     assert!(!listed.stalled);
     assert!(listed.changed_at_ms.is_some());
     assert!(!app.row_is_stalled(pane));
+}
+
+#[gpui::test]
+fn the_folded_heading_of_the_sessions_counts_the_agents_that_stalled(cx: &mut TestAppContext) {
+    let mut app = open_old(cx, 1);
+    app.spawn_stuck_claude("w1");
+    app.wait_until("the agent to work", |app| {
+        app.list()[0].state == AgentActivity::Working
+    });
+    app.window
+        .update(&mut app.cx, |root, _, cx| {
+            root.set_section_folded(benterm_layout::SidebarSection::Sessions, true, cx)
+        })
+        .unwrap();
+    assert!(app.drawn("section-count-sessions:1"));
+    assert!(!app.drawn("section-stalled-sessions:1"));
+
+    for _ in 0..6 {
+        app.pass(Duration::from_millis(250));
+    }
+    app.wait_until("the mark", |app| app.list()[0].stalled);
+    assert!(app.drawn("section-stalled-sessions:1"));
 }

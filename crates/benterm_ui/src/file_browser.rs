@@ -20,14 +20,15 @@ use futures::channel::oneshot;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, ParentElement, Render, ScrollHandle, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Subscription,
-    UniformListScrollHandle, Window, actions, div, px, relative, uniform_list,
+    IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, Render, RenderImage,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, StyledImage, Subscription, UniformListScrollHandle, Window, actions, div, img, px,
+    relative, uniform_list,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::BentermWindow;
-use crate::file_preview::{Content, PREVIEW_LIMIT, Preview, read_preview};
+use crate::file_preview::{Content, Failure, PREVIEW_LIMIT, Picture, Preview, read_preview};
 use crate::file_tree::{EntryKind, FileTree, FolderEntry, Row, read_folder};
 use crate::markdown::render_block;
 use crate::sidebar;
@@ -50,6 +51,10 @@ actions!(
         OpenFile,
         /// Gives the keyboard back to the focused pane.
         LeaveFileBrowser,
+        /// Shows the next page of the PDF shown.
+        NextPage,
+        /// Shows the page before of the PDF shown.
+        PreviousPage,
     ]
 );
 
@@ -80,6 +85,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", CloseFolder, context),
         KeyBinding::new("enter", OpenFile, context),
         KeyBinding::new("escape", LeaveFileBrowser, context),
+        KeyBinding::new("pagedown", NextPage, context),
+        KeyBinding::new("pageup", PreviousPage, context),
     ]);
 }
 
@@ -359,12 +366,99 @@ struct Watching {
     _task: gpui::Task<()>,
 }
 
+/// A preview read, with the lines of its text and the picture of its
+/// image or PDF page.
+type Shown = (Preview, Vec<SharedString>, Option<Arc<RenderImage>>);
+
+/// The picture of `content`, an image or a PDF page, as GPUI draws it.
+/// The pixels are moved out of `content`, so they are not kept twice.
+fn take_picture(content: &mut Content) -> Option<Arc<RenderImage>> {
+    let picture: &mut Picture = match content {
+        Content::Image(image) => &mut image.picture,
+        Content::Pdf { page, .. } => &mut page.picture,
+        _ => return None,
+    };
+    // GPUI takes BGRA.
+    let mut bgra = std::mem::take(&mut picture.rgba);
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(picture.width, picture.height, bgra)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+/// The picture of `opened`, made smaller to fit the panel if it is
+/// larger, above a line that says what it is.
+fn picture_body(opened: &Opened, info: String, sidebar: &crate::theme::SidebarTheme) -> AnyElement {
+    let picture = opened
+        .picture
+        .clone()
+        .map(|picture| img(picture).size_full().object_fit(ObjectFit::ScaleDown));
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .debug_selector(|| "file-preview-image".into())
+                .flex_1()
+                .min_h_0()
+                .p(px(14.))
+                .children(picture),
+        )
+        .child(
+            div()
+                .debug_selector(|| "file-preview-media-info".into())
+                .flex_none()
+                .px(px(14.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(hsla(sidebar.border))
+                .text_color(hsla(sidebar.item_secondary_text))
+                .child(info),
+        )
+        .into_any_element()
+}
+
+/// Why nothing is shown of an image or a PDF, in a line.
+fn why_not_shown(failure: &Failure) -> String {
+    match *failure {
+        Failure::FileTooLarge { size, limit } => format!(
+            "ファイルが {} あり、上限の {} を超えるので、表示しません。",
+            size_label(size),
+            size_label(limit)
+        ),
+        Failure::TooManyPixels {
+            width,
+            height,
+            limit,
+        } => format!(
+            "画像が {width} × {height} 画素あり、縦横 {limit} 画素の上限を超えるので、表示しません。"
+        ),
+        Failure::Broken { format } => format!(
+            "{} として読めませんでした。ファイルが壊れているかもしれません。",
+            format.name()
+        ),
+        Failure::Locked => "パスワードのかかった PDF なので、表示しません。".into(),
+        Failure::NoSuchPage { index, count } => format!(
+            "この PDF は {count} ページまでで、{} ページ目はありません。",
+            index + 1
+        ),
+        Failure::NotMedia => "画像でも PDF でもないので、表示しません。".into(),
+        Failure::Unsupported => "PDF を表示できるのは macOS だけです。".into(),
+    }
+}
+
 /// A file being shown.
 struct Opened {
     path: PathBuf,
     preview: Preview,
     /// The lines of a text file, with tabs as spaces, made once.
     lines: Vec<SharedString>,
+    /// The picture of an image or a PDF page, as GPUI draws it. Its pixels
+    /// are moved here out of the preview, which keeps only their size.
+    picture: Option<Arc<RenderImage>>,
 }
 
 /// A path requested to be revealed and opened once the tree has loaded
@@ -395,6 +489,8 @@ pub struct FileBrowser {
     preview_target: Option<PathBuf>,
     /// Monotonic counter for preview read requests.
     preview_request: u64,
+    /// Monotonic counter for requests to draw another page of a PDF.
+    page_request: u64,
     /// Monotonic counter for reveal metadata checks.
     reveal_request: u64,
     /// Path waiting for the root or ancestor folders to finish loading.
@@ -431,6 +527,7 @@ impl FileBrowser {
             folder_requests: HashMap::new(),
             preview_target: None,
             preview_request: 0,
+            page_request: 0,
             reveal_request: 0,
             pending_reveal: None,
             watching: None,
@@ -860,7 +957,8 @@ impl FileBrowser {
         let spawned = std::thread::Builder::new()
             .name("benterm-file-preview".into())
             .spawn(move || {
-                let preview = reader.read_preview(&read_path, PREVIEW_LIMIT);
+                let mut preview = reader.read_preview(&read_path, PREVIEW_LIMIT);
+                let picture = take_picture(&mut preview.content);
                 let lines = match &preview.content {
                     Content::Text(text) => text
                         .lines()
@@ -868,7 +966,7 @@ impl FileBrowser {
                         .collect(),
                     _ => Vec::new(),
                 };
-                let _ = sender.send((preview, lines));
+                let _ = sender.send((preview, lines, picture));
             });
         if let Err(error) = spawned {
             let preview = Preview {
@@ -879,29 +977,28 @@ impl FileBrowser {
                 size: 0,
                 truncated: false,
             };
-            self.apply_preview_result(root, generation, path, req_id, preview, Vec::new(), cx);
+            let shown = (preview, Vec::new(), None);
+            self.apply_preview_result(root, generation, path, req_id, shown, cx);
             return;
         }
         cx.spawn(async move |this, cx| {
-            let Ok((preview, lines)) = receiver.await else {
+            let Ok(shown) = receiver.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.apply_preview_result(root, generation, path, req_id, preview, lines, cx);
+                this.apply_preview_result(root, generation, path, req_id, shown, cx);
             });
         })
         .detach();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_preview_result(
         &mut self,
         root: PathBuf,
         generation: u64,
         path: PathBuf,
         req_id: u64,
-        preview: Preview,
-        lines: Vec<SharedString>,
+        (preview, lines, picture): Shown,
         cx: &mut Context<Self>,
     ) {
         if self.root_generation != generation
@@ -913,19 +1010,110 @@ impl FileBrowser {
         }
         self.text_scroll = UniformListScrollHandle::new();
         self.markdown_scroll = ScrollHandle::new();
-        self.opened = Some(Opened {
-            path,
-            preview,
-            lines,
-        });
+        self.replace_opened(
+            Some(Opened {
+                path,
+                preview,
+                lines,
+                picture,
+            }),
+            cx,
+        );
         cx.notify();
     }
 
     fn close_file(&mut self, cx: &mut Context<Self>) {
         self.preview_request += 1;
         self.preview_target = None;
-        self.opened = None;
+        self.replace_opened(None, cx);
         cx.notify();
+    }
+
+    /// Shows `opened` in place of the file shown, and lets the windows
+    /// forget the picture of the file shown before.
+    fn replace_opened(&mut self, opened: Option<Opened>, cx: &mut App) {
+        let old = std::mem::replace(&mut self.opened, opened);
+        if let Some(picture) = old.and_then(|old| old.picture) {
+            cx.drop_image(picture, None);
+        }
+    }
+
+    /// Draws the next page of the PDF shown, or the one before, off the
+    /// UI thread. The page shown stays until the other is drawn; nothing
+    /// happens past the first or the last page.
+    fn turn_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(Opened {
+            path,
+            preview:
+                Preview {
+                    content: Content::Pdf { page, document },
+                    ..
+                },
+            ..
+        }) = &self.opened
+        else {
+            return;
+        };
+        let index = if forward {
+            page.index + 1
+        } else {
+            match page.index.checked_sub(1) {
+                Some(index) => index,
+                None => return,
+            }
+        };
+        if index >= page.count {
+            return;
+        }
+        self.page_request += 1;
+        let request = self.page_request;
+        let path = path.clone();
+        let document = document.clone();
+        let (sender, receiver) = oneshot::channel();
+        let drawing = document.clone();
+        let spawned = std::thread::Builder::new()
+            .name("benterm-pdf-page".into())
+            .spawn(move || {
+                let mut content = match benterm_media::pdf_page(&drawing, index) {
+                    Ok(page) => Content::Pdf {
+                        page,
+                        document: drawing,
+                    },
+                    Err(failure) => Content::NotShown(failure),
+                };
+                let picture = take_picture(&mut content);
+                let _ = sender.send((content, picture));
+            });
+        if spawned.is_err() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok((content, picture)) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let current = this.opened.as_ref().filter(|opened| {
+                    opened.path == path
+                        && matches!(&opened.preview.content,
+                            Content::Pdf { document: shown, .. } if Arc::ptr_eq(shown, &document))
+                });
+                if this.page_request != request || current.is_none() {
+                    if let Some(picture) = picture {
+                        cx.drop_image(picture, None);
+                    }
+                    return;
+                }
+                let Some(opened) = &mut this.opened else {
+                    return;
+                };
+                opened.preview.content = content;
+                if let Some(old) = std::mem::replace(&mut opened.picture, picture) {
+                    cx.drop_image(old, None);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_selected_folder(&mut self, cx: &mut Context<Self>) {
@@ -1272,6 +1460,26 @@ impl FileBrowser {
                         .map(|block| render_block(block, sidebar, &mono)),
                 )
                 .into_any_element(),
+            Content::Image(image) => picture_body(
+                opened,
+                format!(
+                    "{} · {} × {}",
+                    image.format.name(),
+                    image.width,
+                    image.height
+                ),
+                sidebar,
+            ),
+            Content::Pdf { page, .. } => picture_body(
+                opened,
+                format!(
+                    "PDF · {} / {} ページ（Page Up と Page Down で前後のページに移ります）",
+                    page.index + 1,
+                    page.count
+                ),
+                sidebar,
+            ),
+            Content::NotShown(failure) => message("file-preview-not-shown", why_not_shown(failure)),
             Content::NotText => message(
                 "file-preview-not-text",
                 "テキストファイルではないので、中身は表示しません。".into(),
@@ -1356,6 +1564,8 @@ impl Render for FileBrowser {
             .on_action(
                 cx.listener(|_, _: &LeaveFileBrowser, _, cx| cx.emit(FileBrowserEvent::Leave)),
             )
+            .on_action(cx.listener(|this, _: &NextPage, _, cx| this.turn_page(true, cx)))
+            .on_action(cx.listener(|this, _: &PreviousPage, _, cx| this.turn_page(false, cx)))
             .size_full()
             .flex()
             .font_family(theme.font_family.clone())
@@ -1457,6 +1667,18 @@ impl BentermWindow {
                 self.focus_selected(window, cx);
             }
             cx.notify();
+        }
+    }
+
+    /// How wide the panel is in a window `viewport` wide: none while it
+    /// is not shown.
+    pub(crate) fn file_browser_width(&self, viewport: f32, cx: &App) -> f32 {
+        match &self.files {
+            None => 0.,
+            Some(open) if open.view.read(cx).opened.is_some() => {
+                (viewport * OPEN_SHARE).max(TREE_WIDTH)
+            }
+            Some(_) => TREE_WIDTH,
         }
     }
 

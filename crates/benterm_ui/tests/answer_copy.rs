@@ -181,7 +181,9 @@ impl App {
         terminal.update(&mut self.cx, |view, cx| view.report_hook(&event, cx));
     }
 
-    /// The middle of `col` on the `row`th row of the pane.
+    /// A point in the left half of `col` on the `row`th row of the pane.
+    /// A drag from the very middle may start on the right side of the
+    /// cell, which leaves the cell out, as the pane's place rounds.
     fn cell(&mut self, row: usize, col: usize) -> Point<Pixels> {
         self.pass_time();
         let grid = self
@@ -195,7 +197,7 @@ impl App {
         let padding = px(Theme::default().terminal.padding);
         pane.origin
             + point(
-                padding + cell.width * (col as f32 + 0.5),
+                padding + cell.width * (col as f32 + 0.25),
                 padding + cell.height * (row as f32 + 0.5),
             )
     }

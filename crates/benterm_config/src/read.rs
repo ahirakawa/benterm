@@ -34,6 +34,12 @@ pub enum Problem {
     InvalidRole(String),
     /// A repository of `[auto_issues]` is left out, for this reason.
     InvalidRepository { name: String, reason: String },
+    /// The layout is left out, for this reason.
+    InvalidLayout(String),
+    /// `tasks.layout` names a layout that is not there.
+    NoLayout(String),
+    /// `theme` names no built-in theme.
+    NoTheme(String),
 }
 
 impl fmt::Display for Warning {
@@ -55,6 +61,14 @@ impl fmt::Display for Warning {
             Problem::OutOfRange { min, max } => write!(f, "must be between {min} and {max}"),
             Problem::EmptyFontFamily => write!(f, "the font family is empty"),
             Problem::InvalidRole(reason) => write!(f, "the role is left out: {reason}"),
+            Problem::NoLayout(name) => {
+                write!(f, "there is no layout {name:?}; New Task opens without one")
+            }
+            Problem::NoTheme(name) => write!(
+                f,
+                "there is no built-in theme {name:?}; the colors stay as they were"
+            ),
+            Problem::InvalidLayout(reason) => write!(f, "the layout is left out: {reason}"),
             Problem::InvalidRepository { name, reason } => {
                 write!(f, "{name} is left out: {reason}")
             }
@@ -85,6 +99,35 @@ pub fn parse(text: &str) -> Result<Loaded, Warning> {
         config,
         warnings: reader.warnings,
     })
+}
+
+/// Like [`load`], but with the built-in theme `name` in both appearances:
+/// `theme` of `[ui]` set to it, and that of `[light]` and `[dark]` left
+/// out. The other colors of the text go over it as they would.
+pub fn parse_with_theme(text: &str, name: &str) -> Loaded {
+    let mut root: Table = toml::from_str(text).unwrap_or_default();
+    let ui = root
+        .entry("ui")
+        .or_insert_with(|| Value::Table(Table::new()));
+    if !ui.is_table() {
+        *ui = Value::Table(Table::new());
+    }
+    if let Value::Table(ui) = ui {
+        ui.insert("theme".into(), Value::String(name.to_owned()));
+    }
+    for key in ["light", "dark"] {
+        if let Some(Value::Table(set)) = root.get_mut(key) {
+            set.remove("theme");
+        }
+    }
+    let mut reader = Reader {
+        warnings: Vec::new(),
+    };
+    let config = Config::read(&mut reader, &root);
+    Loaded {
+        config,
+        warnings: reader.warnings,
+    }
 }
 
 /// Like [`parse`], but text that is not TOML gives the default config and a

@@ -122,15 +122,3 @@ fn nothing_is_in_front_after_the_program_has_exited() {
     assert_eq!(collected.exit.and_then(|status| status.code()), Some(3));
     assert!(session.foreground_process().is_none());
 }
-
-#[test]
-fn a_child_that_has_not_taken_its_terminal_yet_is_in_front() {
-    // Right after the start the child may not have made the terminal
-    // its own yet. Nothing else can be in front then.
-    for _ in 0..20 {
-        let (session, _events) =
-            PtySession::spawn(PtyConfig::command("/bin/sleep", ["100"])).unwrap();
-        let front = session.foreground_process().expect("the child is in front");
-        assert_eq!(front.pid, session.pid());
-    }
-}

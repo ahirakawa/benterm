@@ -4,6 +4,10 @@
 //! window is a real one and the programs are real; the agents behind the
 //! window are started over the real socket.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -49,9 +53,20 @@ fn open(cx: &mut TestAppContext) -> Benterm {
     open_running(BYTES, cx)
 }
 
+/// The window of before, whose sidebar has the rows of the Workspaces
+/// and Sessions parts that the menus are opened on.
+fn open_old(cx: &mut TestAppContext) -> Benterm {
+    let feed = ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap());
+    open_running_with(BYTES, feed, cx)
+}
+
 /// Opens a window as the app does, with a socket of its own, whose
 /// terminals run `script`.
 fn open_running(script: &str, cx: &mut TestAppContext) -> Benterm {
+    open_running_with(script, ConfigFeed::defaults(), cx)
+}
+
+fn open_running_with(script: &str, feed: ConfigFeed, cx: &mut TestAppContext) -> Benterm {
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let dir = tempfile::Builder::new()
@@ -61,7 +76,6 @@ fn open_running(script: &str, cx: &mut TestAppContext) -> Benterm {
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let pty = PtyConfig::command("/bin/sh", ["-c", script]);
-    let feed = ConfigFeed::defaults();
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
         .unwrap();
@@ -165,6 +179,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }
@@ -296,7 +311,9 @@ impl Benterm {
         self.click_at(at);
     }
 
-    /// The middle of `col` on the `row`th row of the pane `pane`.
+    /// A point in the left half of `col` on the `row`th row of the pane
+    /// `pane`. A drag from the very middle may start on the right side of
+    /// the cell, which leaves the cell out, as the pane's place rounds.
     fn cell(&mut self, pane: PaneId, row: usize, col: usize) -> Point<Pixels> {
         let bounds = self
             .pane_bounds()
@@ -313,7 +330,7 @@ impl Benterm {
         let padding = px(Theme::default().terminal.padding);
         bounds.origin
             + point(
-                padding + cell.width * (col as f32 + 0.5),
+                padding + cell.width * (col as f32 + 0.25),
                 padding + cell.height * (row as f32 + 0.5),
             )
     }
@@ -379,14 +396,14 @@ fn close_closes_the_tab_that_was_clicked_and_not_the_selected_one(cx: &mut TestA
 
 #[gpui::test]
 fn a_workspace_row_has_new_workspace_close_and_rename(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     benterm.right_click("workspace-0");
     assert_eq!(benterm.menu_names(), ["New Workspace", "Close", "Rename"]);
 }
 
 #[gpui::test]
 fn rename_starts_typing_the_name_of_the_row_that_was_clicked(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     benterm.cx.simulate_keystrokes("cmd-n");
     let workspaces = benterm.root(|root, _| root.workspaces());
     assert_eq!(
@@ -402,7 +419,7 @@ fn rename_starts_typing_the_name_of_the_row_that_was_clicked(cx: &mut TestAppCon
 
 #[gpui::test]
 fn an_agent_in_a_pane_has_go_to_pane_peek_and_close(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     benterm.work_in(pane);
     benterm.right_click("session-0");
@@ -411,7 +428,7 @@ fn an_agent_in_a_pane_has_go_to_pane_peek_and_close(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_agent_behind_the_window_is_peeked_at_and_closed_from_its_row(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     // An agent that has ended its turn closes without a question.
@@ -597,7 +614,7 @@ fn the_keys_of_close_other_tabs_keep_the_selected_tab(cx: &mut TestAppContext) {
 fn shift_f10_opens_the_menu_of_the_row_at_the_cursor_and_escape_goes_back_to_it(
     cx: &mut TestAppContext,
 ) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     benterm.work_in(pane);
 
@@ -625,7 +642,7 @@ fn shift_f10_opens_the_menu_of_the_row_at_the_cursor_and_escape_goes_back_to_it(
 /// the user says so.
 #[gpui::test]
 fn close_asks_before_it_ends_an_agent_at_work(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     benterm.work_in(w1);
@@ -689,7 +706,7 @@ fn the_keys_of_close_session_ask_before_they_end_an_agent_at_work(cx: &mut TestA
 /// yet, is in the middle of its work too: Close asks before it ends it.
 #[gpui::test]
 fn close_asks_before_it_ends_an_agent_that_waits_or_starts(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let starting = benterm.spawn_behind("w1", pane);
     assert_eq!(benterm.state_of(starting), Some(SessionState::Starting));
@@ -728,7 +745,7 @@ fn close_asks_before_it_ends_an_agent_that_waits_or_starts(cx: &mut TestAppConte
 /// An agent that has stopped is closed at once, without a question.
 #[gpui::test]
 fn close_ends_an_agent_that_has_stopped_without_asking(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     benterm.work_in(w1);

@@ -14,11 +14,14 @@ use gpui::{
 
 use crate::BentermWindow;
 use crate::command_match::{command_name, key_label, match_ranges, matches, split_category};
+use crate::layouts::OpenLayout;
 use crate::name_editor::{NameEditor, NameEditorEvent};
 use crate::roles::{LaunchRole, role_label};
 use crate::sidebar;
+use crate::tab_group::{MoveToTab, MoveToTabOfItsOwn};
 use crate::terminal_view::hsla;
 use crate::theme::CommandPaletteTheme;
+use crate::themes::TryTheme;
 
 actions!(
     command_palette,
@@ -40,6 +43,13 @@ const MAX_LIST_HEIGHT: f32 = 320.;
 
 /// The most commands listed first as run last.
 const RECENT_COMMANDS: usize = 5;
+
+/// The commands that lead to what the app can do, listed after the
+/// commands run last while nothing is typed.
+const GUIDES: &[&str] = &["Help: Show Keys", "Settings: Show Settings"];
+
+/// The heading of [`GUIDES`] in the list.
+const GUIDES_HEADING: &str = "Help";
 
 /// The names of the commands run from the palette, the last first, kept
 /// for every window while the app runs.
@@ -77,21 +87,42 @@ pub struct ShownCommand {
 }
 
 /// A command the palette can run.
-struct Command {
-    shown: ShownCommand,
-    action: Box<dyn Action>,
+pub(crate) struct Command {
+    pub(crate) shown: ShownCommand,
+    pub(crate) action: Box<dyn Action>,
 }
 
 /// The commands that the focused element can run, in order of name. The
 /// palette's own command is left out.
 fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
+    let mut commands = commands_here(window, cx);
+    commands.retain(|command| !command.action.as_any().is::<ToggleCommandPalette>());
+    commands
+}
+
+/// The commands that the focused element can run, with the keys that run
+/// them there, in order of name. The palette's own command is in it.
+pub(crate) fn commands_with_keys(window: &Window, cx: &App) -> Vec<ShownCommand> {
+    commands_here(window, cx)
+        .into_iter()
+        .map(|command| command.shown)
+        .collect()
+}
+
+fn commands_here(window: &Window, cx: &App) -> Vec<Command> {
     let focused = window.focused(cx);
     let mut commands: Vec<Command> = window
         .available_actions(cx)
         .into_iter()
         // A role is listed by its name, from the roles the window has.
         .filter(|action| {
-            !action.as_any().is::<ToggleCommandPalette>() && !action.as_any().is::<LaunchRole>()
+            !action.as_any().is::<LaunchRole>()
+                && !action.as_any().is::<OpenLayout>()
+                && !crate::bot_commands::is_bot_command(action.as_ref())
+                && !action.as_any().is::<TryTheme>()
+                // Listed with the tabs they go to, where a pane may move.
+                && !action.as_any().is::<MoveToTabOfItsOwn>()
+                && !action.as_any().is::<MoveToTab>()
         })
         .map(|action| {
             // The keys that run it where the keyboard is. GPUI's
@@ -139,6 +170,9 @@ pub struct CommandPalette {
     /// The indexes of the commands run last, the last first, which come
     /// first while nothing is typed.
     recent: Vec<usize>,
+    /// The indexes of the [`GUIDES`] that are not in `recent`, which come
+    /// next while nothing is typed.
+    guides: Vec<usize>,
     editor: Entity<NameEditor>,
     /// Counted in the shown commands. Typing goes back to the best match.
     selected: usize,
@@ -171,7 +205,7 @@ impl CommandPalette {
             }
             NameEditorEvent::Cancelled => cx.emit(CommandPaletteEvent::Dismissed),
         });
-        let recent = cx
+        let recent: Vec<usize> = cx
             .try_global::<RecentCommands>()
             .map(|recent| {
                 recent
@@ -185,9 +219,19 @@ impl CommandPalette {
                     .collect()
             })
             .unwrap_or_default();
+        let guides = GUIDES
+            .iter()
+            .filter_map(|name| {
+                commands
+                    .iter()
+                    .position(|command| command.shown.name == *name)
+            })
+            .filter(|index| !recent.contains(index))
+            .collect();
         Self {
             commands,
             recent,
+            guides,
             editor,
             selected: 0,
             query: String::new(),
@@ -198,12 +242,20 @@ impl CommandPalette {
     }
 
     /// The indexes of the commands that match what is typed, best first.
-    /// While nothing is typed, the commands run last come first.
+    /// While nothing is typed, the commands run last come first, then the
+    /// [`GUIDES`].
     fn shown_indexes(&self, cx: &App) -> Vec<usize> {
         let query = self.editor.read(cx).text();
         if query.trim().is_empty() {
-            let rest = (0..self.commands.len()).filter(|index| !self.recent.contains(index));
-            return self.recent.iter().copied().chain(rest).collect();
+            let rest = (0..self.commands.len())
+                .filter(|index| !self.recent.contains(index) && !self.guides.contains(index));
+            return self
+                .recent
+                .iter()
+                .chain(&self.guides)
+                .copied()
+                .chain(rest)
+                .collect();
         }
         let names: Vec<&str> = self
             .commands
@@ -387,9 +439,12 @@ impl Render for CommandPalette {
         let mut last_category: Option<String> = None;
         for (index, command) in shown.iter().enumerate() {
             let recent = grouped && index < self.recent.len();
+            let guide = grouped && !recent && index < self.recent.len() + self.guides.len();
             if grouped {
                 let category = if recent {
                     "Recent"
+                } else if guide {
+                    GUIDES_HEADING
                 } else {
                     split_category(&command.name).0.unwrap_or("General")
                 }
@@ -496,6 +551,14 @@ impl BentermWindow {
             return;
         }
         let mut commands = available_commands(window, cx);
+        let moves = self.tabs().read(cx).move_commands(window, cx);
+        commands.extend(moves.into_iter().map(|(name, action)| Command {
+            shown: ShownCommand {
+                name,
+                keys: String::new(),
+            },
+            action,
+        }));
         commands.extend(self.settings.roles().iter().map(|role| Command {
             shown: ShownCommand {
                 name: format!("Role: {}", role_label(role)),
@@ -503,6 +566,25 @@ impl BentermWindow {
             },
             action: Box::new(LaunchRole(role.name.clone())),
         }));
+        commands.extend(self.bot_palette_commands());
+        commands.extend(self.settings.layouts().into_iter().map(|layout| Command {
+            shown: ShownCommand {
+                name: format!("Layout: {}", layout.name),
+                keys: String::new(),
+            },
+            action: Box::new(OpenLayout(layout.name)),
+        }));
+        commands.extend(
+            benterm_config::builtin_themes()
+                .iter()
+                .map(|theme| Command {
+                    shown: ShownCommand {
+                        name: format!("Theme: {}", theme.name),
+                        keys: String::new(),
+                    },
+                    action: Box::new(TryTheme(theme.name.to_owned())),
+                }),
+        );
         commands.sort_by(|a, b| a.shown.name.cmp(&b.shown.name));
         let theme = self.settings.theme().command_palette.clone();
         let view = cx.new(|cx| CommandPalette::new(commands, theme, cx));

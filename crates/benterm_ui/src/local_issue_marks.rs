@@ -473,11 +473,12 @@ impl LocalIssueMarkForm {
                 )
             })
             .child(self.warning(
-                "mark-form-not-started",
-                "まだ自動では始まりません",
-                "いまの Benterm は、ラベルの付いた Issue を Progress の一覧に出すだけで、\
-                 エージェントを起動しません。始めるときは、Issues タブで\
-                 「エージェントに渡す」を押してください。"
+                "mark-form-bots",
+                "受け持つ Bot に渡します",
+                "Ready になると、このリポジトリを受け持つ Bot に渡します。plan では Bot が調べて\
+                 結果と直し方の案を判断待ちの一覧に残し、作業者は起動しません。implement では、\
+                 Bot の計画を判断待ちの一覧で承認してから作業者が起動します。\
+                 受け持つ Bot がないときは、Progress の一覧に出すだけです。"
                     .to_owned(),
             ))
             .when(!tasks.is_empty(), |el| {

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use benterm_github::{Github, PullRequestState};
+use benterm_github::{ChecksSummary, Github, PullRequestState};
 use benterm_task::{PullRequestLink, TaskStore};
 use gpui::prelude::FluentBuilder;
 
@@ -138,6 +138,19 @@ impl ProgressBoard {
         }));
     }
 
+    /// Takes the tasks whose worktree can be cleaned up.
+    pub(crate) fn set_cleanable(
+        &mut self,
+        cleanable: std::collections::BTreeSet<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if cleanable != self.cleanable {
+            self.cleanable = cleanable;
+            self.deal();
+            cx.notify();
+        }
+    }
+
     /// The cards again, from the tasks and the records the board has.
     /// A card in another column than before is marked as moved now.
     /// Returns whether a card changed.
@@ -151,17 +164,10 @@ impl ProgressBoard {
             .map(|task| {
                 let mut card = crate::kanban::card(task, &self.records, now);
                 if let Some(pr) = self.pull_requests.get(&task.id) {
-                    let status = match pr.state {
-                        PullRequestState::Draft => "draft",
-                        PullRequestState::Open => "open",
-                        PullRequestState::Closed => "closed",
-                        PullRequestState::Merged => {
-                            card.column = Column::Done;
-                            card.state = WorkState::Done;
-                            "merged"
-                        }
-                    };
-                    card.meta = format!("PR #{} {status} · {}", pr.number, card.meta);
+                    crate::kanban::with_pull_request(&mut card, pr);
+                }
+                if self.cleanable.contains(&task.id) {
+                    crate::kanban::as_cleanable(&mut card);
                 }
                 card
             })
@@ -262,7 +268,30 @@ impl ProgressBoard {
             "" => word.to_owned(),
             meta => format!("{word} · {meta}"),
         };
-        let word = (state != WorkState::Idle).then(|| (0..word.len(), state_color.into()));
+        let mut highlights: Vec<_> = (state != WorkState::Idle)
+            .then(|| (0..word.len(), state_color.into()))
+            .into_iter()
+            .collect();
+        // The words of the checks are in the color of how they came out.
+        let checks = match card.checks {
+            ChecksSummary::None => None,
+            ChecksSummary::Passing => Some(theme.done),
+            ChecksSummary::Pending => Some(theme.working),
+            ChecksSummary::Failing(_) => Some(theme.error),
+        };
+        if let Some(color) = checks
+            && let Some(label) = line
+                .find(" · 検査 ")
+                .map(|at| at + " · ".len())
+                .map(|start| {
+                    let end = line[start..]
+                        .find(" · ")
+                        .map_or(line.len(), |at| start + at);
+                    start..end
+                })
+        {
+            highlights.push((label, hsla(color).into()));
+        }
         let element = div()
             .id(ElementId::Name(format!("kanban-card-{}", card.task).into()))
             .debug_selector(move || selector)
@@ -329,8 +358,35 @@ impl ProgressBoard {
                     .overflow_hidden()
                     .text_size(px(crate::theme::small_text(theme.font_size)))
                     .text_color(hsla(theme.label_text))
-                    .child(StyledText::new(line).with_highlights(word)),
+                    .child(StyledText::new(line).with_highlights(highlights)),
             )
+            .when(crate::kanban::hands_failures(card), |card| {
+                card.child(
+                    div().flex().mt(px(6.)).child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("kanban-card-hand-failures-{task}").into(),
+                            ))
+                            .debug_selector(move || {
+                                format!("kanban-card-hand-failures-{}-{}", place.0, place.1)
+                            })
+                            .min_w_0()
+                            .px(px(6.))
+                            .rounded(px(crate::theme::RADIUS_CARD))
+                            .border_1()
+                            .border_color(hsla(theme.border))
+                            .cursor_pointer()
+                            .hover(|button| button.bg(hsla(theme.row_hover_background)))
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .text_color(hsla(theme.label_text))
+                            .child(crate::kanban::HAND_FAILURES)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(BoardEvent::HandFailures(task));
+                            })),
+                    ),
+                )
+            })
             .when(card.worktree_kept, |card| {
                 card.child(
                     div().flex().mt(px(6.)).child(
@@ -428,6 +484,7 @@ impl ProgressBoard {
             .as_deref()
             .map(crate::sidebar_rows::repository_name);
         let openable = !self.cards_to_open().is_empty();
+        let cleanable = self.cards.iter().filter(|card| card.cleanable).count();
         let columns: Vec<_> = Column::ALL
             .into_iter()
             .enumerate()
@@ -510,6 +567,29 @@ impl ProgressBoard {
                                         .child("選んだワークスペースのリポジトリ"),
                                 ),
                         )
+                        .when(cleanable > 0, |line| {
+                            line.child(
+                                div()
+                                    .id("kanban-clean-up")
+                                    .debug_selector(|| "kanban-clean-up".into())
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .rounded(px(crate::theme::RADIUS_CARD))
+                                    .border_1()
+                                    .border_color(hsla(theme.border))
+                                    .cursor_pointer()
+                                    .hover(|button| button.bg(hsla(theme.row_hover_background)))
+                                    .text_color(hsla(theme.label_text))
+                                    .child(format!(
+                                        "{} ({cleanable})",
+                                        crate::kanban::CLEAN_UP_WORKTREES
+                                    ))
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(BoardEvent::CleanUpWorktrees);
+                                    })),
+                            )
+                        })
                         .when(openable, |line| {
                             line.child(
                                 div()

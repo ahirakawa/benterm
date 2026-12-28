@@ -306,3 +306,41 @@ fn the_start_of_a_prompt_alone_drops_the_working_row(cx: &mut TestAppContext) {
     benterm.type_line("");
     benterm.wait_until("the row to go", |benterm| benterm.states().is_empty());
 }
+
+/// What the notifications in the corner of the window say, by their
+/// titles.
+fn toast_titles(benterm: &mut Benterm) -> Vec<String> {
+    benterm
+        .window
+        .read_with(&benterm.cx, |root, cx| root.shown_toasts(cx))
+        .unwrap()
+        .into_iter()
+        .map(|toast| toast.title)
+        .collect()
+}
+
+#[gpui::test]
+fn the_end_of_an_agent_is_not_told_as_a_command_that_finished(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut benterm = open(&place, cx);
+    let loaded =
+        benterm_config::parse("[attention.command]\nwhen = \"always\"\nmin_seconds = 0\n").unwrap();
+    benterm
+        .window
+        .update(&mut benterm.cx, |root, _, cx| {
+            root.apply_config(benterm_config::ConfigEvent::Applied(loaded), cx)
+        })
+        .unwrap();
+    benterm.run_agent(&place, 0);
+    benterm.settle();
+    let titles = toast_titles(&mut benterm);
+    // The command after the agent is told, with its line.
+    assert!(
+        titles.iter().any(|title| title == "echo mark-$((40 + 2))"),
+        "{titles:?}"
+    );
+    assert!(
+        titles.iter().all(|title| !title.contains("claude")),
+        "{titles:?}"
+    );
+}

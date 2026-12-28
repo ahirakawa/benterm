@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::process::ExitStatus;
 
-use benterm_core::{Cursor, CursorShape, GridSize, Modes, Row};
+use benterm_core::{Cursor, CursorShape, GridSize, Image, Modes, Placement, Row};
 
 /// The UI thread's own copy of what a terminal shows.
 ///
@@ -24,8 +25,17 @@ pub struct Screen {
     pub title: Option<String>,
     /// Set once the child has exited and all its output is on the screen.
     pub exit: Option<ExitStatus>,
+    /// Where the images of the screen in use are shown, oldest first.
+    pub placements: Vec<Placement>,
+    /// The images the placements show, by their [`Image::key`].
+    pub images: HashMap<u64, Image>,
+    /// The line of the first row of the screen, counted as
+    /// [`Placement::line`] is.
+    pub images_top_line: u64,
     /// The generation of the terminal this copy reflects.
     pub(crate) generation: u64,
+    /// The generation of the images this copy reflects.
+    pub(crate) image_generation: u64,
 }
 
 impl Default for Screen {
@@ -47,7 +57,11 @@ impl Default for Screen {
             scrollback_evicted: 0,
             title: None,
             exit: None,
+            placements: Vec::new(),
+            images: HashMap::new(),
+            images_top_line: 0,
             generation: 0,
+            image_generation: 0,
         }
     }
 }

@@ -7,6 +7,10 @@
 //! they are sent. Their turns are told with made-up hook events over the
 //! real socket.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -62,7 +66,7 @@ fn open(cx: &mut TestAppContext) -> Bento {
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let pty = PtyConfig::command("/bin/sh", ["-c", ANSWERS]);
-    let feed = ConfigFeed::defaults();
+    let feed = ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap());
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
         .unwrap();
@@ -132,6 +136,7 @@ impl Bento {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         })
         .unwrap();
     }

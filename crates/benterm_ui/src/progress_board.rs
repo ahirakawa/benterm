@@ -140,6 +140,11 @@ pub enum BoardEvent {
     /// The user asked to remove the worktree and the branch that the
     /// closed task of this number kept.
     RemoveWorktree(u64),
+    /// The user asked to clean up every worktree that can be.
+    CleanUpWorktrees,
+    /// The user asked to hand the failed checks of the pull request of
+    /// the task of this number to its agent.
+    HandFailures(u64),
     /// The user chose the local issue of this number of the repository
     /// with this main checkout.
     OpenIssue(std::path::PathBuf, u64),
@@ -235,6 +240,9 @@ pub struct ProgressBoard {
     pr_branches: Vec<(u64, String, String)>,
     last_pr_refresh: Option<std::time::Instant>,
     pr_refresh: Option<Task<()>>,
+    /// The tasks whose worktree can be cleaned up, as the window handed
+    /// them last.
+    cleanable: std::collections::BTreeSet<u64>,
     /// Made from `tasks` and `records`.
     cards: Vec<Card>,
     /// The task of the card the keyboard is on, which Enter opens instead
@@ -267,7 +275,7 @@ fn now_ms() -> u64 {
 }
 
 /// How many seconds the clock of the user is ahead of UTC now.
-fn utc_offset() -> i64 {
+pub(crate) fn utc_offset() -> i64 {
     // SAFETY: `time` takes a null pointer for "do not store", and
     // `localtime_r` writes only into the `tm` it is given.
     unsafe {
@@ -312,6 +320,7 @@ impl ProgressBoard {
             pr_branches: Vec::new(),
             last_pr_refresh: None,
             pr_refresh: None,
+            cleanable: Default::default(),
             cards: Vec::new(),
             selected_card: None,
             card_scrolls: Default::default(),
@@ -888,6 +897,17 @@ impl ProgressBoard {
                     theme.axis_text,
                     theme.font_size,
                 ))
+                .children(crate::hints::hint_line(
+                    benterm_layout::Hint::Agents,
+                    agents_hint(cx),
+                    &crate::hints::HintColors {
+                        text: theme.label_text,
+                        muted: theme.axis_text,
+                        border: theme.border,
+                        font_size: theme.font_size,
+                    },
+                    cx,
+                ))
                 .into_any_element()
         } else {
             div()
@@ -995,4 +1015,13 @@ impl Render for ProgressBoard {
             // Under the panel in either mode, as in the mock.
             .child(self.kanban(cx))
     }
+}
+
+/// How to start agents, with the key that splits a pane as it is bound.
+fn agents_hint(cx: &App) -> String {
+    let split = crate::keymap::shortcut(&crate::SplitRight, cx)
+        .unwrap_or_else(|| "パレットの Pane: Split Right".to_owned());
+    format!(
+        "端末で claude や codex を起動すると、ここに状態が並びます。{split} でペインを右に分けると、隣で別のエージェントを動かせます。"
+    )
 }

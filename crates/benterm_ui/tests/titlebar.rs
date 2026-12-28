@@ -1,6 +1,10 @@
 //! The window's top row, which takes the place of the title bar: the
 //! traffic lights, the tabs, and the empty parts that move the window.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -26,6 +30,15 @@ struct Benterm {
 
 fn open(cx: &mut TestAppContext) -> Benterm {
     open_with(ConfigFeed::defaults(), cx)
+}
+
+/// The window of before, whose sidebar has the Workspaces part at its
+/// top, under the traffic lights.
+fn open_old(cx: &mut TestAppContext) -> Benterm {
+    open_with(
+        ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap()),
+        cx,
+    )
 }
 
 fn open_with(feed: ConfigFeed, cx: &mut TestAppContext) -> Benterm {
@@ -173,7 +186,7 @@ fn middle_left(bounds: Bounds<Pixels>, by: f32) -> Point<Pixels> {
 
 #[gpui::test]
 fn the_tabs_and_the_sidebar_leave_the_traffic_lights_alone(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
 
     // The open sidebar is under the traffic lights, and starts below them.
     assert!(benterm.bounds("tab-0").left() >= px(TRAFFIC_LIGHTS_END));
@@ -188,7 +201,7 @@ fn the_tabs_and_the_sidebar_leave_the_traffic_lights_alone(cx: &mut TestAppConte
 
 #[gpui::test]
 fn a_full_screen_window_leaves_no_room_for_traffic_lights(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     benterm.full_screen();
     // The open sidebar starts at the top.
     assert!(benterm.bounds("workspace-new").top() < px(TITLEBAR_HEIGHT));
@@ -200,7 +213,7 @@ fn a_full_screen_window_leaves_no_room_for_traffic_lights(cx: &mut TestAppContex
 
 #[gpui::test]
 fn the_empty_parts_of_the_top_row_move_the_window(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     benterm.keys("cmd-t cmd-t");
     let width = benterm.width();
     let tab = benterm.bounds("tab-0");
@@ -301,14 +314,17 @@ fn the_bar_of_the_peek_in_full_screen_leaves_no_room(cx: &mut TestAppContext) {
     assert!(benterm.bounds("peek-label").left() < px(TRAFFIC_LIGHTS_END));
 }
 
-/// Settings with a mistake in them, which the window tells of.
-fn broken_config() -> ConfigFeed {
-    ConfigFeed::new(benterm_config::load("font_size = ["))
+/// Settings of the window of before with a key of a bad value, which
+/// the notice bar reports.
+fn broken_old_config() -> ConfigFeed {
+    ConfigFeed::new(benterm_config::load(&old_look(
+        "[terminal]\nfont_size = \"big\"\n",
+    )))
 }
 
 #[gpui::test]
 fn the_notice_bar_leaves_the_top_row_to_the_traffic_lights_and_the_tabs(cx: &mut TestAppContext) {
-    let mut benterm = open_with(broken_config(), cx);
+    let mut benterm = open_with(broken_old_config(), cx);
     let notice = benterm.bounds("notice-bar");
     assert!(notice.top() >= px(TITLEBAR_HEIGHT), "{notice:?}");
     let tab = benterm.bounds("tab-0");

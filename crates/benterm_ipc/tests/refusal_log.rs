@@ -81,6 +81,7 @@ fn report_hook(pane: u64) -> ReportHook {
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     }
 }
 

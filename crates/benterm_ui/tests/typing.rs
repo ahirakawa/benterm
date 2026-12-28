@@ -484,25 +484,106 @@ fn closing_a_pane_does_not_wait_for_a_child_that_ignores_hangup(cx: &mut TestApp
     }
 }
 
+/// The keys of the views laid over the window that take the keyboard.
+const OVERLAY_KEYS: [&str; 7] = [
+    "cmd-k",
+    "cmd-/",
+    "cmd-,",
+    "cmd-shift-f",
+    "cmd-alt-i",
+    "cmd-p",
+    "cmd-shift-n",
+];
+
+impl Harness {
+    /// Whether the terminal of `pane` has the keyboard and nothing is
+    /// laid over the window.
+    fn pane_keeps_the_keyboard(&mut self, pane: PaneId) -> bool {
+        let terminal = self.terminal(pane);
+        let focused = self
+            .cx
+            .update(|window, cx| terminal.read(cx).focus_handle().is_focused(window));
+        let open = self
+            .window
+            .read_with(&self.cx, |root, _| {
+                root.command_palette().is_some()
+                    || root.key_help().is_some()
+                    || root.settings_view().is_some()
+                    || root.pane_search().is_some()
+                    || root.issue_capture().is_some()
+                    || root.notification_list().is_some()
+                    || root.past_conversations().is_some()
+                    || root.usage().is_some()
+            })
+            .unwrap();
+        focused && !open
+    }
+}
+
 #[gpui::test]
-fn an_ime_commit_after_opening_the_palette_reaches_only_the_palette(cx: &mut TestAppContext) {
+fn the_keys_of_the_views_laid_over_the_window_wait_while_composing(cx: &mut TestAppContext) {
     let mut h = Harness::open("", cx);
     let pane = h.focused();
 
     h.compose(pane, "にほん");
+    for key in OVERLAY_KEYS {
+        h.keys(key);
+        h.cx.run_until_parked();
+        assert_eq!(h.marked(pane).as_deref(), Some("にほん"), "after {key}");
+        assert!(h.pane_keeps_the_keyboard(pane), "after {key}");
+    }
+    h.compose(pane, "日本");
+    h.commit(pane, "日本");
+    h.keys("enter");
+    h.expect(pane, "日本\r".as_bytes());
+}
+
+#[gpui::test]
+fn the_commands_of_the_views_laid_over_the_window_wait_while_composing(cx: &mut TestAppContext) {
+    let mut h = Harness::open("", cx);
+    let pane = h.focused();
+
+    h.compose(pane, "にほん");
+    let actions: [Box<dyn gpui::Action>; 10] = [
+        Box::new(benterm_ui::ToggleCommandPalette),
+        Box::new(benterm_ui::ShowKeys),
+        Box::new(benterm_ui::ShowSettings),
+        Box::new(benterm_ui::SearchAllPanes),
+        Box::new(benterm_ui::CaptureIssue),
+        Box::new(benterm_ui::ShowNotifications),
+        Box::new(benterm_ui::ShowPastConversations),
+        Box::new(benterm_ui::ShowUsage),
+        Box::new(benterm_ui::PeekNextAgent),
+        Box::new(benterm_ui::NewTask),
+    ];
+    for action in actions {
+        let name = action.name();
+        h.cx.update(|window, cx| window.dispatch_action(action, cx));
+        h.cx.run_until_parked();
+        assert_eq!(h.marked(pane).as_deref(), Some("にほん"), "after {name}");
+        assert!(h.pane_keeps_the_keyboard(pane), "after {name}");
+    }
+    // Given up, the composition sent nothing.
+    h.compose(pane, "");
+    h.keys("enter");
+    h.expect(pane, b"\r");
+}
+
+#[gpui::test]
+fn the_keys_of_the_views_laid_over_the_window_open_them_when_not_composing(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::open("", cx);
+    let pane = h.focused();
+
     h.keys("cmd-k");
     h.cx.run_until_parked();
-    assert_eq!(h.marked(pane), None);
-    h.cx.simulate_input("日本");
-
-    h.window
-        .read_with(&h.cx, |root, cx| {
-            let palette = root.command_palette().unwrap().read(cx);
-            assert_eq!(palette.editor().read(cx).text(), "日本");
-        })
-        .unwrap();
-    h.keys("escape enter");
-    h.expect(pane, b"\r");
+    assert!(!h.pane_keeps_the_keyboard(pane));
+    h.keys("escape");
+    h.cx.run_until_parked();
+    h.keys("cmd-/");
+    h.cx.run_until_parked();
+    assert!(!h.pane_keeps_the_keyboard(pane));
 }
 
 #[gpui::test]

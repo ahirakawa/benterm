@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::protocol::{ApiError, ErrorCode, PaneId, Request};
+use crate::protocol::{AnswerBot, ApiError, ConsultBot, ErrorCode, PaneId, Request};
 use crate::refusals::{RefusalLog, RefusalReason, RefusalSink};
 
 /// The level of access a credential grants.
@@ -501,6 +501,41 @@ fn authorize_pane_request(
                 ))
             }
         }
+        // A bot asks the user for itself; the app takes it only from the
+        // pane of a bot.
+        Request::AskUser(req) => {
+            if req.pane == authed_pane {
+                Ok(())
+            } else {
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
+                    "pane credential can ask only for its own pane",
+                ))
+            }
+        }
+        // And asks the app for a worker for itself.
+        Request::WorkForBot(req) => {
+            if req.pane == authed_pane {
+                Ok(())
+            } else {
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
+                    "pane credential can ask for work only for its own pane",
+                ))
+            }
+        }
+        // And asks another bot, or answers one, for itself.
+        Request::ConsultBot(ConsultBot { pane, .. })
+        | Request::AnswerBot(AnswerBot { pane, .. }) => {
+            if *pane == authed_pane {
+                Ok(())
+            } else {
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
+                    "pane credential can consult or answer a bot only for its own pane",
+                ))
+            }
+        }
         // A worker may message its peers. The sender must be its own
         // pane; the app then refuses any route but the peer one for a
         // pane that holds no control credential.
@@ -522,6 +557,29 @@ fn authorize_pane_request(
                 Err(forbidden(
                     RefusalReason::ForAnotherPane,
                     "pane credential can list only the peers of its own pane",
+                ))
+            }
+        }
+        // A pane may write a local issue down and list the open ones as
+        // itself, so the app can refuse a bot and a worker. Nothing else
+        // of an issue is done over the socket.
+        Request::AddIssue(req) => {
+            if req.caller == Some(authed_pane) {
+                Ok(())
+            } else {
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
+                    "pane credential can add an issue only as its own pane",
+                ))
+            }
+        }
+        Request::ListIssues(req) => {
+            if req.caller == Some(authed_pane) {
+                Ok(())
+            } else {
+                Err(forbidden(
+                    RefusalReason::ForAnotherPane,
+                    "pane credential can list issues only as its own pane",
                 ))
             }
         }
@@ -603,6 +661,7 @@ mod tests {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         })
     }
 

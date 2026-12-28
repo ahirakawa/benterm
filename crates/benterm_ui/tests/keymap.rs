@@ -327,7 +327,7 @@ fn a_key_that_does_not_read_is_skipped_and_told(cx: &mut TestAppContext) {
     }
     text.push_str("\"cmd-nokey\" = \"\"\n");
     text.push_str("\"cmd-alt-f12\" = \"Pane: Split Right\"\n");
-    text.push_str("\"cmd--\" = \"Pane: Split Down\"\n");
+    text.push_str("\"cmd-alt--\" = \"Pane: Split Down\"\n");
     let (window, mut cx) = open(&text, cx);
     let messages = messages(window, &mut cx);
     assert_eq!(messages.len(), unreadable.len() + 1, "{messages:?}");
@@ -343,7 +343,7 @@ fn a_key_that_does_not_read_is_skipped_and_told(cx: &mut TestAppContext) {
     assert_eq!(bound_to("cmd-bogus", &mut cx), Vec::<String>::new());
     assert_eq!(bound_to("cmd-alt-f12", &mut cx), ["Pane: Split Right"]);
     assert!(
-        bound_to("cmd--", &mut cx).contains(&"Pane: Split Down".to_string()),
+        bound_to("cmd-alt--", &mut cx).contains(&"Pane: Split Down".to_string()),
         "a hyphen after the modifiers is the key -"
     );
 }
@@ -394,8 +394,22 @@ fn many_lines_of_keys_apply_quickly(cx: &mut TestAppContext) {
     }
     assert_eq!(keys.len(), LINES);
     cx.update(bind_keys);
-    let started = std::time::Instant::now();
+    // The time this thread ran, which a machine busy with other programs
+    // does not stretch as it does the time on the wall.
+    let started = thread_time();
     cx.update(|cx| keymap::apply(&keys, cx));
-    let took = started.elapsed();
+    let took = thread_time() - started;
     assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
+}
+
+/// The time the calling thread has run for.
+fn thread_time() -> std::time::Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(read, 0);
+    std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }

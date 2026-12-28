@@ -35,12 +35,18 @@ fn each_repository_has_its_own_approval_and_roles() {
                 without_approval: false,
                 role: "worker".into(),
                 heavy_role: "worker".into(),
+                checks: Vec::new(),
+                allow_codex_worker: false,
+                allow_antigravity_worker: false,
             },
             AutoRepository {
                 path: "/w/notes".into(),
                 without_approval: true,
                 role: "writer".into(),
                 heavy_role: "architect".into(),
+                checks: Vec::new(),
+                allow_codex_worker: false,
+                allow_antigravity_worker: false,
             },
         ]
     );
@@ -78,6 +84,14 @@ fn a_repository_with_a_mistake_is_left_out_alone() {
             "/a is left out: unknown key \"heavy\"",
         ),
         (
+            r#"{ path = "/a", role = "r", checks = "cargo test" }"#,
+            "/a is left out: checks must be a list of commands",
+        ),
+        (
+            r#"{ path = "/a", role = "r", checks = [" "] }"#,
+            "/a is left out: a command of checks is empty",
+        ),
+        (
             r#""/a""#,
             "number 1 is left out: it must be a table with a path and a role",
         ),
@@ -100,6 +114,87 @@ fn a_list_of_another_type_lists_nothing() {
         [
             "auto_issues.all: unknown setting",
             "auto_issues.repositories: expected a list of repositories",
+        ]
+    );
+}
+
+#[test]
+fn each_repository_has_its_own_checks() {
+    let (repositories, warnings) = read(
+        r#"{ path = "/a", role = "r", checks = ["cargo test --workspace", "cargo fmt --all --check"] },
+           { path = "/b", role = "r" }"#,
+    );
+    assert_eq!(warnings, [""; 0]);
+    assert_eq!(
+        repositories[0].checks,
+        ["cargo test --workspace", "cargo fmt --all --check"]
+    );
+    assert!(repositories[1].checks.is_empty(), "none unless listed");
+}
+
+/// A command that would run another one after or beside it is refused,
+/// with the reason, and its repository is left out.
+#[test]
+fn a_check_that_chains_commands_is_refused_with_the_reason() {
+    for command in [
+        "cargo test; gh pr merge 1",
+        "cargo test && gh pr merge 1",
+        "cargo test || true",
+        "cargo test | tee log",
+        "cargo test & gh pr merge 1",
+        "cargo test\\ngh pr merge 1",
+        "cargo test `gh pr merge 1`",
+        "cargo test $(gh pr merge 1)",
+    ] {
+        let (repositories, warnings) = read(&format!(
+            r#"{{ path = "/a", role = "r", checks = ["{command}"] }}, {{ path = "/b", role = "r" }}"#
+        ));
+        assert_eq!(repositories.len(), 1, "{command}");
+        assert_eq!(repositories[0].path, Path::new("/b"));
+        assert_eq!(warnings.len(), 1, "{command}");
+        assert!(
+            warnings[0].starts_with("auto_issues.repositories: /a is left out: checks:"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("one command"), "{}", warnings[0]);
+    }
+}
+
+#[test]
+fn a_worker_of_codex_is_not_allowed_unless_the_file_says_so() {
+    let (repositories, warnings) = read(
+        r#"{ path = "/a", role = "r" },
+           { path = "/b", role = "r", allow_codex_worker = true }"#,
+    );
+    assert_eq!(warnings, [""; 0]);
+    assert!(!repositories[0].allow_codex_worker);
+    assert!(repositories[1].allow_codex_worker);
+    let (repositories, warnings) =
+        read(r#"{ path = "/a", role = "r", allow_codex_worker = "yes" }"#);
+    assert_eq!(repositories, []);
+    assert_eq!(
+        warnings,
+        ["auto_issues.repositories: /a is left out: allow_codex_worker must be true or false"]
+    );
+}
+
+#[test]
+fn a_worker_of_antigravity_is_not_allowed_unless_the_file_says_so() {
+    let (repositories, warnings) = read(
+        r#"{ path = "/a", role = "r" },
+           { path = "/b", role = "r", allow_antigravity_worker = true }"#,
+    );
+    assert_eq!(warnings, [""; 0]);
+    assert!(!repositories[0].allow_antigravity_worker);
+    assert!(repositories[1].allow_antigravity_worker);
+    let (repositories, warnings) =
+        read(r#"{ path = "/a", role = "r", allow_antigravity_worker = 1 }"#);
+    assert_eq!(repositories, []);
+    assert_eq!(
+        warnings,
+        [
+            "auto_issues.repositories: /a is left out: allow_antigravity_worker must be true or false"
         ]
     );
 }

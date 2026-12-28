@@ -195,15 +195,21 @@ impl App {
         }
     }
 
-    /// Types a line at the prompt, in the shell itself so that the
+    /// Writes a line at the prompt, in the shell itself so that the
     /// variables it sets stay, and waits for it to end.
+    ///
+    /// The line is written to the terminal at once, not typed key by key:
+    /// each key draws the window, and under load typing a line took
+    /// seconds in which the app looked at no screen and its timers did
+    /// not run, so an agent's work that the line before started could
+    /// come and go unseen.
     fn run(&mut self, line: &str) -> Ran {
         self.ran += 1;
         let (start, end) = (format!("s{}.", self.ran), format!("e{}=", self.ran));
-        self.cx
-            .simulate_input(&format!(r#"echo {start}; {line}; echo "{end}$?.""#));
+        let typed = format!("echo {start}; {line}; echo \"{end}$?.\"\r");
+        let pane = self.pane;
         let began = Instant::now();
-        self.cx.simulate_keystrokes("enter");
+        assert!(self.view_of(pane, |view| view.send_text(&typed)));
         let ended = |text: &str| {
             let (_, after) = text.rsplit_once(&format!("\n{start}\n"))?;
             let (output, status) = after.rsplit_once(&format!("\n{end}")).or_else(|| {

@@ -22,6 +22,7 @@ fn task(repo: &Repo) -> Task {
         branch: None,
         role: None,
         issue: None,
+        batch: None,
         root: repo.root.clone(),
     };
     create(&Git::default(), &store, new).unwrap()
@@ -306,48 +307,58 @@ fn assert_all_pids_reaped(pid_file: &Path) {
     }
 }
 
+/// Runs `attempt` with a new pid file until the fake git in it records
+/// its pids, and checks that they were all reaped.
+///
+/// Under load the fake git can miss the 300ms timeout before it records
+/// its pids. Its process group is stopped by the time the call returns,
+/// so a missing pid file then means the attempt never got far enough to
+/// check the reaping, and the call is tried again.
+fn until_pids_recorded(dir: &Path, name: &str, mut attempt: impl FnMut(&Path)) {
+    const ATTEMPTS: usize = 5;
+    for n in 0..ATTEMPTS {
+        let pid_file = dir.join(format!("{name}-{n}.pids"));
+        attempt(&pid_file);
+        if pid_file.exists() {
+            assert_all_pids_reaped(&pid_file);
+            return;
+        }
+    }
+    panic!("the fake git did not record its pids before the timeout in {ATTEMPTS} attempts");
+}
+
 #[test]
 fn a_hung_git_command_times_out_and_leaves_no_child_processes() {
     let repo = repo();
     let task = task(&repo);
-    let pid_file = repo.dir.path().join("hung.pids");
-    let git = hanging_git(
-        repo.dir.path(),
-        &pid_file,
-        false,
-        Duration::from_millis(300),
-    );
+    until_pids_recorded(repo.dir.path(), "hung", |pid_file| {
+        let git = hanging_git(repo.dir.path(), pid_file, false, Duration::from_millis(300));
 
-    let start = Instant::now();
-    let error = git.diff(&task.worktree, &task.base_commit).unwrap_err();
-    let elapsed = start.elapsed();
+        let start = Instant::now();
+        let error = git.diff(&task.worktree, &task.base_commit).unwrap_err();
+        let elapsed = start.elapsed();
 
-    assert!(error.is_timed_out(), "expected timeout error, got: {error}");
-    assert!(
-        error.to_string().contains("timed out"),
-        "error should explain timeout: {error}"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "git took too long to time out: {elapsed:?}"
-    );
-    assert_all_pids_reaped(&pid_file);
+        assert!(error.is_timed_out(), "expected timeout error, got: {error}");
+        assert!(
+            error.to_string().contains("timed out"),
+            "error should explain timeout: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "git took too long to time out: {elapsed:?}"
+        );
+    });
 
     // Timeout must also surface clearly from `Git::source` rather than
     // being replaced with "not in a git repository".
-    let source_pids = repo.dir.path().join("source.pids");
-    let source_git = hanging_git(
-        repo.dir.path(),
-        &source_pids,
-        false,
-        Duration::from_millis(300),
-    );
-    let source_error = source_git.source(&repo.path).unwrap_err();
-    assert!(
-        source_error.is_timed_out(),
-        "expected timeout from source(), got: {source_error}"
-    );
-    assert_all_pids_reaped(&source_pids);
+    until_pids_recorded(repo.dir.path(), "source", |pid_file| {
+        let source_git = hanging_git(repo.dir.path(), pid_file, false, Duration::from_millis(300));
+        let source_error = source_git.source(&repo.path).unwrap_err();
+        assert!(
+            source_error.is_timed_out(),
+            "expected timeout from source(), got: {source_error}"
+        );
+    });
 }
 
 #[test]
@@ -369,19 +380,19 @@ fn listing_worktree_files_uses_the_bounded_runner() {
 fn a_hung_git_that_closes_output_still_times_out() {
     let repo = repo();
     let task = task(&repo);
-    let pid_file = repo.dir.path().join("closed.pids");
-    let git = hanging_git(repo.dir.path(), &pid_file, true, Duration::from_millis(300));
+    until_pids_recorded(repo.dir.path(), "closed", |pid_file| {
+        let git = hanging_git(repo.dir.path(), pid_file, true, Duration::from_millis(300));
 
-    let start = Instant::now();
-    let error = git.diff(&task.worktree, &task.base_commit).unwrap_err();
-    let elapsed = start.elapsed();
+        let start = Instant::now();
+        let error = git.diff(&task.worktree, &task.base_commit).unwrap_err();
+        let elapsed = start.elapsed();
 
-    assert!(error.is_timed_out(), "expected timeout error, got: {error}");
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "git took too long to time out: {elapsed:?}"
-    );
-    assert_all_pids_reaped(&pid_file);
+        assert!(error.is_timed_out(), "expected timeout error, got: {error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "git took too long to time out: {elapsed:?}"
+        );
+    });
 }
 
 #[test]

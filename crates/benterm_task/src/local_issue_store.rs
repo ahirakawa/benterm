@@ -1,6 +1,8 @@
 //! Changes to the local issues file: [`change_local_issues`] makes an
-//! issue, edits one, opens or closes one, sets what an issue is a part
-//! of and what blocks it, or takes an issue out.
+//! issue, edits one, opens or closes one, sets its priority, sets what
+//! an issue is a part of and what blocks it, points it at an issue of
+//! GitHub, or takes an issue out. The
+//! issue that is made or changed gets the time of the change.
 //!
 //! Every change takes a lock on the directory of the file, reads the
 //! file, changes what it read and replaces the file as a whole, as the
@@ -19,10 +21,12 @@ use std::path::Path;
 
 use serde_json::Map;
 
+use crate::github_link::GithubLink;
 use crate::local_issues::{
-    LOCAL_ISSUES_FILE, LOCAL_ISSUES_LIMIT, LocalIssueState, LocalIssues, LocalIssuesError, Written,
-    WrittenIssue, check,
+    LOCAL_ISSUES_FILE, LOCAL_ISSUES_LIMIT, LocalIssuePriority, LocalIssueState, LocalIssues,
+    LocalIssuesError, Written, WrittenIssue, check,
 };
+use crate::store::now_ms;
 
 /// An issue before it has a number.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +37,33 @@ pub struct NewLocalIssue {
     pub parent: Option<u64>,
     /// The numbers of the issues to be done before this one.
     pub blocked_by: Vec<u64>,
+    pub priority: Option<LocalIssuePriority>,
+    /// The issue of GitHub it points at. An edit leaves the link as it
+    /// is; [`LocalIssueChange::SetGithub`] changes it.
+    pub github: Option<GithubLink>,
+    /// The name of the bot that writes it down. An edit leaves it as it
+    /// is.
+    pub bot: Option<String>,
+}
+
+/// The most open issues one bot has written down in a repository.
+pub const BOT_ISSUE_LIMIT: usize = 64;
+
+/// Refuses a new issue of the bot `bot` when it has written down
+/// [`BOT_ISSUE_LIMIT`] issues of the file that are open.
+fn refuse_over_limit(file: &Written, bot: &str) -> Result<(), LocalIssuesError> {
+    let open = file
+        .issues
+        .iter()
+        .filter(|issue| issue.state == LocalIssueState::Open && issue.bot.as_deref() == Some(bot))
+        .count();
+    if open >= BOT_ISSUE_LIMIT {
+        return Err(refuse(format!(
+            "the bot {bot} has {open} open issues, the most a bot may have; \
+             one is to be closed before it writes another"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +71,8 @@ pub enum LocalIssueChange {
     /// Makes an issue and gives it its number. Makes the file and its
     /// directory when they are not there.
     Create(NewLocalIssue),
-    /// Says anew everything of the issue `number` but its state.
+    /// Says anew everything of the issue `number` but its state and the
+    /// issue of GitHub it points at.
     Edit {
         number: u64,
         issue: NewLocalIssue,
@@ -48,6 +80,16 @@ pub enum LocalIssueChange {
     SetState {
         number: u64,
         state: LocalIssueState,
+    },
+    /// Gives `number` a priority, or takes its priority away.
+    SetPriority {
+        number: u64,
+        priority: Option<LocalIssuePriority>,
+    },
+    /// Points `number` at an issue of GitHub, or at none.
+    SetGithub {
+        number: u64,
+        github: Option<GithubLink>,
     },
     /// Makes `number` a part of `parent`, or of nothing.
     SetParent {
@@ -216,12 +258,15 @@ fn known_other(
     Ok(())
 }
 
-/// Makes `change` to `file`, or refuses and says why. Gives the number
-/// of the issue that was made, changed or taken out.
-fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssuesError> {
+/// Makes `change` to `file` at the time `now`, or refuses and says why.
+/// Gives the number of the issue that was made, changed or taken out.
+fn apply(file: &mut Written, change: LocalIssueChange, now: u64) -> Result<u64, LocalIssuesError> {
     match change {
         LocalIssueChange::Create(new) => {
             let title = title_of(&new.title)?;
+            if let Some(bot) = &new.bot {
+                refuse_over_limit(file, bot)?;
+            }
             let number = take_number(file)?;
             let blocked_by = each_once(&new.blocked_by);
             if let Some(other) = new.parent {
@@ -237,6 +282,11 @@ fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssue
                 parent: new.parent,
                 blocked_by,
                 description: description_of(new.description),
+                priority: LocalIssuePriority::value(new.priority),
+                created_at_ms: Some(now),
+                updated_at_ms: Some(now),
+                github: new.github,
+                bot: new.bot,
                 other: Map::new(),
             });
             Ok(number)
@@ -256,6 +306,13 @@ fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssue
             issue.description = description_of(new.description);
             issue.parent = new.parent;
             issue.blocked_by = blocked_by;
+            // A priority the form did not change is kept as the file says
+            // it, also when this build does not know the word.
+            let known = issue.priority.as_ref().and_then(LocalIssuePriority::of);
+            if new.priority != known {
+                issue.priority = LocalIssuePriority::value(new.priority);
+            }
+            issue.updated_at_ms = Some(now);
             refuse_parent_circle(file, number)?;
             refuse_blocker_circle(file, number)?;
             Ok(number)
@@ -263,6 +320,19 @@ fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssue
         LocalIssueChange::SetState { number, state } => {
             let at = position(file, number)?;
             file.issues[at].state = state;
+            file.issues[at].updated_at_ms = Some(now);
+            Ok(number)
+        }
+        LocalIssueChange::SetPriority { number, priority } => {
+            let at = position(file, number)?;
+            file.issues[at].priority = LocalIssuePriority::value(priority);
+            file.issues[at].updated_at_ms = Some(now);
+            Ok(number)
+        }
+        LocalIssueChange::SetGithub { number, github } => {
+            let at = position(file, number)?;
+            file.issues[at].github = github;
+            file.issues[at].updated_at_ms = Some(now);
             Ok(number)
         }
         LocalIssueChange::SetParent { number, parent } => {
@@ -271,6 +341,7 @@ fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssue
                 known_other(file, number, other, "parent")?;
             }
             file.issues[at].parent = parent;
+            file.issues[at].updated_at_ms = Some(now);
             refuse_parent_circle(file, number)?;
             Ok(number)
         }
@@ -280,12 +351,14 @@ fn apply(file: &mut Written, change: LocalIssueChange) -> Result<u64, LocalIssue
             if !file.issues[at].blocked_by.contains(&blocker) {
                 file.issues[at].blocked_by.push(blocker);
             }
+            file.issues[at].updated_at_ms = Some(now);
             refuse_blocker_circle(file, number)?;
             Ok(number)
         }
         LocalIssueChange::RemoveBlocker { number, blocker } => {
             let at = position(file, number)?;
             file.issues[at].blocked_by.retain(|other| *other != blocker);
+            file.issues[at].updated_at_ms = Some(now);
             Ok(number)
         }
         LocalIssueChange::Delete { number } => {
@@ -324,7 +397,7 @@ pub fn change_local_issues(
     };
     // A file that is not in the format is left as it is.
     check(&file)?;
-    let number = apply(&mut file, change)?;
+    let number = apply(&mut file, change, now_ms())?;
     let issues = check(&file)?;
     let mut text = serde_json::to_string_pretty(&file)
         .map_err(|error| LocalIssuesError::Write(error.to_string()))?;

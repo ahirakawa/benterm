@@ -221,6 +221,7 @@ fn tasks_of_a_repository_without_a_remote_match_its_local_issues_by_branch() {
                 branch: Some(branch.to_owned()),
                 role: None,
                 issue: None,
+                batch: None,
                 root: repo.root.clone(),
             },
         )

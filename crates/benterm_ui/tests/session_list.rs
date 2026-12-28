@@ -5,6 +5,10 @@
 //! from made-up hook events over the real socket, or from made-up agent
 //! screens that the programs print.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -168,7 +172,7 @@ fn open_with(cx: &mut TestAppContext, pty: impl FnOnce(&std::path::Path) -> PtyC
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let pty = pty(dir.path());
-    let feed = ConfigFeed::defaults();
+    let feed = ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap());
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
         .unwrap();
@@ -247,6 +251,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }
@@ -438,6 +443,7 @@ fn tool_hook(pane: PaneId, agent: &str, session: &str, tool: &str, input: Value)
         agent_id: None,
         tool_input: Some(input),
         tool_response: None,
+        ask: None,
     }
 }
 
@@ -479,6 +485,7 @@ fn the_tasks_of_claude_code_are_its_plan_too(cx: &mut TestAppContext) {
     for (id, subject) in [("1", "Read"), ("2", "Write")] {
         let made = ReportHook {
             tool_response: Some(json!({"task": {"id": id, "subject": subject}})),
+            ask: None,
             ..tool_hook(
                 agent,
                 "claude",
@@ -1781,4 +1788,18 @@ fn the_list_without_an_agent_says_what_comes_there(cx: &mut TestAppContext) {
     benterm.wait_until("the row", |benterm| benterm.rows().len() == 1);
 
     assert!(!benterm.drawn("session-list-empty"));
+}
+
+#[gpui::test]
+fn a_row_does_not_show_the_cpu_and_memory_of_its_processes(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let claude = benterm.focused();
+    benterm.hook(claude, "claude", "UserPromptSubmit");
+    benterm.wait_until("the row", |benterm| benterm.rows().len() == 1);
+    // Longer than the processes were read every few seconds.
+    for _ in 0..10 {
+        benterm.cx.executor().advance_clock(Duration::from_secs(1));
+        benterm.cx.run_until_parked();
+    }
+    assert!(!benterm.drawn("session-usage-0"));
 }

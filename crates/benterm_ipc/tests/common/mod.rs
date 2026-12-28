@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 
 use benterm_ipc::{
     AgentActivity, AgentHistory, AgentInfo, AgentList, AgentRecord, AgentShown, AgentSpawned,
-    AgentTarget, AgentsWaited, ApiError, App, ConnectionId, CreateWorkspace, ErrorCode, EventSink,
-    KillAgent, ListAgents, ListPanes, PaneAgentState, PaneCreated, PaneId, PaneInfo, PaneList,
-    PaneOutput, ReadAgent, ReadAgentHistory, ReadAgentState, ReadOutput, Reply, ReportAccepted,
-    ReportHook, ReportStatus, ReportToParent, Request, SendKeys, SendText, SendToAgent, Server,
-    ServerLimits, ShowAgent, SpawnAgent, SplitPane, SubscribeAgentState, WaitForAgents,
-    WaitedAgent, WaitingFor, WorkspaceCreated, WorkspaceId,
+    AgentTarget, AgentsWaited, AnswerBot, AnswerTaken, ApiError, App, AskTaken, AskUser,
+    ConnectionId, ConsultBot, ConsultTaken, CreateWorkspace, ErrorCode, EventSink, KillAgent,
+    ListAgents, ListPanes, PaneAgentState, PaneCreated, PaneId, PaneInfo, PaneList, PaneOutput,
+    ReadAgent, ReadAgentHistory, ReadAgentState, ReadOutput, Reply, ReportAccepted, ReportHook,
+    ReportStatus, ReportToParent, Request, SendKeys, SendText, SendToAgent, Server, ServerLimits,
+    ShowAgent, SpawnAgent, SplitPane, SubscribeAgentState, WaitForAgents, WaitedAgent, WaitingFor,
+    WorkForBot, WorkTaken, WorkspaceCreated, WorkspaceId,
 };
 use serde_json::Value;
 
@@ -286,6 +287,52 @@ impl App for FakeApp {
         });
     }
 
+    fn add_issue(&self, request: benterm_ipc::AddIssue, reply: Reply<benterm_ipc::IssueAdded>) {
+        let repository = request.repository.clone();
+        self.record(Request::AddIssue(request));
+        reply.ok(benterm_ipc::IssueAdded {
+            repository,
+            number: 12,
+        });
+    }
+
+    fn list_issues(&self, request: benterm_ipc::ListIssues, reply: Reply<benterm_ipc::IssueList>) {
+        self.record(Request::ListIssues(request));
+        reply.ok(benterm_ipc::IssueList {
+            issues: vec![
+                benterm_ipc::IssueInfo {
+                    repository: "/home/u/benterm".into(),
+                    number: 3,
+                    title: "Scroll jumps".into(),
+                    body: None,
+                    heading: "Inbox".into(),
+                    priority: None,
+                    parent: None,
+                    blocked_by: Vec::new(),
+                    created_at_ms: Some(5),
+                    updated_at_ms: Some(5),
+                    github: None,
+                },
+                benterm_ipc::IssueInfo {
+                    repository: "/home/u/notes".into(),
+                    number: 1,
+                    title: "Write the README".into(),
+                    body: Some("Say how to start".into()),
+                    heading: "Ready".into(),
+                    priority: Some("high".into()),
+                    parent: Some(2),
+                    blocked_by: vec![4],
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                    github: Some(benterm_ipc::IssueGithub {
+                        repository: "octo/notes".into(),
+                        number: 9,
+                    }),
+                },
+            ],
+        });
+    }
+
     fn list_tasks(&self, request: benterm_ipc::ListTasks, reply: Reply<benterm_ipc::TaskList>) {
         self.record(Request::ListTasks(request));
         let mut closed = task_info(1, "done", None);
@@ -448,8 +495,31 @@ impl App for FakeApp {
     fn report_to_parent(&self, request: ReportToParent, reply: Reply<ReportAccepted>) {
         self.record(Request::ReportToParent(request));
         reply.ok(ReportAccepted {
-            parent: PaneId::new(3),
+            parent: Some(PaneId::new(3)),
         });
+    }
+
+    fn ask_user(&self, request: AskUser, reply: Reply<AskTaken>) {
+        self.record(Request::AskUser(request));
+        reply.ok(AskTaken { id: 1 });
+    }
+
+    fn work_for_bot(&self, request: WorkForBot, reply: Reply<WorkTaken>) {
+        self.record(Request::WorkForBot(request));
+        reply.ok(WorkTaken {
+            id: 1,
+            state: "approval".into(),
+        });
+    }
+
+    fn consult_bot(&self, request: ConsultBot, reply: Reply<ConsultTaken>) {
+        self.record(Request::ConsultBot(request));
+        reply.ok(ConsultTaken { id: 1 });
+    }
+
+    fn answer_bot(&self, request: AnswerBot, reply: Reply<AnswerTaken>) {
+        self.record(Request::AnswerBot(request));
+        reply.ok(AnswerTaken {});
     }
 
     fn hung_up(&self, connection: ConnectionId) {

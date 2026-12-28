@@ -95,8 +95,9 @@ fn the_menu_bar_lists_the_app_edit_view_tab_pane_and_workspace_menus(cx: &mut Te
 #[gpui::test]
 fn each_operation_is_in_its_menu(cx: &mut TestAppContext) {
     start(cx);
-    let expected: [(&str, &dyn Action); 31] = [
+    let expected: [(&str, &dyn Action); 35] = [
         (APP_NAME, &About),
+        (APP_NAME, &benterm_ui::ShowSettings),
         (APP_NAME, &Quit),
         ("Edit", &Undo),
         ("Edit", &Redo),
@@ -105,11 +106,14 @@ fn each_operation_is_in_its_menu(cx: &mut TestAppContext) {
         ("Edit", &Paste),
         ("Edit", &SelectAll),
         ("Edit", &OpenSearch),
+        ("Edit", &benterm_ui::SearchAllPanes),
         ("Edit", &EnterCopyMode),
         ("View", &ToggleCommandPalette),
+        ("View", &benterm_ui::ShowKeys),
         ("View", &ToggleDiff),
         ("View", &ToggleProgressBoard),
         ("View", &ToggleIssues),
+        ("View", &benterm_ui::CaptureIssue),
         ("View", &ToggleFileBrowser),
         ("Tab", &NewTab),
         ("Tab", &Close),
@@ -249,6 +253,7 @@ fn every_item_has_its_name_and_its_keys(cx: &mut TestAppContext) {
         .collect();
     let expected = [
         (APP_NAME, "About Benterm", ""),
+        (APP_NAME, "Settings…", "cmd-,"),
         (APP_NAME, "Quit Benterm", "cmd-q"),
         ("Edit", "Undo", "cmd-z"),
         ("Edit", "Redo", "cmd-shift-z"),
@@ -257,11 +262,14 @@ fn every_item_has_its_name_and_its_keys(cx: &mut TestAppContext) {
         ("Edit", "Paste", "cmd-v"),
         ("Edit", "Select All", "cmd-a"),
         ("Edit", "Find…", "cmd-f"),
+        ("Edit", "Find in All Panes…", "cmd-shift-f"),
         ("Edit", "Copy Mode", "cmd-shift-c"),
         ("View", "Command Palette", "cmd-k"),
+        ("View", "Keys", "cmd-/"),
         ("View", "Diff", "cmd-shift-g"),
         ("View", "Progress", "cmd-shift-b"),
         ("View", "Issues", "cmd-shift-i"),
+        ("View", "Capture Issue…", "alt-cmd-i"),
         ("View", "File Browser", "cmd-shift-e"),
         ("Tab", "New Tab", "cmd-t"),
         ("Tab", "Close", "cmd-w"),

@@ -10,7 +10,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use benterm_layout::PaneId;
-use benterm_session::{Axis, Node, Session, SessionOrder, Split, Tab, Terminal, Workspace};
+use benterm_session::{
+    Axis, Node, Session, SessionOrder, Split, Tab, Terminal, WindowPlace, WindowRect, WindowState,
+    Workspace,
+};
 use benterm_terminal::PtyConfig;
 use benterm_ui::session::{SAVE_INTERVAL, open_session_window};
 use benterm_ui::settings::ConfigFeed;
@@ -92,6 +95,8 @@ fn without_keys(mut session: Session) -> Session {
     }
     let tabs = session.workspaces.iter_mut().flat_map(|w| &mut w.tabs);
     tabs.for_each(|tab| strip(&mut tab.root));
+    // Where the window is, which the tests of the window's size look at.
+    session.windows.clear();
     session
 }
 
@@ -185,9 +190,13 @@ fn one_pane(cwd: String) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![Workspace {
             task: None,
+            parent: None,
             name: "Workspace 1".into(),
             color: Some(0),
             selected_tab: 0,
@@ -207,10 +216,14 @@ fn example(place: &Place) -> Session {
         selected_workspace: 1,
         workspaces_made: 5,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![
             Workspace {
                 task: None,
+                parent: None,
                 name: "api".into(),
                 color: Some(3),
                 selected_tab: 0,
@@ -222,6 +235,7 @@ fn example(place: &Place) -> Session {
             },
             Workspace {
                 task: None,
+                parent: None,
                 name: "Workspace 4".into(),
                 color: Some(1),
                 selected_tab: 1,
@@ -304,6 +318,8 @@ fn the_order_of_the_session_list_is_saved_and_made_again(cx: &mut TestAppContext
     let place = Place::new();
     let saved = Session {
         session_order: SessionOrder::Attention,
+        rack_open: false,
+        windows: Vec::new(),
         ..one_pane(place.path(""))
     };
     place.save(&saved);
@@ -906,6 +922,8 @@ fn a_window_kept_for_a_child_saves_it_and_leaves_no_session_when_it_closes(
         unreachable!("the session has one terminal");
     };
     terminal.restricted = Some(benterm_session::RestrictedPane::default());
+    // The child is an agent, and keeps the mark of its session.
+    terminal.mark = Some(0);
     assert_eq!(place.saved(), Some(expected));
 
     // The child ends, and with it the window and the session.
@@ -1077,4 +1095,81 @@ fn a_zoomed_pane_is_not_saved_as_zoomed_and_restores_the_original_split(cx: &mut
     assert_eq!(zoomed, None);
     assert_eq!(bounds, 2);
     assert_eq!(session(restored, &mut vcx), expected_session);
+}
+
+/// Where the window is on the screen, and how large it is.
+fn bounds(window: WindowHandle<BentermWindow>, cx: &mut VisualTestContext) -> WindowRect {
+    let bounds = window
+        .update(cx, |_, window, _| window.bounds())
+        .expect("the window is open");
+    WindowRect {
+        x: f64::from(f32::from(bounds.origin.x)),
+        y: f64::from(f32::from(bounds.origin.y)),
+        width: f64::from(f32::from(bounds.size.width)),
+        height: f64::from(f32::from(bounds.size.height)),
+    }
+}
+
+fn windowed(x: f64, y: f64, width: f64, height: f64) -> WindowPlace {
+    WindowPlace {
+        bounds: WindowRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        state: WindowState::Windowed,
+    }
+}
+
+#[gpui::test]
+fn the_window_opens_where_it_was_and_as_large(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let saved = Session {
+        windows: vec![windowed(100.0, 50.0, 1200.0, 700.0)],
+        ..one_pane(place.path(""))
+    };
+    place.save(&saved);
+
+    let (window, mut cx) = open(&place, cx);
+
+    assert_eq!(bounds(window, &mut cx), saved.windows[0].bounds);
+    // A new size is saved with the other changes.
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(600.)));
+    wait_until(&mut cx, "the new size is saved", |cx| {
+        cx.executor().advance_clock(SAVE_INTERVAL);
+        let text = fs::read(&place.file).unwrap();
+        let read = Session::from_json(&text).unwrap();
+        read.windows == [windowed(100.0, 50.0, 1000.0, 600.0)]
+    });
+}
+
+#[gpui::test]
+fn a_file_without_the_window_opens_it_as_large_as_ever(cx: &mut TestAppContext) {
+    let place = Place::new();
+    place.save(&one_pane(place.path("")));
+
+    let (window, mut cx) = open(&place, cx);
+
+    // In the middle of the screen of the tests, of 1920 by 1080.
+    assert_eq!(
+        bounds(window, &mut cx),
+        windowed(480.0, 220.0, 960.0, 640.0).bounds
+    );
+}
+
+#[gpui::test]
+fn a_window_on_a_screen_that_is_gone_opens_on_the_main_screen(cx: &mut TestAppContext) {
+    let place = Place::new();
+    place.save(&Session {
+        windows: vec![windowed(2200.0, 100.0, 1200.0, 700.0)],
+        ..one_pane(place.path(""))
+    });
+
+    let (window, mut cx) = open(&place, cx);
+
+    assert_eq!(
+        bounds(window, &mut cx),
+        windowed(360.0, 190.0, 1200.0, 700.0).bounds
+    );
 }

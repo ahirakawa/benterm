@@ -996,6 +996,65 @@ impl Git {
             .map_err(|error| TaskError::new(format!("the worktree was not removed: {error}")))
     }
 
+    /// How many commits at the head of the worktree of `task` and on its
+    /// branch no remote-tracking branch has: those not pushed.
+    pub(crate) fn unpushed(&self, task: &Task) -> Result<usize, TaskError> {
+        let name = ref_of(&task.branch);
+        let branch = self.holds(
+            &task.repository,
+            &args(["show-ref", "--verify", "--quiet", &name]),
+        )?;
+        let mut count = vec!["rev-list", "--count", "HEAD"];
+        count.extend(branch.then_some(name.as_str()));
+        count.extend(["--not", "--remotes"]);
+        let count: Vec<&OsStr> = count.into_iter().map(OsStr::new).collect();
+        let counted = self.text(&task.worktree, &count).map_err(|error| {
+            TaskError::new(format!(
+                "the commits that are not pushed could not be counted: {error}"
+            ))
+        })?;
+        counted
+            .parse()
+            .map_err(|_| TaskError::new(format!("git counted the commits as {counted:?}")))
+    }
+
+    /// Removes the worktree of `task`, never forced, and leaves its
+    /// branch. When git runs out of time, says what is left.
+    pub(crate) fn remove_worktree_only(&self, task: &Task) -> Result<(), TaskError> {
+        let removed = self.remove_worktree(&task.repository, &task.worktree, false);
+        let Err(error) = removed else {
+            return Ok(());
+        };
+        if !error.is_timed_out() {
+            return Err(TaskError::new(format!(
+                "git refused to remove the worktree: {error}"
+            )));
+        }
+        let folder = task.worktree.symlink_metadata().is_ok();
+        // Asked with the usual time again: listing is quick.
+        let listed = self.has_worktree(&task.repository, &task.worktree);
+        let mut left = Vec::new();
+        if folder {
+            left.push("the folder, with what git did not remove yet");
+        }
+        match listed {
+            Ok(true) => left.push("git still lists it as a worktree"),
+            Ok(false) => {}
+            Err(_) => left.push("git could not say whether it still lists it"),
+        }
+        if left.is_empty() {
+            return Ok(());
+        }
+        Err(TaskError::of_kind(
+            crate::TaskErrorKind::TimedOut,
+            format!(
+                "{error} while removing the worktree {}; left: {}",
+                task.worktree.display(),
+                left.join("; ")
+            ),
+        ))
+    }
+
     /// Deletes the branch of `task`, whatever is on it.
     pub(crate) fn delete_branch_of(&self, task: &Task) -> Result<(), TaskError> {
         let name = ref_of(&task.branch);

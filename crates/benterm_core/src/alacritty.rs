@@ -7,16 +7,19 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll as AlacrittyScroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell as AlacrittyCell, Flags};
-use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
+use alacritty_terminal::term::{ClipboardType, Config, Osc52, Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{
     Color as AlacrittyColor, CursorShape as AlacrittyCursorShape, Handler, NamedColor, Processor,
     Rgb as AlacrittyRgb, Timeout,
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::command_mark::PromptLines;
+use crate::apc::{Apc, ApcSplit};
+use crate::clipboard::CLIPBOARD_WRITE_BYTES;
+use crate::command_mark::{CommandLines, CommandPart, NoCommand, PromptLines};
 use crate::core::TerminalCore;
 use crate::event::TerminalEvent;
+use crate::images::{At, Image, Images, Placement};
 use crate::scan::{OscLimit, Scanner, Stop, TITLE_CHARS, cut_to_chars};
 use crate::screen::{
     Attributes, Cell, CellWidth, Color, Cursor, CursorShape, Damage, GridSize, KeyboardFlags,
@@ -42,6 +45,10 @@ pub struct AlacrittyCore {
     parser: Processor<NoSyncTimeout>,
     scanner: Scanner,
     osc_limit: OscLimit,
+    /// Keeps the inside of image sequences from the parsers.
+    apc: ApcSplit,
+    /// The images of both screens.
+    images: Images,
     outbox: Outbox,
     /// The start of a multi-byte character whose remaining bytes have not
     /// arrived yet. At most three bytes.
@@ -117,6 +124,92 @@ impl AlacrittyCore {
         self.prompts.record(line);
     }
 
+    /// Keeps the cursor's line as the start of the output of a command,
+    /// as [`record_prompt`](Self::record_prompt) keeps a prompt.
+    fn record_output(&mut self) {
+        if self.scrollback_limit == 0 || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let wraps = u64::from(self.term.grid().cursor.input_needs_wrap);
+        let line = self.cursor_line() + wraps;
+        self.prompts.record_output(line);
+    }
+
+    /// The lines of the last command that finished: the one before the
+    /// prompt the shell is at, or runs a command from.
+    pub fn last_command(&self, part: CommandPart) -> Result<CommandLines, NoCommand> {
+        if self.prompts.is_empty() {
+            return Err(NoCommand::NoMarks);
+        }
+        let last = self.prompts.before(u64::MAX).ok_or(NoCommand::NotYet)?;
+        let prompt = self.prompts.before(last).ok_or(NoCommand::NotYet)?;
+        self.command_at(prompt, part)
+    }
+
+    /// The lines of the command whose prompt is the last one at or above
+    /// `line`, counted as in [`prompt_before`](Self::prompt_before). A
+    /// command still running reaches to the cursor. Blank lines at the
+    /// end are left out.
+    ///
+    /// The output starts where the shell marked its start (OSC 133 ; C).
+    /// A shell that does not mark it, as bash does not, is taken to have
+    /// the prompt and the command on one line, which may wrap.
+    pub fn command_at(&self, line: u64, part: CommandPart) -> Result<CommandLines, NoCommand> {
+        if self.prompts.is_empty() {
+            return Err(NoCommand::NoMarks);
+        }
+        let prompt = self
+            .prompts
+            .before(line.saturating_add(1))
+            .ok_or(NoCommand::NotYet)?;
+        let end = match self.prompts.after(prompt) {
+            Some(next) => next,
+            None => {
+                let cursor = self.cursor_line() + 1;
+                self.prompts
+                    .output_in(prompt..cursor)
+                    .ok_or(NoCommand::NotYet)?;
+                cursor
+            }
+        };
+        let start = match part {
+            CommandPart::CommandAndOutput => prompt,
+            CommandPart::Output => self.prompts.output_in(prompt..end).unwrap_or_else(|| {
+                let mut line = prompt;
+                while self.line_row(line).is_some_and(|row| row.end.wraps()) {
+                    line += 1;
+                }
+                line + 1
+            }),
+        };
+        let cut = start < self.scrollback_evicted;
+        let start = start.max(self.scrollback_evicted).min(end);
+        let mut end = end.max(start);
+        while end > start
+            && self
+                .line_row(end - 1)
+                .is_some_and(|row| !row.end.wraps() && row.text().trim().is_empty())
+        {
+            end -= 1;
+        }
+        Ok(CommandLines {
+            lines: start..end,
+            cut,
+        })
+    }
+
+    /// The row of `line`, counted as the prompts' lines are, if it is
+    /// kept.
+    fn line_row(&self, line: u64) -> Option<Row> {
+        let index = usize::try_from(line.checked_sub(self.scrollback_evicted)?).ok()?;
+        let history = self.scrollback_len();
+        if index < history {
+            return self.scrollback_rows(index..index + 1).pop();
+        }
+        let row = u16::try_from(index - history).ok()?;
+        self.screen_rows(row..row + 1).pop()
+    }
+
     /// The cursor's line, counted as the prompts' lines are.
     fn cursor_line(&self) -> u64 {
         let row = self.term.grid().cursor.point.line.0.max(0) as u64;
@@ -138,6 +231,147 @@ impl AlacrittyCore {
         }
     }
 
+    /// Tells the width and the height of a cell in pixels, which turns
+    /// the reading of images (the kitty graphics protocol) on. A side of
+    /// zero turns it off again.
+    ///
+    /// Until this is called the image sequences are dropped unanswered,
+    /// as they were before images were read: a program that asks whether
+    /// images are shown must not be told so by a terminal that does not
+    /// draw them.
+    pub fn set_cell_pixels(&mut self, width: u16, height: u16) {
+        let cell = (width > 0 && height > 0).then(|| (u32::from(width), u32::from(height)));
+        self.apc.set_collect(cell.is_some());
+        self.images.set_cell(cell);
+    }
+
+    /// The width and the height of a cell in pixels last told with
+    /// [`set_cell_pixels`](Self::set_cell_pixels), `None` while images
+    /// are not read.
+    pub fn cell_pixels(&self) -> Option<(u32, u32)> {
+        self.images.cell()
+    }
+
+    /// Where the images of the screen in use are shown, oldest first.
+    pub fn placements(&self) -> Vec<Placement> {
+        self.images.placements()
+    }
+
+    /// The image with this [`Image::key`], if the screen in use keeps it.
+    pub fn image(&self, key: u64) -> Option<Image> {
+        self.images.image(key)
+    }
+
+    /// A number that changes whenever [`placements`](Self::placements) or
+    /// the images they show may have changed. Scrolling alone does not
+    /// change it: it changes
+    /// [`images_top_line`](Self::images_top_line) instead.
+    pub fn image_generation(&self) -> u64 {
+        self.images.generation()
+    }
+
+    /// The line of the first row of the screen, counted as
+    /// [`Placement::line`] is. With a scrollback, on the main screen,
+    /// that is how [`prompt_before`](Self::prompt_before) counts lines.
+    pub fn images_top_line(&self) -> u64 {
+        self.counted_top().unwrap_or_else(|| self.images.top())
+    }
+
+    /// How many bytes are held for images: the pixels of both screens
+    /// and what has been read of an image that is still being sent.
+    pub fn image_memory(&self) -> usize {
+        self.apc.held() + self.images.held()
+    }
+
+    /// The line of the first row of the screen, where the rows that
+    /// leave the screen are counted: on the main screen with a
+    /// scrollback.
+    fn counted_top(&self) -> Option<u64> {
+        let counted = self.scrollback_limit > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN);
+        counted.then(|| self.scrollback_evicted + self.term.grid().history_size() as u64)
+    }
+
+    /// Tells the images which screen is in use and which rows the
+    /// scrollback dropped.
+    fn sync_images(&mut self) {
+        self.images
+            .switch(self.term.mode().contains(TermMode::ALT_SCREEN));
+        if self.scrollback_limit > 0 {
+            self.images.evict(self.scrollback_evicted);
+        }
+    }
+
+    /// Runs the command of an image sequence that ended at the last byte
+    /// the parsers were given.
+    fn run_image_command(&mut self, apc: Apc) {
+        self.sync_images();
+        let cursor = self.term.grid().cursor.point;
+        let at = At {
+            top: self.counted_top(),
+            row: cursor.line.0.max(0) as u16,
+            col: cursor.column.0 as u16,
+            rows: self.size.rows,
+        };
+        let outcome = self.images.run(apc, &at);
+        if let Some(reply) = outcome.reply {
+            self.outbox.lock().pty_replies.extend_from_slice(&reply);
+        }
+        let Some((down, col)) = outcome.cursor else {
+            return;
+        };
+        // The cursor goes to the last row of the image, which scrolls the
+        // screen when the image is taller than the room below, and to the
+        // column after the image. The parser is between sequences here.
+        let mut moves = b"\x1bD".repeat(down as usize);
+        let col = (col + 1).min(u32::from(self.size.cols));
+        moves.extend_from_slice(format!("\x1b[{col}G").as_bytes());
+        self.advance_chunk(&moves);
+        let after = self.term.grid().cursor.point.line.0.max(0) as u16;
+        // Rows that left a screen whose rows are not counted are counted
+        // here. In a scrolling region they did not leave the screen.
+        let scrolled = u64::from(down).saturating_sub(u64::from(after.saturating_sub(at.row)));
+        let whole_screen = self.scroll_region == (0..usize::from(self.size.rows));
+        if at.top.is_none() && whole_screen && scrolled > 0 {
+            self.images.scrolled(scrolled);
+        }
+    }
+
+    /// Drops the placements on the rows that `CSI J` (`above` false),
+    /// `CSI 1 J` (`above` true) or `CSI 2 J` (`None`) is about to erase.
+    fn erase_images(&mut self, above: Option<bool>) {
+        self.sync_images();
+        let top = self.images_top_line();
+        let cursor = self.term.grid().cursor.point;
+        let row = cursor.line.0.max(0) as u64;
+        let rows = match above {
+            None => 0..u64::from(self.size.rows),
+            Some(true) => 0..row + 1,
+            // A cursor past the start of its row keeps the start.
+            Some(false) => row + u64::from(cursor.column.0 != 0)..u64::from(self.size.rows),
+        };
+        self.images.erase(top + rows.start..top + rows.end);
+    }
+
+    /// Feeds the parsers `bytes` without the inside of the image
+    /// sequences in them, and runs each of those where it ends.
+    fn feed_around_images(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let split = self.apc.split(bytes);
+            let kept = &bytes[..split.keep];
+            if self.utf8_carry.is_empty() {
+                self.feed_whole_chars(kept);
+            } else if !kept.is_empty() {
+                let mut joined = std::mem::take(&mut self.utf8_carry);
+                joined.extend_from_slice(kept);
+                self.feed_whole_chars(&joined);
+            }
+            if let Some(apc) = split.ended {
+                self.run_image_command(apc);
+            }
+            bytes = &bytes[split.keep + split.skip..];
+        }
+    }
+
     /// `scrollback_limit` counts rows above the screen.
     pub fn new(size: GridSize, scrollback_limit: usize) -> Self {
         let size = size.at_least_min();
@@ -145,14 +379,21 @@ impl AlacrittyCore {
             scrolling_history: scrollback_limit,
             // Claude Code and Codex need it to tell shift-enter from enter.
             kitty_keyboard: true,
+            // Writes go to the UI, which asks before it writes; reads of
+            // the clipboard are never answered.
+            osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         let outbox = Outbox::default();
         Self {
             term: Term::new(config, &Dims(size), outbox.clone()),
             parser: Processor::new(),
-            scanner: Scanner::new(scrollback_limit > 0),
+            // The scrolling region and the erases are followed without a
+            // scrollback too, for the images.
+            scanner: Scanner::new(true),
             osc_limit: OscLimit::default(),
+            apc: ApcSplit::default(),
+            images: Images::default(),
             outbox,
             utf8_carry: Vec::new(),
             size,
@@ -248,7 +489,11 @@ impl AlacrittyCore {
             return;
         }
         if self.scrollback_limit == 0 || self.term.mode().contains(TermMode::ALT_SCREEN) {
-            self.parser.advance(&mut self.term, bytes);
+            if self.images.any_placed() {
+                self.advance_counting_scrolls(bytes);
+            } else {
+                self.parser.advance(&mut self.term, bytes);
+            }
             return;
         }
         if self.scroll_region.start != 0 {
@@ -329,6 +574,47 @@ impl AlacrittyCore {
         }
     }
 
+    /// Feeds `bytes` on a screen whose rows are not counted as they leave
+    /// it, a character at a time, and tells the images how many rows left
+    /// the top. It is slower, so it is done only while an image is shown.
+    fn advance_counting_scrolls(&mut self, bytes: &[u8]) {
+        if self.scroll_region != (0..usize::from(self.size.rows)) {
+            // Rows that scroll in a region do not take an image with them.
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        let last_row = usize::from(self.size.rows) - 1;
+        let mut scrolled = 0;
+        let mut remaining = bytes;
+        let mut prev_esc = false;
+        while !remaining.is_empty() {
+            let take = next_utf8_boundary(remaining, 1);
+            let (chunk, rest) = remaining.split_at(take);
+            remaining = rest;
+            let before_cursor = self.term.grid().cursor.point;
+            let before_wrap = self.term.grid().cursor.input_needs_wrap;
+            let line_wrap = self.term.mode().contains(TermMode::LINE_WRAP);
+            self.parser.advance(&mut self.term, chunk);
+            if before_cursor.line.0.max(0) as usize == last_row {
+                let after_cursor = self.term.grid().cursor.point;
+                let is_linefeed =
+                    matches!(chunk, [0x0a..=0x0c]) || (prev_esc && matches!(chunk, [b'D' | b'E']));
+                let printable = !chunk[0].is_ascii_control();
+                let wrapped = line_wrap
+                    && printable
+                    && (before_wrap || before_cursor.column.0 + 1 == usize::from(self.size.cols))
+                    && after_cursor.column.0 < before_cursor.column.0;
+                if is_linefeed || wrapped {
+                    scrolled += 1;
+                }
+            }
+            prev_esc = chunk == [0x1b];
+        }
+        if scrolled > 0 {
+            self.images.scrolled(scrolled);
+        }
+    }
+
     /// Feeds `bytes` to the parsers, except for a multi-byte character cut
     /// off at the end, which is kept for the next call.
     ///
@@ -350,8 +636,10 @@ impl AlacrittyCore {
                 }
                 Some(Stop::Event(event)) => {
                     self.advance_chunk(&rest[..read]);
-                    if event == TerminalEvent::PromptStarted {
-                        self.record_prompt();
+                    match event {
+                        TerminalEvent::PromptStarted => self.record_prompt(),
+                        TerminalEvent::CommandStarted { .. } => self.record_output(),
+                        _ => {}
                     }
                     self.outbox.lock().events.push(event);
                 }
@@ -375,6 +663,7 @@ impl AlacrittyCore {
                     self.primary_scrollback_len = 0;
                     self.scroll_region = 0..usize::from(self.size.rows);
                     self.prompts.clear();
+                    self.images.reset();
                     self.outbox
                         .lock()
                         .events
@@ -394,6 +683,7 @@ impl AlacrittyCore {
                     self.advance_chunk(&rest[..read - 1]);
                     let erased = (!self.term.mode().contains(TermMode::ALT_SCREEN))
                         .then(|| self.erased_lines(above));
+                    self.erase_images(Some(above));
                     self.parser.advance(&mut self.term, &rest[read - 1..read]);
                     if let Some(lines) = erased {
                         self.prompts.forget(lines);
@@ -401,6 +691,7 @@ impl AlacrittyCore {
                 }
                 Some(Stop::ClearScreen) => {
                     self.advance_chunk(&rest[..read - 1]);
+                    self.erase_images(None);
                     let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
                     if alt || self.scrollback_limit == 0 {
                         self.parser.advance(&mut self.term, &rest[read - 1..read]);
@@ -431,7 +722,14 @@ impl AlacrittyCore {
                     self.advance_chunk(&rest[..read - 1]);
                     let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
                     if alt || self.scrollback_limit == 0 {
+                        let rows = usize::from(self.size.rows);
+                        let top_row = self.term.grid().cursor.point.line.0 == 0;
                         self.parser.advance(&mut self.term, &rest[read - 1..read]);
+                        // The rows that leave the top, as below, where
+                        // the images count them.
+                        if self.scroll_region == (0..rows) && (!delete || top_row) {
+                            self.images.scrolled(count.min(rows) as u64);
+                        }
                     } else {
                         let before_hist = self.term.grid().history_size();
                         let cursor_line = self.term.grid().cursor.point.line.0 as usize;
@@ -486,6 +784,7 @@ impl AlacrittyCore {
                         self.primary_scrollback_len = 0;
                         self.scroll_region = 0..usize::from(self.size.rows);
                     }
+                    self.sync_images();
                 }
                 Some(Stop::Repeat { count }) => {
                     // More of one character than the screen has cells
@@ -574,16 +873,10 @@ impl TerminalCore for AlacrittyCore {
         while !bytes.is_empty() {
             // What an OSC has beyond its limit reaches neither parser.
             let (keep, skip) = self.osc_limit.split(bytes);
-            let kept = &bytes[..keep];
-            if self.utf8_carry.is_empty() {
-                self.feed_whole_chars(kept);
-            } else if !kept.is_empty() {
-                let mut joined = std::mem::take(&mut self.utf8_carry);
-                joined.extend_from_slice(kept);
-                self.feed_whole_chars(&joined);
-            }
+            self.feed_around_images(&bytes[..keep]);
             bytes = &bytes[keep + skip..];
         }
+        self.sync_images();
     }
 
     fn resize(&mut self, size: GridSize) {
@@ -601,6 +894,7 @@ impl TerminalCore for AlacrittyCore {
         if same_width && primary && self.scrollback_limit > 0 {
             self.scrollback_evicted += before.saturating_sub(self.cursor_line());
         }
+        self.sync_images();
     }
 
     fn size(&self) -> GridSize {
@@ -936,9 +1230,15 @@ impl EventListener for Outbox {
                     pending.pty_replies.extend_from_slice(answer.as_bytes());
                 }
             }
+            // Only the clipboard: macOS has no primary selection.
+            Event::ClipboardStore(ClipboardType::Clipboard, text)
+                if text.len() <= CLIPBOARD_WRITE_BYTES =>
+            {
+                pending.events.push(TerminalEvent::ClipboardWrite(text));
+            }
             // Text-area-size queries need the cell size in pixels, which the
-            // core does not know; clipboard access and the bell are not part
-            // of `TerminalCore` yet.
+            // core does not know; reads of the clipboard are not answered,
+            // and the bell is not part of `TerminalCore` yet.
             _ => {}
         }
     }

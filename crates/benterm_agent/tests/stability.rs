@@ -110,7 +110,9 @@ fn run(steps: &[(u64, Input)]) -> Vec<(Duration, AgentState)> {
         elapsed += Duration::from_millis(*ms);
         match input {
             Input::Screen(state) => detector.observe_screen(screens.get(*state), start + elapsed),
-            Input::Hook(state) => detector.observe_hook(&hook_for(*state), start + elapsed),
+            Input::Hook(state) => {
+                detector.observe_hook(&hook_for(*state), start + elapsed);
+            }
         }
         out.push((elapsed, detector.state()));
     }
@@ -235,7 +237,9 @@ proptest! {
             now += Duration::from_millis(*ms);
             match input {
                 Input::Screen(state) => detector.observe_screen(screens.get(*state), now),
-                Input::Hook(state) => detector.observe_hook(&hook_for(*state), now),
+                Input::Hook(state) => {
+                detector.observe_hook(&hook_for(*state), now);
+            }
             }
         }
         now += Duration::from_millis(1);

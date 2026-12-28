@@ -684,3 +684,49 @@ fn the_mark_of_a_program_is_white_unless_its_square_is_light() {
         assert_eq!(ProgramColors::mark_on(square), Rgb(0, 0, 0), "{square:?}");
     }
 }
+
+#[test]
+fn the_theme_carries_the_shape_and_the_cards_of_the_mock() {
+    let theme = Theme::default();
+    assert_eq!(theme.shape, benterm_config::Shape::default());
+    assert_eq!(theme.card.face, Rgb(0x2d, 0x2f, 0x34));
+    assert_eq!(theme.card.border, Rgb(0x39, 0x3b, 0x41));
+}
+
+#[test]
+fn the_cards_of_the_light_appearance_take_the_light_scheme() {
+    let config = parse("[light]\ntheme = \"solarized-light\"")
+        .unwrap()
+        .config
+        .for_appearance(benterm_config::Appearance::Light);
+    let theme = Theme::from_config(&config);
+    assert_eq!(theme.card.face, Rgb(0xff, 0xff, 0xff));
+    let border = config.palette.border;
+    assert_eq!(theme.card.border, Rgb(border.r, border.g, border.b));
+}
+
+#[test]
+fn the_cards_follow_the_palette_the_user_wrote() {
+    let theme = from_toml("[palette]\nelevated = \"#123456\"\nborder = \"#abcdef\"");
+    assert_eq!(theme.card.face, Rgb(0x12, 0x34, 0x56));
+    assert_eq!(theme.card.border, Rgb(0xab, 0xcd, 0xef));
+}
+
+/// The new values are only carried: what is drawn today keeps its
+/// corners, gaps and colors when nothing is set.
+#[test]
+fn without_settings_what_is_drawn_today_looks_as_before() {
+    use benterm_ui::theme::{RADIUS_CARD, RADIUS_CONTROL, RADIUS_PANEL};
+    assert_eq!(RADIUS_CONTROL, 4.);
+    assert_eq!(RADIUS_CARD, 6.);
+    assert_eq!(RADIUS_PANEL, 8.);
+    assert_eq!(benterm_ui::design::PANE_GAP, 6.);
+    let theme = Theme::default();
+    assert_eq!(theme.terminal.padding, 10.);
+    assert_eq!(theme.sidebar.background, Rgb(0x25, 0x26, 0x2a));
+    assert_eq!(theme.tabs.active_background, Rgb(0x1e, 0x1f, 0x22));
+    assert_eq!(theme.panes.divider, Rgb(0x39, 0x3b, 0x41));
+    assert_eq!(theme.panes.header_background, Rgb(0x25, 0x26, 0x2a));
+    assert_eq!(theme.menu.background, Rgb(0x2d, 0x2f, 0x34));
+    assert_eq!(theme.menu.border, Rgb(0x39, 0x3b, 0x41));
+}

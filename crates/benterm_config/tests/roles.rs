@@ -654,12 +654,118 @@ fn a_mode_agy_does_not_have_is_a_warning() {
 }
 
 #[test]
-fn the_warning_for_an_unknown_agent_names_antigravity_too() {
+fn the_args_of_a_role_take_the_values_of_a_launch() {
+    let role = Role {
+        args: vec![
+            "--add-dir".into(),
+            "{home}".into(),
+            "--append-system-prompt=see {home}/MEMORY.md".into(),
+            "{other}".into(),
+        ],
+        ..reviewer()
+    };
+    assert_eq!(
+        role.args_with(&[("home", "/home/u/bots/keeper")]),
+        [
+            "--add-dir",
+            "/home/u/bots/keeper",
+            "--append-system-prompt=see /home/u/bots/keeper/MEMORY.md",
+            "{other}",
+        ]
+    );
+    // A launch without the value keeps the word as it is.
+    assert_eq!(role.args_with(&[]), role.args);
+    assert_eq!(&role.launch_options()[4..], role.args.as_slice());
+}
+
+const CODER: &str = r#"
+name = "coder"
+agent = "pi"
+model = "made-up-model"
+prompt = "- 直して報告する"
+"#;
+
+#[test]
+fn a_pi_role_starts_pi_with_its_model_and_prompt() {
+    let dir = dir_with(&[("coder.toml", CODER)]);
+    let mut roles = load_roles(dir.path());
+    assert_eq!(roles.warnings, []);
+    let role = Role {
+        worker_rules: None,
+        ..roles.roles.remove(0)
+    };
+    assert_eq!(role.agent, Agent::Pi);
+    assert_eq!(role.agent.name(), "pi");
+    // Pi takes the prompt after --, so one that starts with - is no option.
+    assert_eq!(
+        role.command("PR #1 を見る"),
+        [
+            "pi",
+            "--model",
+            "made-up-model",
+            "--",
+            "- 直して報告する\n\nPR #1 を見る"
+        ]
+    );
+}
+
+#[test]
+fn an_opencode_role_starts_opencode_with_its_prompt() {
+    let text = CODER
+        .replace("\"pi\"", "\"opencode\"")
+        .replace("model = \"made-up-model\"\n", "");
+    let dir = dir_with(&[("coder.toml", &text)]);
+    let mut roles = load_roles(dir.path());
+    assert_eq!(roles.warnings, []);
+    let role = Role {
+        worker_rules: None,
+        ..roles.roles.remove(0)
+    };
+    assert_eq!(role.agent, Agent::OpenCode);
+    assert_eq!(role.agent.name(), "opencode");
+    assert_eq!(
+        role.command("PR #1 を見る"),
+        ["opencode", "--prompt", "- 直して報告する\n\nPR #1 を見る"]
+    );
+}
+
+/// The command of OpenCode's terminal UI takes no model: it is chosen
+/// in OpenCode itself.
+#[test]
+fn a_model_for_opencode_is_a_warning() {
+    let text = CODER.replace("\"pi\"", "\"opencode\"");
+    let dir = dir_with(&[("coder.toml", &text)]);
+    let roles = load_roles(dir.path());
+    assert_eq!(roles.roles, []);
+    let text = roles.warnings[0].to_string();
+    assert!(text.contains("opencode takes no model"), "{text}");
+}
+
+/// Neither has a mode of its own that a role could choose.
+#[test]
+fn a_mode_for_opencode_or_pi_is_a_warning() {
+    for (agent, program) in [("opencode", "opencode"), ("pi", "pi")] {
+        let text = CODER
+            .replace("\"pi\"", &format!("\"{agent}\""))
+            .replace("model = \"made-up-model\"", "permission_mode = \"auto\"");
+        let dir = dir_with(&[("coder.toml", &text)]);
+        let roles = load_roles(dir.path());
+        assert_eq!(roles.roles, [], "{agent}");
+        let text = roles.warnings[0].to_string();
+        assert!(
+            text.contains(&format!("{program} takes no permission_mode")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn the_warning_for_an_unknown_agent_names_opencode_and_pi_too() {
     let bad = REVIEWER.replace("\"claude\"", "\"gemini\"");
     let dir = dir_with(&[("reviewer.toml", &bad)]);
     let text = load_roles(dir.path()).warnings[0].to_string();
     assert!(
-        text.contains("\"claude\", \"codex\" or \"antigravity\""),
+        text.contains("\"claude\", \"codex\", \"antigravity\", \"opencode\" or \"pi\""),
         "{text}"
     );
 }

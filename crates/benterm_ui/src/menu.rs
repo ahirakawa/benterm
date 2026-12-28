@@ -7,12 +7,14 @@
 //! keys an item shows are read from the bindings of its action when the
 //! menu bar is set.
 
-use benterm_config::Role;
+use benterm_config::{Layout, Role};
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, PromptButton, PromptLevel, actions};
 
 use crate::browser::OpenBrowser;
 use crate::command_palette::ToggleCommandPalette;
+use crate::layouts::OpenLayout;
 use crate::main_view::{ToggleDiff, ToggleIssues, ToggleProgressBoard};
+use crate::pane_search::SearchAllPanes;
 use crate::roles::role_label;
 use crate::terminal_search::OpenSearch;
 use crate::terminal_view::EnterCopyMode;
@@ -49,11 +51,12 @@ pub fn bind_keys(cx: &mut App) {
 
 /// The menus of the menu bar, from left to right.
 pub fn menus() -> Vec<Menu> {
-    menus_with_roles(&[])
+    menus_with(&[], &[])
 }
 
-/// [`menus`] with the roles the Tab menu starts, if there are any.
-pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
+/// [`menus`] with the roles the Tab menu starts and the layouts the
+/// Workspace menu opens, if there are any.
+pub fn menus_with(roles: &[Role], layouts: &[Layout]) -> Vec<Menu> {
     let mut tab = vec![MenuItem::action("New Tab", NewTab)];
     if !roles.is_empty() {
         let items = roles
@@ -71,9 +74,27 @@ pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
         MenuItem::action("Next Tab", SelectNextTab),
         MenuItem::action("Previous Tab", SelectPreviousTab),
     ]);
+    let mut workspace = vec![MenuItem::action("New Workspace", NewWorkspace)];
+    if !layouts.is_empty() {
+        let items = layouts
+            .iter()
+            .map(|layout| MenuItem::action(layout.name.clone(), OpenLayout(layout.name.clone())));
+        workspace.push(MenuItem::submenu(
+            Menu::new("New Workspace with Layout").items(items),
+        ));
+    }
+    workspace.extend([
+        MenuItem::action("New Task…", NewTask),
+        MenuItem::action("Rename Workspace", RenameWorkspace),
+        MenuItem::action("Close Workspace", CloseWorkspace),
+        MenuItem::separator(),
+        MenuItem::action("Next Workspace", SelectNextWorkspace),
+        MenuItem::action("Previous Workspace", SelectPreviousWorkspace),
+    ]);
     vec![
         Menu::new(APP_NAME).items([
             MenuItem::action(format!("About {APP_NAME}"), About),
+            MenuItem::action("Settings…", crate::settings_view::ShowSettings),
             MenuItem::separator(),
             MenuItem::action(format!("Quit {APP_NAME}"), Quit),
         ]),
@@ -91,14 +112,17 @@ pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
             MenuItem::action("Find…", OpenSearch),
+            MenuItem::action("Find in All Panes…", SearchAllPanes),
             MenuItem::action("Copy Mode", EnterCopyMode),
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Palette", ToggleCommandPalette),
+            MenuItem::action("Keys", crate::key_help::ShowKeys),
             MenuItem::separator(),
             MenuItem::action("Diff", ToggleDiff),
             MenuItem::action("Progress", ToggleProgressBoard),
             MenuItem::action("Issues", ToggleIssues),
+            MenuItem::action("Capture Issue…", crate::issue_capture::CaptureIssue),
             MenuItem::separator(),
             MenuItem::action("File Browser", ToggleFileBrowser),
         ]),
@@ -111,15 +135,7 @@ pub fn menus_with_roles(roles: &[Role]) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Close Session", CloseSession),
         ]),
-        Menu::new("Workspace").items([
-            MenuItem::action("New Workspace", NewWorkspace),
-            MenuItem::action("New Task…", NewTask),
-            MenuItem::action("Rename Workspace", RenameWorkspace),
-            MenuItem::action("Close Workspace", CloseWorkspace),
-            MenuItem::separator(),
-            MenuItem::action("Next Workspace", SelectNextWorkspace),
-            MenuItem::action("Previous Workspace", SelectPreviousWorkspace),
-        ]),
+        Menu::new("Workspace").items(workspace),
     ]
 }
 

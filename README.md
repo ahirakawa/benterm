@@ -5,8 +5,10 @@
 A personal macOS terminal for running Claude Code and Codex side by side.
 
 - Panes, tabs and workspaces, saved and restored across restarts.
-- Each pane shows whether its agent (Claude Code, Codex or Antigravity) is working, waiting for you, or done, and the sidebar lists every agent.
-- A program that tells how far its work is (OSC 7501 `progress`) has the percent on its row in the sidebar and on its tab, and the parts it reports under their own ids listed under its row.
+- Each pane shows whether its agent (Claude Code, Codex, Antigravity, OpenCode or Pi) is working, waiting for you, or done.
+- Under the tabs, each agent of the open workspace has a card. An agent of another workspace is in `ほか N 件` at the end of the cards, only while it waits for you or stopped on an error.
+- At the left of the window, each workspace in use has a round mark. While an agent of any workspace waits for you or stopped on an error, a thin colored line is drawn around the window.
+- A program that tells how far its work is (OSC 7501 `progress`) has the percent on its tab. With `crew_shelf = false` in `[ui]` of the settings, the sidebar lists the agents, and the row has the percent too, with the parts the program reports under their own ids listed under it.
 - An agent can start other agents and hand them work with the `benterm` command. After a restart, a child shown in a tab is the child of its parent again, and the parent is told which children the restart stopped.
 - A task gets its own git branch, worktree and workspace.
 
@@ -73,6 +75,9 @@ cargo xtask install
 | ⌘⇧T | Reopen the pane or tab closed last |
 | ⌘⇧B | Progress board |
 | ⌘⇧N | New task |
+| ⌘⇧F | Search the terminals of all panes, their scrollback too |
+| ⌘/ | The keys |
+| ⌘, | The settings in use |
 | ⌘C on part of an agent's answer | Copy it as the agent wrote it, without the line breaks of the screen's wrapping |
 | ↑ ↓, ↩, ⌘↩ in a report | Move between the choices, choose one, send the answers |
 

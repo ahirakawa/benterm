@@ -12,7 +12,7 @@ pub use benterm_github::{
 };
 
 use benterm_core::Rgb;
-use benterm_task::LocalIssuesError;
+use benterm_task::{IssueRank, LocalIssue, LocalIssuePriority, LocalIssuesError};
 
 use crate::tasks::IssueAgentState;
 use crate::theme::BoardTheme;
@@ -41,6 +41,9 @@ pub enum IssueNodeStatus {
 /// The headings the issues are listed under, in their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IssueGroup {
+    /// Local issues without a priority and without a task, which the
+    /// user is yet to look at. The issues of GitHub have no such heading.
+    Inbox,
     /// An agent waits for the user, stopped on an error, or has ended its
     /// turn; or the task has no agent.
     NeedsAttention,
@@ -51,7 +54,17 @@ pub enum IssueGroup {
 }
 
 impl IssueGroup {
+    /// The headings of the issues of GitHub.
     pub const ALL: [IssueGroup; 5] = [
+        Self::NeedsAttention,
+        Self::Working,
+        Self::Ready,
+        Self::NotReady,
+        Self::Done,
+    ];
+    /// The headings of the local issues.
+    pub const LOCAL: [IssueGroup; 6] = [
+        Self::Inbox,
         Self::NeedsAttention,
         Self::Working,
         Self::Ready,
@@ -61,6 +74,7 @@ impl IssueGroup {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Inbox => "Inbox",
             Self::NeedsAttention => "Needs attention",
             Self::Working => "Working",
             Self::Ready => "Ready",
@@ -152,6 +166,16 @@ pub struct IssueNode {
     pub external_blocking: Vec<IssueRef>,
     /// Closing pull requests for this issue (kept for detail view).
     pub closing_prs: Vec<PullRequest>,
+    /// What a local issue is put in order by. None for an issue of
+    /// GitHub.
+    pub local: Option<LocalRank>,
+}
+
+/// What a local issue says that the list puts it in order by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalRank {
+    pub priority: Option<LocalIssuePriority>,
+    pub created_at_ms: Option<u64>,
 }
 
 /// Summary counts of direct child issues of an Epic.
@@ -203,7 +227,15 @@ impl IssueNode {
         if self.is_epic || self.has_sub_issues {
             return None;
         }
-        self.status.group()
+        let group = self.status.group()?;
+        let unsorted = self.local.is_some_and(|local| local.priority.is_none());
+        Some(
+            if unsorted && matches!(group, IssueGroup::Ready | IssueGroup::NotReady) {
+                IssueGroup::Inbox
+            } else {
+                group
+            },
+        )
     }
 }
 
@@ -293,36 +325,96 @@ pub fn epics(model: &IssueGraphModel) -> Vec<u64> {
         .collect()
 }
 
+/// Whether the issues of `model` are those of a local file.
+fn is_local(model: &IssueGraphModel) -> bool {
+    crate::local_issues::local_root(&model.repository).is_some()
+}
+
+/// Puts on each node of the local issues of `model` what `issue` gives
+/// of it: its priority and the time it was made.
+pub fn rank_local_issues(model: &mut IssueGraphModel, issue: impl Fn(u64) -> Option<LocalIssue>) {
+    if !is_local(model) {
+        return;
+    }
+    for node in &mut model.nodes {
+        node.local = issue(node.number).map(|issue| LocalRank {
+            priority: issue.priority,
+            created_at_ms: issue.created_at_ms,
+        });
+    }
+}
+
 /// The issues of each heading of the list, every heading in its order,
-/// of the children of `epic` alone when it is given. The ready issues
-/// that most others wait for come first; the rest are in the order of
-/// their numbers.
-pub fn list_rows(model: &IssueGraphModel, epic: Option<u64>) -> [(IssueGroup, Vec<u64>); 5] {
+/// of the children of `epic` alone when it is given. Local issues are
+/// put in the order of [`IssueRank`] under every heading but Done. Of
+/// the issues of GitHub, the ready issues that most others wait for
+/// come first; the rest are in the order of their numbers.
+pub fn list_rows(model: &IssueGraphModel, epic: Option<u64>) -> Vec<(IssueGroup, Vec<u64>)> {
     let shown: Option<HashSet<u64>> =
         epic.map(|epic| children_of(model, epic).map(|child| child.number).collect());
-    IssueGroup::ALL.map(|group| {
-        let mut nodes: Vec<&IssueNode> = model
-            .nodes
-            .iter()
-            .filter(|node| node.group() == Some(group))
-            .filter(|node| {
-                shown
-                    .as_ref()
-                    .is_none_or(|shown| shown.contains(&node.number))
-            })
-            .collect();
-        nodes.sort_by_key(|node| node.number);
-        if group == IssueGroup::Ready {
-            nodes.sort_by_key(|node| std::cmp::Reverse(waiting_for(model, node)));
-        }
-        (group, nodes.into_iter().map(|node| node.number).collect())
-    })
+    let local = is_local(model);
+    let groups: &[IssueGroup] = if local {
+        &IssueGroup::LOCAL
+    } else {
+        &IssueGroup::ALL
+    };
+    let rank = |node: &IssueNode| IssueRank {
+        priority: node.local.and_then(|local| local.priority),
+        waiting: waiting_for(model, node),
+        created_at_ms: node.local.and_then(|local| local.created_at_ms),
+        number: node.number,
+    };
+    groups
+        .iter()
+        .map(|&group| {
+            let mut nodes: Vec<&IssueNode> = model
+                .nodes
+                .iter()
+                .filter(|node| node.group() == Some(group))
+                .filter(|node| {
+                    shown
+                        .as_ref()
+                        .is_none_or(|shown| shown.contains(&node.number))
+                })
+                .collect();
+            nodes.sort_by_key(|node| node.number);
+            if local && group != IssueGroup::Done {
+                nodes.sort_by_key(|node| rank(node));
+            } else if group == IssueGroup::Ready {
+                nodes.sort_by_key(|node| std::cmp::Reverse(waiting_for(model, node)));
+            }
+            (group, nodes.into_iter().map(|node| node.number).collect())
+        })
+        .collect()
+}
+
+/// The ready issue to give an agent of those `assignable` says may be:
+/// of local issues the first in the order of the list, and of the
+/// issues of GitHub the one of the least number.
+pub fn next_ready(model: &IssueGraphModel, assignable: impl Fn(u64) -> bool) -> Option<u64> {
+    if is_local(model) {
+        return list_rows(model, None)
+            .into_iter()
+            .find(|(group, _)| *group == IssueGroup::Ready)?
+            .1
+            .into_iter()
+            .find(|number| assignable(*number));
+    }
+    model
+        .nodes
+        .iter()
+        .filter(|node| node.group() == Some(IssueGroup::Ready))
+        .map(|node| node.number)
+        .filter(|number| assignable(*number))
+        .min()
 }
 
 /// What is going on with the issue of a row, said in a sentence. An Epic
 /// or a parent has no row.
 pub fn issue_note(model: &IssueGraphModel, node: &IssueNode) -> Option<String> {
-    node.group()?;
+    if node.group()? == IssueGroup::Inbox {
+        return Some("優先度がまだありません".to_owned());
+    }
     Some(match node.status {
         IssueNodeStatus::Waiting => "エージェントが返事を待っています".to_owned(),
         IssueNodeStatus::Error => "エージェントがエラーで止まりました".to_owned(),
@@ -361,8 +453,9 @@ pub fn issue_note(model: &IssueGraphModel, node: &IssueNode) -> Option<String> {
 pub fn next_action(model: &IssueGraphModel, node: &IssueNode) -> Option<IssueAction> {
     match node.group()? {
         IssueGroup::NeedsAttention | IssueGroup::Working => Some(IssueAction::ShowTerminal),
+        IssueGroup::Inbox if node.status == IssueNodeStatus::Ready => Some(IssueAction::NewTask),
         IssueGroup::Ready => Some(IssueAction::NewTask),
-        IssueGroup::NotReady => open_blockers(model, node)
+        IssueGroup::Inbox | IssueGroup::NotReady => open_blockers(model, node)
             .into_iter()
             .find(|(_, status)| status.is_some())
             .map(|(number, _)| IssueAction::Select(number)),
@@ -520,6 +613,7 @@ pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -
         external_blocked_by: epic.issue.blocked_by.clone(),
         external_blocking: epic.issue.blocking.clone(),
         closing_prs: epic.issue.closing_prs.clone(),
+        local: None,
     });
 
     for child in &epic.sub_issues {
@@ -580,6 +674,7 @@ pub fn build_model(epic: &Epic, agent_states: &BTreeMap<u64, IssueAgentState>) -
             external_blocked_by,
             external_blocking,
             closing_prs: child.closing_prs.clone(),
+            local: None,
         });
     }
 
@@ -684,6 +779,7 @@ pub fn build_repository_model(
             external_blocked_by,
             external_blocking,
             closing_prs: issue.closing_prs.clone(),
+            local: None,
         });
     }
 
@@ -1045,6 +1141,11 @@ pub fn error_guidance(error: &GithubError) -> (String, String) {
             "Issue の番号、リポジトリ、アクセス権限を確かめて、Open Epic から開き直してください。"
                 .to_owned(),
         ),
+        GithubError::IssueNotFound { repository, number } => (
+            format!("{repository} に Issue #{number} が見つかりませんでした。"),
+            "Issue の番号、リポジトリ、アクセス権限（gh auth status）を確かめてください。"
+                .to_owned(),
+        ),
         GithubError::RepositoryNotFound { repository } => (
             format!("リポジトリ {repository} が見つかりませんでした。"),
             "リポジトリ名とアクセス権限（gh auth status）を確かめてから、もう一度試してください。"
@@ -1150,6 +1251,7 @@ pub fn made_up_epic() -> (Epic, BTreeMap<u64, IssueAgentState>) {
         state: PullRequestState::Draft,
         head_ref_name: "issue-122".into(),
         url: "https://github.com/example/api/pull/134".into(),
+        checks: Default::default(),
     });
 
     let mut states = BTreeMap::new();
@@ -1846,7 +1948,10 @@ mod tests {
         // waits for it.
         let model = build_model(&grouped_epic(), &BTreeMap::new());
         let rows = list_rows(&model, None);
-        assert_eq!(rows.clone().map(|(group, _)| group), IssueGroup::ALL);
+        assert_eq!(
+            rows.iter().map(|(group, _)| *group).collect::<Vec<_>>(),
+            IssueGroup::ALL
+        );
         let numbers = |group: IssueGroup| {
             rows.iter()
                 .find(|(g, _)| *g == group)
@@ -1924,5 +2029,125 @@ mod tests {
         assert_eq!(list_rows(&model, None)[2].1, [2, 3]);
         assert_eq!(list_rows(&model, Some(1))[2].1, [2]);
         assert_eq!(epics(&model), [1]);
+    }
+
+    /// Local issues of every priority, with the times they were made,
+    /// as the Issues tab has them.
+    fn ranked_local_model(states: &BTreeMap<u64, IssueAgentState>) -> IssueGraphModel {
+        let issues = benterm_task::parse_local_issues(
+            br#"{"version": 1, "issues": [
+                {"number": 1, "title": "Low", "priority": "low", "created_at_ms": 100},
+                {"number": 2, "title": "High, newer", "priority": "high", "created_at_ms": 300},
+                {"number": 3, "title": "High, older", "priority": "high", "created_at_ms": 200},
+                {"number": 4, "title": "Normal, waited for", "priority": "normal", "created_at_ms": 400},
+                {"number": 5, "title": "Blocked, high", "priority": "high", "blocked_by": [4], "created_at_ms": 50},
+                {"number": 6, "title": "Blocked, low", "priority": "low", "blocked_by": [4, 12]},
+                {"number": 7, "title": "No priority"},
+                {"number": 8, "title": "No priority, blocked", "blocked_by": [4]},
+                {"number": 9, "title": "Unknown priority", "priority": "urgent"},
+                {"number": 10, "title": "Closed", "state": "closed"},
+                {"number": 11, "title": "No priority, at work"},
+                {"number": 12, "title": "High, waited for", "priority": "high", "created_at_ms": 500},
+                {"number": 13, "title": "Blocked, high, made before", "priority": "high", "blocked_by": [4]}
+            ]}"#,
+        )
+        .unwrap();
+        let repo_issues =
+            crate::local_issues::local_repository_issues(&local_repository(), &issues);
+        let mut model = build_repository_model(&repo_issues, states);
+        rank_local_issues(&mut model, |number| issues.issue(number).cloned());
+        model
+    }
+
+    fn rows_of(rows: &[(IssueGroup, Vec<u64>)], group: IssueGroup) -> Vec<u64> {
+        rows.iter()
+            .find(|(g, _)| *g == group)
+            .map(|(_, numbers)| numbers.clone())
+            .unwrap_or_else(|| panic!("no heading {group:?}"))
+    }
+
+    #[test]
+    fn local_issues_without_a_priority_are_in_the_inbox_above_the_rest() {
+        let mut states = BTreeMap::new();
+        states.insert(11, IssueAgentState::Working);
+        let model = ranked_local_model(&states);
+        let rows = list_rows(&model, None);
+        assert_eq!(
+            rows.iter().map(|(group, _)| *group).collect::<Vec<_>>(),
+            [
+                IssueGroup::Inbox,
+                IssueGroup::NeedsAttention,
+                IssueGroup::Working,
+                IssueGroup::Ready,
+                IssueGroup::NotReady,
+                IssueGroup::Done,
+            ]
+        );
+        assert_eq!(IssueGroup::Inbox.label(), "Inbox");
+        // An unknown priority is no priority.
+        assert_eq!(rows_of(&rows, IssueGroup::Inbox), [7, 8, 9]);
+        // An issue whose agent is at work stays where it is shown.
+        assert_eq!(rows_of(&rows, IssueGroup::Working), [11]);
+        assert_eq!(rows_of(&rows, IssueGroup::Done), [10]);
+        let note = |number| issue_note(&model, model.node(number).unwrap());
+        assert_eq!(note(7).as_deref(), Some("優先度がまだありません"));
+        assert_eq!(
+            model.node(2).unwrap().local.unwrap().priority,
+            Some(benterm_task::LocalIssuePriority::High)
+        );
+    }
+
+    #[test]
+    fn ready_and_not_ready_local_issues_are_by_priority_then_waiting_then_age() {
+        let model = ranked_local_model(&BTreeMap::new());
+        let rows = list_rows(&model, None);
+        // High: #12 is waited for, then #3 is older than #2. Then the
+        // normal #4 and the low #1.
+        assert_eq!(rows_of(&rows, IssueGroup::Ready), [12, 3, 2, 4, 1]);
+        // #13 has no time and is taken to be the oldest.
+        assert_eq!(rows_of(&rows, IssueGroup::NotReady), [13, 5, 6]);
+    }
+
+    #[test]
+    fn the_ready_issue_to_give_an_agent_is_the_first_of_the_order() {
+        let model = ranked_local_model(&BTreeMap::new());
+        assert_eq!(next_ready(&model, |_| true), Some(12));
+        assert_eq!(next_ready(&model, |number| number != 12), Some(3));
+        // The inbox is not taken from.
+        assert_eq!(next_ready(&model, |number| number == 7), None);
+
+        // On GitHub it is the least number, as before, and the list
+        // keeps its headings and its order.
+        let repo_issues = RepositoryIssues {
+            repository: Repository {
+                owner: "example".to_owned(),
+                name: "repo".to_owned(),
+            },
+            issues: vec![
+                issue(2, "Alone", IssueState::Open, vec![], vec![]),
+                issue(
+                    3,
+                    "Waited for",
+                    IssueState::Open,
+                    vec![],
+                    vec![issue_ref(4, IssueState::Open)],
+                ),
+                issue(
+                    4,
+                    "Waits",
+                    IssueState::Open,
+                    vec![issue_ref(3, IssueState::Open)],
+                    vec![],
+                ),
+            ],
+        };
+        let model = build_repository_model(&repo_issues, &BTreeMap::new());
+        let rows = list_rows(&model, None);
+        assert_eq!(
+            rows.iter().map(|(group, _)| *group).collect::<Vec<_>>(),
+            IssueGroup::ALL
+        );
+        assert_eq!(rows_of(&rows, IssueGroup::Ready), [3, 2]);
+        assert_eq!(next_ready(&model, |_| true), Some(2));
     }
 }

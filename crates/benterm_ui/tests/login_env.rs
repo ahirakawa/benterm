@@ -397,6 +397,7 @@ fn hooks_and_reads_pass_a_spawn_waiting_for_login_env(cx: &mut TestAppContext) {
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     });
     let list = app.start(ListPanes {});
 

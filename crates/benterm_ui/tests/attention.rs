@@ -3,6 +3,10 @@
 //! workspace until the user looks at the pane, and a notification is
 //! posted when the user does not look at it.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -67,6 +71,14 @@ fn open(cx: &mut TestAppContext) -> Benterm {
         .update(&mut benterm.cx, |root, _, _| root.set_notifier(notifier))
         .unwrap();
     benterm.sent = sent;
+    benterm
+}
+
+/// Opens the window of before, whose sidebar has the rows of the
+/// Workspaces and Sessions parts.
+fn open_old(cx: &mut TestAppContext) -> Benterm {
+    let mut benterm = open(cx);
+    benterm.save_config(&old_look(""));
     benterm
 }
 
@@ -241,7 +253,7 @@ impl Benterm {
 fn an_agent_that_finishes_behind_another_tab_marks_its_pane_tab_and_workspace(
     cx: &mut TestAppContext,
 ) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let workspace = benterm.workspace();
     let behind = benterm.focused();
     let behind_tab = benterm.selected_tab();
@@ -277,7 +289,7 @@ fn an_agent_that_finishes_behind_another_tab_marks_its_pane_tab_and_workspace(
 
 #[gpui::test]
 fn the_row_of_a_workspace_says_the_state_of_its_agent(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     for (event, state) in [
         ("UserPromptSubmit", "workspace-state-0:Working"),
@@ -410,7 +422,7 @@ fn a_tag_of_another_run_or_app_goes_nowhere(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn osc_9_marks_the_pane_and_notifies_its_body(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let workspace = benterm.workspace();
     let behind = benterm.focused();
     let behind_tab = benterm.selected_tab();

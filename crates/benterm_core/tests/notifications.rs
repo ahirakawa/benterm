@@ -74,9 +74,14 @@ fn osc_777_with_another_command_is_not_a_notification() {
 #[test]
 fn osc_9_conemu_commands_are_not_notifications() {
     // OSC 9 doubles as ConEmu's command channel. Claude Code reports progress
-    // with OSC 9;4.
-    assert!(events_after(&[b"\x1b]9;4;1;50\x07"]).is_empty());
-    assert!(events_after(&[b"\x1b]9;4;0\x07"]).is_empty());
+    // with OSC 9;4, which tells how far a program is and nothing else.
+    let no_notification = |events: Vec<TerminalEvent>| {
+        !events
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::Notification { .. }))
+    };
+    assert!(no_notification(events_after(&[b"\x1b]9;4;1;50\x07"])));
+    assert!(no_notification(events_after(&[b"\x1b]9;4;0\x07"])));
     assert!(events_after(&[b"\x1b]9;9;/some/dir\x07"]).is_empty());
     assert!(events_after(&[b"\x1b]9;12\x07"]).is_empty());
 }

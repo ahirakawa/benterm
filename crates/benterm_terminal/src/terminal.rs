@@ -6,13 +6,14 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use benterm_core::{
-    AlacrittyCore, Cell, Damage, GridSize, ReportedColors, Row, RowEnd, TerminalCore,
-    TerminalEvent, is_history,
+    AlacrittyCore, Cell, CommandLines, CommandPart, Damage, GridSize, LineHit, NoCommand, Progress,
+    ReportedColors, Row, RowEnd, TerminalCore, TerminalEvent, is_history, line_hits,
 };
 use benterm_log::Recorder;
 use benterm_pty::{ForegroundProcess, PtyConfig, PtyEvent, PtySession, PtyWriter, WindowSize};
@@ -243,6 +244,9 @@ struct Shared {
     /// A fair mutex: under a flood of output the worker takes the lock
     /// again and again, and the UI must still get its turn.
     state: FairMutex<State>,
+    /// The most bytes of output the worker has fed in one hold of the
+    /// lock, for tests to read.
+    most_fed: AtomicUsize,
 }
 
 /// A notification the program asked for with OSC 9 or OSC 777.
@@ -258,6 +262,24 @@ pub struct Notification {
 pub struct CommandEnd {
     /// `None` when the shell did not tell it.
     pub exit_code: Option<i32>,
+}
+
+/// A command the shell told the end of, with what its start told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommand {
+    pub end: CommandEnd,
+    /// The first line of the command, as the shell told it at its start
+    /// (OSC 133 ; C with kitty's `cmdline_url=`).
+    pub line: Option<String>,
+    /// How long the command ran, from its start to its end. `None` when
+    /// the shell told no start.
+    pub duration: Option<Duration>,
+}
+
+/// The command running now, as the shell told its start.
+struct RunningCommand {
+    started: Instant,
+    line: Option<String>,
 }
 
 /// The outcome of [`Terminal::sync_if_ready`].
@@ -278,12 +300,19 @@ struct State {
     title: Option<String>,
     /// The notifications not yet taken, oldest first.
     notifications: Vec<Notification>,
+    /// The last write to the clipboard not yet taken. A later write
+    /// replaces it.
+    clipboard_write: Option<String>,
     /// The ends of commands not yet taken, oldest first.
-    command_ends: Vec<CommandEnd>,
+    command_ends: Vec<FinishedCommand>,
+    /// The command the shell told the start of and not yet the end.
+    running: Option<RunningCommand>,
     /// The end of the last command, taken or not.
     last_command_end: Option<CommandEnd>,
     /// What the programs told of themselves with OSC 7501.
     programs: ProgramRecords,
+    /// How far the program told it is with OSC 9;4.
+    progress: Option<Progress>,
     exit: Option<ExitStatus>,
     /// Gets every output and resize the core gets, in the same order,
     /// because both happen under this lock. Dropped after a failed write.
@@ -331,12 +360,16 @@ impl Terminal {
         };
         let (pty, events) = PtySession::spawn(pty_config)?;
         let shared = Arc::new(Shared {
+            most_fed: AtomicUsize::new(0),
             state: FairMutex::new(State {
                 core,
                 title: None,
                 notifications: Vec::new(),
+                clipboard_write: None,
                 command_ends: Vec::new(),
+                running: None,
                 programs: ProgramRecords::default(),
+                progress: None,
                 last_command_end: None,
                 exit: None,
                 log: config.log,
@@ -453,10 +486,25 @@ impl Terminal {
         Some(rows)
     }
 
+    /// A reader of what the terminal shows, for another thread.
+    pub fn reader(&self) -> TerminalReader {
+        TerminalReader {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// A number that goes up whenever what [`history`](Self::history)
     /// gives may have changed.
     pub fn changes(&self) -> u64 {
         self.state().generation
+    }
+
+    /// The most bytes of output the worker has fed to the core in one
+    /// hold of the lock so far. For tests: the bytes a hold feeds tell
+    /// how long the UI may wait for the lock, in a measure that a busy
+    /// machine does not stretch.
+    pub fn most_fed_in_a_hold(&self) -> usize {
+        self.shared.most_fed.load(Ordering::Relaxed)
     }
 
     /// Number of primary/alternate screen switches the worker has applied.
@@ -493,6 +541,19 @@ impl Terminal {
                 pixel_height: pixels.1,
             });
         }
+    }
+
+    /// Tells the core the width and the height of a cell in pixels,
+    /// which turns the reading of images on; a side of zero turns it off.
+    /// See [`AlacrittyCore::set_cell_pixels`].
+    pub fn set_cell_pixels(&self, width: u16, height: u16) {
+        self.state().core.set_cell_pixels(width, height);
+    }
+
+    /// The size of a cell in pixels the core reads images with, `None`
+    /// while it does not read them.
+    pub fn cell_pixels(&self) -> Option<(u32, u32)> {
+        self.state().core.cell_pixels()
     }
 
     /// Brings `screen` up to date. Returns the rows it replaced, or
@@ -552,6 +613,19 @@ impl Terminal {
         }
         screen.exit = state.exit;
         screen.generation = state.generation;
+        screen.images_top_line = state.core.images_top_line();
+        // A terminal without images costs one comparison here.
+        let images = state.core.image_generation();
+        if images != screen.image_generation {
+            screen.placements = state.core.placements();
+            screen.images = screen
+                .placements
+                .iter()
+                .filter_map(|placement| state.core.image(placement.image))
+                .map(|image| (image.key, image))
+                .collect();
+            screen.image_generation = images;
+        }
         damage
     }
 
@@ -569,10 +643,29 @@ impl Terminal {
         std::mem::take(&mut self.state().notifications)
     }
 
+    /// Like [`take_notifications`](Self::take_notifications), and with
+    /// them, under the same lock, the text the program last asked to put
+    /// on the clipboard with OSC 52 since the last call. Nothing has been
+    /// written; the caller decides whether to write it.
+    pub fn take_notifications_and_clipboard_write(&self) -> (Vec<Notification>, Option<String>) {
+        let mut state = self.state();
+        let notifications = std::mem::take(&mut state.notifications);
+        (notifications, state.clipboard_write.take())
+    }
+
     /// The ends of commands the shell told since the last call, oldest
     /// first. Each is given once. The waker is called after each one
     /// arrives.
     pub fn take_command_ends(&self) -> Vec<CommandEnd> {
+        let finished = self.take_finished_commands();
+        finished.into_iter().map(|command| command.end).collect()
+    }
+
+    /// The commands the shell told the end of since the last call, with
+    /// their lines and how long they ran, oldest first. They are the
+    /// ends [`Self::take_command_ends`] gives: each is given once, by
+    /// either.
+    pub fn take_finished_commands(&self) -> Vec<FinishedCommand> {
         std::mem::take(&mut self.state().command_ends)
     }
 
@@ -597,6 +690,18 @@ impl Terminal {
         self.state().core.prompt_after(line)
     }
 
+    /// The lines of the last command that finished, as the shell marked
+    /// it with OSC 133. See [`AlacrittyCore::last_command`].
+    pub fn last_command(&self, part: CommandPart) -> Result<CommandLines, NoCommand> {
+        self.state().core.last_command(part)
+    }
+
+    /// The lines of the command whose prompt is the last one at or above
+    /// `line`. See [`AlacrittyCore::command_at`].
+    pub fn command_at(&self, line: u64, part: CommandPart) -> Result<CommandLines, NoCommand> {
+        self.state().core.command_at(line, part)
+    }
+
     /// What the program in the terminal told of itself last with OSC
     /// 7501, `None` when it told nothing or took it back. Parts of a
     /// program that report under an id of their own are left out.
@@ -609,6 +714,14 @@ impl Terminal {
     /// change.
     pub fn program_status(&self) -> Option<ProgramRecord> {
         self.state().programs.root().cloned()
+    }
+
+    /// How far the program in the terminal told it is with OSC 9;4,
+    /// `None` when it told nothing or took it back. It is dropped when the
+    /// shell tells the start of a prompt (OSC 133 ; A) or the end of a
+    /// command (OSC 133 ; D), and when the program of the terminal ends.
+    pub fn osc_progress(&self) -> Option<Progress> {
+        self.state().progress
     }
 
     /// What the program in the terminal told of itself last with OSC
@@ -626,6 +739,25 @@ impl Terminal {
         (
             state.programs.root().cloned(),
             state.programs.parts_since(parts_seen),
+        )
+    }
+
+    /// What [`program_records`](Self::program_records) reads, and how
+    /// far the program told it is with OSC 9;4, as
+    /// [`osc_progress`](Self::osc_progress) has it, read under one lock.
+    pub fn program_records_and_progress(
+        &self,
+        parts_seen: u64,
+    ) -> (
+        Option<ProgramRecord>,
+        Option<ProgramParts>,
+        Option<Progress>,
+    ) {
+        let state = self.state();
+        (
+            state.programs.root().cloned(),
+            state.programs.parts_since(parts_seen),
+            state.progress,
         )
     }
 
@@ -736,6 +868,119 @@ impl Terminal {
     /// Answers later color queries of the program with `colors`.
     pub fn set_reported_colors(&self, colors: ReportedColors) {
         self.state().core.set_reported_colors(colors);
+    }
+}
+
+/// The most rows [`TerminalReader::find_lines`] copies under one lock.
+/// The program's output waits while they are copied, and so does the
+/// window when it draws the terminal meanwhile.
+const ROWS_PER_LOCK: usize = 256;
+
+/// The most rows that one lock copies past [`ROWS_PER_LOCK`] to end a
+/// line that wraps, so that a match across the wrap is found.
+const MOST_WRAPPED_ROWS: usize = 1024;
+
+/// Reads what a terminal shows from any thread, while the terminal goes
+/// on. It keeps the state of the terminal alive, not its program.
+#[derive(Clone)]
+pub struct TerminalReader {
+    shared: Arc<Shared>,
+}
+
+/// What [`TerminalReader::find_lines`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FoundLines {
+    /// The first lines found, oldest first, up to the limit asked for.
+    pub hits: Vec<LineHit>,
+    /// How many lines were found in all, the ones past the limit too.
+    pub total: usize,
+}
+
+impl TerminalReader {
+    /// The lines of the scrollback and the screen on which `query` is
+    /// found, as [`line_hits`] finds them, keeping the first `limit`.
+    ///
+    /// The rows are copied a few hundred at a time, each time under a
+    /// lock of its own, so neither the program nor the window waits long
+    /// for a long scrollback. Lines are counted from the first line the
+    /// terminal had, so rows that leave the scrollback meanwhile do not
+    /// move the lines found. `stop` is asked between the copies; once it
+    /// says so, what was found so far is returned.
+    pub fn find_lines(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> FoundLines {
+        self.find_lines_by(ROWS_PER_LOCK, query, case_sensitive, limit, stop)
+    }
+
+    fn find_lines_by(
+        &self,
+        rows_per_lock: usize,
+        query: &str,
+        case_sensitive: bool,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> FoundLines {
+        let mut found = FoundLines::default();
+        if query.is_empty() {
+            return found;
+        }
+        // The first line not read yet, counted as the lines found are.
+        let mut next: u64 = 0;
+        loop {
+            if stop() {
+                return found;
+            }
+            let Some((first, rows)) = self.rows_from(next, rows_per_lock.max(1)) else {
+                return found;
+            };
+            next = first + rows.len() as u64;
+            for hit in line_hits(&rows, first, query, case_sensitive) {
+                found.total += 1;
+                if found.hits.len() < limit {
+                    found.hits.push(hit);
+                }
+            }
+        }
+    }
+
+    /// Copies, under one lock, up to `count` rows of the scrollback and
+    /// the screen from line `line` on, or from the oldest line kept if
+    /// `line` has left the scrollback, and more until the last row copied
+    /// does not wrap. Returns the line of the first row copied, or
+    /// `None` once there are no rows from `line` on.
+    fn rows_from(&self, line: u64, count: usize) -> Option<(u64, Vec<Row>)> {
+        let state = self.shared.state.lock();
+        let core = &state.core;
+        let evicted = core.scrollback_evicted();
+        let history = core.scrollback_len();
+        let screen = usize::from(core.size().rows);
+        let first = line.max(evicted);
+        let start = usize::try_from(first - evicted).ok()?;
+        let all = history + screen;
+        if start >= all {
+            return None;
+        }
+        let read = |range: Range<usize>| {
+            let mut rows = core.scrollback_rows(range.start.min(history)..range.end.min(history));
+            if range.end > history {
+                let from = range.start.max(history) - history;
+                let to = range.end - history;
+                rows.append(&mut core.screen_rows(from as u16..to as u16));
+            }
+            rows
+        };
+        let mut end = start.saturating_add(count).min(all);
+        let mut rows = read(start..end);
+        let longest = end.saturating_add(MOST_WRAPPED_ROWS).min(all);
+        while end < longest && rows.last().is_some_and(|row| row.end.wraps()) {
+            rows.append(&mut read(end..end + 1));
+            end += 1;
+        }
+        Some((first, rows))
     }
 }
 
@@ -913,17 +1158,38 @@ fn run_worker(
                 TerminalEvent::Notification { title, body } => {
                     state.notifications.push(Notification { title, body });
                 }
+                TerminalEvent::CommandStarted { command } => {
+                    state.running = Some(RunningCommand {
+                        started: Instant::now(),
+                        line: command,
+                    });
+                }
                 TerminalEvent::CommandFinished { exit_code } => {
                     let end = CommandEnd { exit_code };
-                    state.command_ends.push(end);
+                    let running = state.running.take();
+                    state.command_ends.push(FinishedCommand {
+                        end,
+                        duration: running.as_ref().map(|running| running.started.elapsed()),
+                        line: running.and_then(|running| running.line),
+                    });
                     state.last_command_end = Some(end);
                     state.programs.end_run();
+                    state.progress = None;
                 }
-                TerminalEvent::PromptStarted => state.programs.end_run(),
+                TerminalEvent::PromptStarted => {
+                    // A start without an end is over at the prompt.
+                    state.running = None;
+                    state.programs.end_run();
+                    state.progress = None;
+                }
+                TerminalEvent::Progress(progress) => {
+                    state.progress = progress.map(|progress| progress.after(state.progress));
+                }
                 TerminalEvent::ProgramStatus(status) => state.programs.report(status),
                 TerminalEvent::ProgramStatusCleared { id } => {
                     state.programs.clear(id.as_deref());
                 }
+                TerminalEvent::ClipboardWrite(text) => state.clipboard_write = Some(text),
             }
         }
         // After the events of the last output, which comes before the
@@ -932,6 +1198,7 @@ fn run_worker(
         if let Some(status) = exited {
             state.exit = Some(status);
             state.programs.end_run();
+            state.progress = None;
         }
         let replies = state.core.take_pty_replies();
         if !replies.is_empty() {
@@ -942,6 +1209,7 @@ fn run_worker(
         }
         state.generation += 1;
         drop(state);
+        shared.most_fed.fetch_max(fed, Ordering::Relaxed);
         waker();
     }
 }
@@ -1054,12 +1322,16 @@ mod tests {
     /// without starting a real PTY or child program.
     fn with_writer(mut writer: impl WriteSink, limit: usize) -> Terminal {
         let shared = Arc::new(Shared {
+            most_fed: AtomicUsize::new(0),
             state: FairMutex::new(State {
                 core: AlacrittyCore::new(GridSize::new(6, 40), 100),
                 title: None,
                 notifications: Vec::new(),
+                clipboard_write: None,
                 command_ends: Vec::new(),
+                running: None,
                 programs: ProgramRecords::default(),
+                progress: None,
                 last_command_end: None,
                 exit: None,
                 log: None,
@@ -1219,5 +1491,85 @@ mod tests {
         // Even a write larger than the limit reports Closed once the
         // writer is gone.
         assert_eq!(terminal.write(vec![b'x'; 100]), Err(WriteError::Closed));
+    }
+
+    /// Starts a terminal of 6 rows of 40 columns, which keeps 100 rows
+    /// above its screen, running `script`, and waits until it prints
+    /// `END`.
+    fn printed(script: &str) -> Terminal {
+        let script = format!("{script}; printf END; sleep 100");
+        let (terminal, wakes) = start(&["-c", script.as_str()], false);
+        wait_until(&terminal, &wakes, |screen| {
+            screen.rows.iter().any(|row| row.text().contains("END"))
+        });
+        terminal
+    }
+
+    /// Prints lines 0 to 149, each `line N`, with `needle` on lines 10,
+    /// 120 and 140. The first 45 are dropped from the scrollback.
+    const NEEDLES: &str = "i=0; while [ $i -lt 150 ]; do \
+        case $i in 10|120|140) printf 'line %d needle\r\n' $i;; *) printf 'line %d\r\n' $i;; esac; \
+        i=$((i + 1)); done";
+
+    fn never() -> bool {
+        false
+    }
+
+    #[test]
+    fn find_lines_reads_the_scrollback_and_the_screen_counting_dropped_lines() {
+        let terminal = printed(NEEDLES);
+        let found = terminal.reader().find_lines("NEEDLE", false, 100, &never);
+        let lines: Vec<(u64, &str)> = found
+            .hits
+            .iter()
+            .map(|hit| (hit.line, hit.text.as_str()))
+            .collect();
+        // Line 10 has left the scrollback.
+        assert_eq!(lines, [(120, "line 120 needle"), (140, "line 140 needle")]);
+        assert_eq!(found.total, 2);
+        assert_eq!(found.hits[0].ranges.len(), 1);
+        assert_eq!(found.hits[0].ranges[0], 9..15);
+    }
+
+    #[test]
+    fn find_lines_finds_the_same_a_few_rows_at_a_time() {
+        let terminal = printed(NEEDLES);
+        let reader = terminal.reader();
+        let at_once = reader.find_lines_by(usize::MAX, "needle", false, 100, &never);
+        for rows_per_lock in [1, 3, 7] {
+            assert_eq!(
+                reader.find_lines_by(rows_per_lock, "needle", false, 100, &never),
+                at_once,
+                "{rows_per_lock} rows at a time"
+            );
+        }
+    }
+
+    #[test]
+    fn find_lines_finds_a_match_across_a_wrap_one_row_at_a_time() {
+        // 37 x's and then the needle, which wraps after `nee`.
+        let terminal = printed("printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle\\r\\n'");
+        let found = terminal
+            .reader()
+            .find_lines_by(1, "needle", false, 100, &never);
+        assert_eq!(found.total, 1);
+        assert_eq!(found.hits[0].ranges.len(), 1);
+        assert_eq!(found.hits[0].ranges[0], 37..40);
+    }
+
+    #[test]
+    fn find_lines_keeps_the_first_lines_up_to_the_limit_and_counts_all() {
+        let terminal = printed(NEEDLES);
+        let found = terminal.reader().find_lines("line", false, 3, &never);
+        assert_eq!(found.total, 150 - 45);
+        let lines: Vec<u64> = found.hits.iter().map(|hit| hit.line).collect();
+        assert_eq!(lines, [45, 46, 47]);
+    }
+
+    #[test]
+    fn find_lines_stops_when_told() {
+        let terminal = printed(NEEDLES);
+        let found = terminal.reader().find_lines("needle", false, 100, &|| true);
+        assert_eq!(found, FoundLines::default());
     }
 }

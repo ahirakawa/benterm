@@ -6,6 +6,10 @@
 //! directory, and the agent is a made-up `claude` that writes down its
 //! arguments and where it runs.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -943,7 +947,8 @@ fn a_local_issue_becomes_a_task_on_its_branch_and_its_node_says_so(cx: &mut Test
         place.repo.join(".benterm/issues.json"),
         r#"{"version": 1, "issues": [
             {"number": 1, "title": "Epic"},
-            {"number": 3, "title": "Login", "parent": 1, "description": "Fix the login"}
+            {"number": 3, "title": "Login", "parent": 1, "description": "Fix the login",
+             "priority": "normal"}
         ]}"#,
     )
     .unwrap();
@@ -1388,10 +1393,16 @@ fn no_request_of_the_socket_marks_an_issue(cx: &mut TestAppContext) {
         ("agent.report", json!({"from": null, "text": "mark #3"})),
         ("agent.kill", json!({"agent": "w1"})),
         (
+            "bot.ask",
+            json!({"pane": pane, "questions": [{"question": "mark #3", "options": ["auto"]}]}),
+        ),
+        (
             "task.create",
             json!({"name": "Login", "branch": "local-issue-3", "cwd": cwd}),
         ),
         ("task.close", json!({"task": 1})),
+        ("issue.add", json!({"repository": cwd, "title": "mark #3"})),
+        ("issue.list", json!({"ready": true})),
         ("pane.split", json!({"pane": pane, "direction": "right"})),
         ("browser.open", json!({"url": "https://example.com/"})),
         ("workspace.create", json!({"name": "other", "cwd": cwd})),
@@ -1433,12 +1444,18 @@ fn no_request_of_the_socket_marks_an_issue(cx: &mut TestAppContext) {
             | Request::KillAgent(_)
             | Request::WaitForAgents(_)
             | Request::ReportToParent(_)
+            | Request::AskUser(_)
+            | Request::WorkForBot(_)
+            | Request::ConsultBot(_)
+            | Request::AnswerBot(_)
             | Request::ReadAgentHistory(_)
             | Request::ListPanes(_)
             | Request::CreateTask(_)
             | Request::ListTasks(_)
             | Request::CloseTask(_)
-            | Request::ListKeys(_) => seen.insert(method),
+            | Request::ListKeys(_)
+            | Request::AddIssue(_)
+            | Request::ListIssues(_) => seen.insert(method),
         };
         let (sender, answer) = mpsc::channel();
         let socket = app.socket.clone();
@@ -1455,13 +1472,18 @@ fn no_request_of_the_socket_marks_an_issue(cx: &mut TestAppContext) {
             reply.is_some()
         });
         let reply: serde_json::Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        if method == "bot.ask" {
+            // Only the pane of a bot asks, and this is none.
+            assert_eq!(reply["error"]["code"], "forbidden", "{reply}");
+            continue;
+        }
         // Carried out, and not only refused.
         assert_eq!(reply.get("error"), None, "{method}");
         if method == "agent.spawn" {
             of_w1 = reply["result"]["pane"].clone();
         }
     }
-    assert_eq!(seen.len(), 24);
+    assert_eq!(seen.len(), 27);
     for method in ["issue.mark", "issues.mark", "task.mark"] {
         let line = json!({"id": 1, "method": method, "params": {}}).to_string();
         assert!(RequestFrame::parse(&line).is_err());
@@ -1490,7 +1512,7 @@ fn a_task_made_in_another_repository_than_its_issue_is_recorded_without_it(
     std::fs::create_dir(place.repo.join(".benterm")).unwrap();
     std::fs::write(
         place.repo.join(".benterm/issues.json"),
-        r#"{"version": 1, "issues": [{"number": 3, "title": "Login"}]}"#,
+        r#"{"version": 1, "issues": [{"number": 3, "title": "Login", "priority": "normal"}]}"#,
     )
     .unwrap();
     let mut app = place.open(cx);
@@ -2526,4 +2548,358 @@ fn the_form_opened_on_a_folder_that_is_no_repository_says_so_at_once(cx: &mut Te
 
     app.dispatch(NewTask);
     app.wait_until("the reason", |app| app.repository_error().is_some());
+}
+
+impl Place {
+    /// `.env` ignored and named in `.worktreeinclude`, in the main
+    /// checkout and not in the branch.
+    fn with_included_env(&self) {
+        std::fs::write(self.repo.join(".gitignore"), ".env\n*.db\n").unwrap();
+        std::fs::write(self.repo.join(".worktreeinclude"), ".env\n*.db\n").unwrap();
+        git(&self.repo, &["add", ".gitignore", ".worktreeinclude"]);
+        git(&self.repo, &["commit", "-q", "-m", "include"]);
+        std::fs::write(self.repo.join(".env"), "TOKEN=1\n").unwrap();
+    }
+}
+
+impl App {
+    fn task_notice(&mut self) -> Option<String> {
+        self.window
+            .update(&mut self.cx, |root, _, _| root.shown_task_notice())
+            .unwrap()
+    }
+}
+
+#[gpui::test]
+fn a_task_of_the_socket_gets_the_included_files_and_the_window_says_how_many(
+    cx: &mut TestAppContext,
+) {
+    let place = Place::new();
+    place.with_included_env();
+    let mut app = place.open(cx);
+
+    let created = app.call(place.request("kanban")).unwrap();
+
+    let worktree = PathBuf::from(&created.task.worktree);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join(".env")).unwrap(),
+        "TOKEN=1\n"
+    );
+    assert_eq!(
+        app.task_notice().as_deref(),
+        Some("worktree に、.worktreeinclude のファイルを 1 個写しました。")
+    );
+}
+
+#[gpui::test]
+fn the_form_copies_the_included_files_and_the_window_names_those_not_copied(
+    cx: &mut TestAppContext,
+) {
+    let place = Place::new();
+    place.with_included_env();
+    let big = std::fs::File::create(place.repo.join("big.db")).unwrap();
+    big.set_len(benterm_task::MAX_INCLUDED_BYTES + 1).unwrap();
+    std::os::unix::fs::symlink("/home/u/secret", place.repo.join("link.db")).unwrap();
+    let mut app = place.open(cx);
+    app.dispatch(NewTask);
+    app.cx.simulate_input("kanban");
+    app.cx.simulate_keystrokes("enter");
+
+    app.wait_until("the task's workspace", |app| app.workspaces().len() == 2);
+    let worktree = place.trees.join("benterm/kanban");
+    assert!(worktree.join(".env").exists());
+    assert!(worktree.join("big.db").symlink_metadata().is_err());
+    assert!(worktree.join("link.db").symlink_metadata().is_err());
+    assert_eq!(
+        app.task_notice().as_deref(),
+        Some(
+            "worktree に、.worktreeinclude のファイルを 1 個写しました。\
+             写せなかったファイル: big.db（10 MiB より大きい）、link.db（シンボリックリンク）。"
+        )
+    );
+}
+
+#[gpui::test]
+fn a_task_copies_none_of_the_included_files_past_the_limit_and_says_so(cx: &mut TestAppContext) {
+    let place = Place::new();
+    place.with_included_env();
+    for n in 0..benterm_task::MAX_INCLUDED_FILES {
+        std::fs::write(place.repo.join(format!("{n:03}.db")), "x\n").unwrap();
+    }
+    let mut app = place.open(cx);
+
+    let created = app.call(place.request("kanban")).unwrap();
+
+    let worktree = PathBuf::from(&created.task.worktree);
+    assert!(!worktree.join(".env").exists());
+    assert!(!worktree.join("000.db").exists());
+    assert_eq!(
+        app.task_notice().as_deref(),
+        Some(
+            ".worktreeinclude に当てはまるファイルが 101 個あり、上限の 100 個を超えるので、\
+             1つも写していません。フォルダーごとではなく、要るファイルを絞って書いてください。"
+        )
+    );
+}
+
+#[gpui::test]
+fn a_task_without_the_file_copies_nothing_and_says_nothing(cx: &mut TestAppContext) {
+    let place = Place::new();
+    std::fs::write(place.repo.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(place.repo.join(".env"), "TOKEN=1\n").unwrap();
+    let mut app = place.open(cx);
+
+    let created = app.call(place.request("kanban")).unwrap();
+
+    assert!(!PathBuf::from(&created.task.worktree).join(".env").exists());
+    assert_eq!(app.task_notice(), None);
+}
+
+/// Writes a role of the made-up claude with `name`.
+fn add_role(place: &Place, name: &str) {
+    std::fs::write(
+        place.root.join(format!("config/roles/{name}.toml")),
+        format!("name = {name:?}\nagent = \"claude\"\nprompt = \"試す\"\n"),
+    )
+    .unwrap();
+}
+
+impl App {
+    /// What the form will make tasks for: the names of the roles and the
+    /// agents chosen.
+    fn form_chosen(&mut self) -> Vec<String> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.task_form().unwrap().read(cx).chosen()
+            })
+            .unwrap()
+    }
+
+    /// The first pane of the workspace of each open task, by the branch
+    /// of the task.
+    fn task_panes(&mut self) -> Vec<(String, u64)> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                root.tasks()
+                    .into_iter()
+                    .filter_map(|row| {
+                        let workspace = row.workspace?;
+                        let grid = root.workspace_tabs(workspace)?.read(cx).selected_grid();
+                        Some((row.task.branch, grid.read(cx).panes()[0].get()))
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// Opens the form, writes the name and the work and gives the roles
+    /// the keyboard, with the first role chosen.
+    fn form_at_roles(&mut self, name: &str, work: &str) {
+        self.dispatch(NewTask);
+        self.cx.simulate_input(name);
+        self.cx.simulate_keystrokes("tab");
+        self.cx.simulate_input(work);
+        self.cx.simulate_keystrokes("tab");
+        self.pass_time();
+    }
+}
+
+#[gpui::test]
+fn two_roles_make_two_tasks_with_the_same_work(cx: &mut TestAppContext) {
+    let place = Place::new();
+    // The marks of the request are on the rows of the Workspaces part of
+    // the sidebar, which the rack has in place of it.
+    let file = place.root.join("config/config.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, old_look(&text)).unwrap();
+    add_role(&place, "tester");
+    let mut app = place.open(cx);
+    app.form_at_roles("kanban", "かんばんの列を足す");
+
+    // Space keeps the role chosen while the next one is chosen too.
+    app.cx.simulate_keystrokes("space right");
+    app.pass_time();
+    let mut chosen = app.form_chosen();
+    chosen.sort();
+    assert_eq!(chosen, ["reviewer", "tester"]);
+    app.cx.simulate_keystrokes("cmd-enter");
+
+    app.wait_until("the workspaces of both tasks", |app| {
+        app.workspaces().len() == 3
+    });
+    assert!(!app.form_is_open());
+    let mut branches = place.branches();
+    branches.sort();
+    assert_eq!(branches, ["kanban-reviewer", "kanban-tester", "main"]);
+    assert_eq!(place.worktrees(), 3);
+    for (branch, pane) in app.task_panes() {
+        let (args, cwd) = place.claude_in(&mut app, pane);
+        assert_eq!(cwd, place.trees.join("benterm").join(&branch));
+        let work = args.last().unwrap();
+        assert!(work.ends_with("かんばんの列を足す"), "{branch}: {work}");
+    }
+    // Both are of the one request, and the sidebar says so.
+    let (rows, places) = app
+        .window
+        .update(&mut app.cx, |root, _, _| {
+            let rows = root.tasks();
+            let places: Vec<_> = rows
+                .iter()
+                .map(|row| root.task_batch_place(row.task.id))
+                .collect();
+            (rows, places)
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].task.batch.is_some());
+    assert_eq!(rows[0].task.batch, rows[1].task.batch);
+    assert_eq!(places, [Some((1, 2)), Some((2, 2))]);
+    app.window
+        .update(&mut app.cx, |_, window, _| window.refresh())
+        .unwrap();
+    app.pass_time();
+    let marks: Vec<_> = (0..3)
+        .filter(|at| {
+            app.cx
+                .debug_bounds(Box::leak(format!("workspace-batch-{at}").into_boxed_str()))
+                .is_some()
+        })
+        .collect();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+}
+
+#[gpui::test]
+fn a_branch_of_one_of_the_tasks_that_is_there_gets_a_number(cx: &mut TestAppContext) {
+    let place = Place::new();
+    add_role(&place, "tester");
+    git(&place.repo, &["branch", "kanban-reviewer"]);
+    git(&place.repo, &["branch", "kanban-tester"]);
+    let mut app = place.open(cx);
+    app.form_at_roles("kanban", "列を足す");
+    app.cx.simulate_keystrokes("space right cmd-enter");
+
+    app.wait_until("the workspaces of both tasks", |app| {
+        app.workspaces().len() == 3
+    });
+    let mut made: Vec<String> = app.tasks().into_iter().map(|task| task.branch).collect();
+    made.sort();
+    assert_eq!(made, ["kanban-reviewer-2", "kanban-tester-2"]);
+}
+
+#[gpui::test]
+fn the_form_chooses_four_at_most(cx: &mut TestAppContext) {
+    let place = Place::new();
+    for name in ["a1", "a2", "a3", "a4"] {
+        add_role(&place, name);
+    }
+    let mut app = place.open(cx);
+    app.form_at_roles("kanban", "列を足す");
+    assert_eq!(app.role_error(), None);
+
+    app.cx
+        .simulate_keystrokes("space right space right space right space right space");
+    app.pass_time();
+
+    assert_eq!(app.form_chosen().len(), 4);
+    let said = app.role_error().expect("the form says why");
+    assert!(said.contains("4つまで"), "{said}");
+    assert_eq!(place.branches(), ["main"]);
+}
+
+#[gpui::test]
+fn a_task_that_cannot_be_made_leaves_the_others_and_says_why(cx: &mut TestAppContext) {
+    let place = Place::new();
+    add_role(&place, "tester");
+    // git cannot make kanban-tester beside kanban-tester/x.
+    git(&place.repo, &["branch", "kanban-tester/x"]);
+    let mut app = place.open(cx);
+    app.form_at_roles("kanban", "列を足す");
+    app.cx.simulate_keystrokes("space right cmd-enter");
+
+    app.wait_until("what was not made to be said", |app| {
+        app.window
+            .update(&mut app.cx, |root, _, _| root.shown_task_notice())
+            .unwrap()
+            .is_some()
+    });
+    let notice = app
+        .window
+        .update(&mut app.cx, |root, _, _| root.shown_task_notice())
+        .unwrap()
+        .unwrap();
+    assert!(notice.contains("tester"), "{notice}");
+    let tasks = app.tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].branch, "kanban-reviewer");
+    assert_eq!(place.worktrees(), 2);
+    assert_eq!(app.workspaces().len(), 2);
+    assert!(!app.form_is_open());
+}
+
+/// An issue given to two agents at once has two tasks, and is Ready no
+/// more.
+#[gpui::test]
+fn an_issue_given_to_two_roles_has_two_tasks_and_is_not_ready(cx: &mut TestAppContext) {
+    use benterm_task::IssueSource;
+    use benterm_ui::issue_graph::IssueNodeStatus;
+
+    let place = Place::new();
+    add_role(&place, "tester");
+    std::fs::create_dir(place.repo.join(".benterm")).unwrap();
+    std::fs::write(
+        place.repo.join(".benterm/issues.json"),
+        r#"{"version": 1, "issues": [
+            {"number": 1, "title": "Epic"},
+            {"number": 3, "title": "Login", "parent": 1, "priority": "normal"}
+        ]}"#,
+    )
+    .unwrap();
+    let mut app = place.open(cx);
+    let status = |app: &mut App| {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                Some(root.issue_graph_view()?.read(cx).model()?.node(3)?.status)
+            })
+            .unwrap()
+    };
+    let repo = place.repo.clone();
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            root.open_local_epic_in(repo, 1, window, cx)
+        })
+        .unwrap();
+    app.wait_until("the local issues", |app| status(app).is_some());
+    assert_eq!(status(&mut app), Some(IssueNodeStatus::Ready));
+    app.window
+        .update(&mut app.cx, |_, window, _| window.refresh())
+        .unwrap();
+    app.pass_time();
+    app.click_selector("issue-graph-assign-next");
+    assert!(app.form_is_open());
+    app.cx.simulate_keystrokes("tab tab space right cmd-enter");
+
+    app.wait_until("the workspaces of both tasks", |app| {
+        app.workspaces().len() == 3
+    });
+    let mut branches: Vec<String> = app.tasks().into_iter().map(|task| task.branch).collect();
+    branches.sort();
+    assert_eq!(branches, ["local-issue-3-reviewer", "local-issue-3-tester"]);
+    let repo = place.repo.clone();
+    let of_issue = app
+        .window
+        .update(&mut app.cx, |root, _, _| {
+            root.issue_tasks(IssueSource::Local, 3, |path| path == repo)
+                .open
+                .len()
+        })
+        .unwrap();
+    assert_eq!(of_issue, 2);
+    app.window
+        .update(&mut app.cx, |root, window, cx| {
+            root.show_view(benterm_ui::MainView::Issues, window, cx)
+        })
+        .unwrap();
+    app.wait_until("the node of the issue to have its tasks", |app| {
+        status(app).is_some_and(|status| status != IssueNodeStatus::Ready)
+    });
 }

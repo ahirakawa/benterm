@@ -389,6 +389,26 @@ fn theme_import_fails_on_a_file_it_cannot_read_or_that_has_no_color() {
 }
 
 #[test]
+fn theme_import_puts_the_colors_in_the_light_or_the_dark_set() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("made-up"), "background = #fafafa\n").unwrap();
+
+    let light = theme_import(dir.path(), &["made-up", "--light"]);
+    let dark = theme_import(dir.path(), &["--dark", "made-up"]);
+    let both = theme_import(dir.path(), &["made-up", "--light", "--dark"]);
+
+    assert_eq!(light.status.code(), Some(0), "{light:?}");
+    let stdout = String::from_utf8(light.stdout).unwrap();
+    assert!(stdout.contains("\n[light.colors.terminal]\n"), "{stdout}");
+    assert!(!stdout.contains("\n[colors.terminal]\n"), "{stdout}");
+    assert_eq!(dark.status.code(), Some(0), "{dark:?}");
+    let stdout = String::from_utf8(dark.stdout).unwrap();
+    assert!(stdout.contains("\n[dark.colors.terminal]\n"), "{stdout}");
+    assert_eq!(both.status.code(), Some(2), "{both:?}");
+    assert!(both.stdout.is_empty());
+}
+
+#[test]
 fn theme_import_is_in_the_help() {
     let output = Command::new(env!("CARGO_BIN_EXE_benterm"))
         .arg("--help")
@@ -398,4 +418,8 @@ fn theme_import_is_in_the_help() {
 
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("theme import FILE"), "{help}");
+    assert!(
+        help.contains("theme import FILE [--light | --dark]"),
+        "{help}"
+    );
 }

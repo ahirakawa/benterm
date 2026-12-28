@@ -83,6 +83,10 @@ pub struct Task {
     /// made another way, or before this was written down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<IssueOrigin>,
+    /// What the tasks made at once from one request share, and no other
+    /// task has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u64>,
     /// Milliseconds since 1970.
     pub created_at_ms: u64,
     /// Not there while the task is open.
@@ -136,6 +140,7 @@ pub struct Recorded {
     pub worktree: PathBuf,
     pub role: Option<String>,
     pub issue: Option<IssueOrigin>,
+    pub batch: Option<u64>,
 }
 
 /// The version this build writes, and the only one it reads.
@@ -266,11 +271,11 @@ fn write(path: &Path, file: &impl Serialize) -> std::io::Result<()> {
 
 /// Changes the file at `path` under its lock, or changes nothing when
 /// `change` refuses.
-pub(crate) fn update<F: Serialize + DeserializeOwned + Default, T>(
+pub(crate) fn update<F: Serialize + DeserializeOwned + Default, T, E: From<TaskError>>(
     path: &Path,
     what: &str,
-    change: impl FnOnce(&mut F) -> Result<T, TaskError>,
-) -> Result<T, TaskError> {
+    change: impl FnOnce(&mut F) -> Result<T, E>,
+) -> Result<T, E> {
     let name = name_of(path);
     let failed = |error: std::io::Error| {
         TaskError::new(format!(
@@ -350,6 +355,7 @@ impl TaskStore {
                 worktree: recorded.worktree,
                 role: recorded.role,
                 issue: recorded.issue,
+                batch: recorded.batch,
                 created_at_ms: now_ms(),
                 closed: None,
                 pull_request: None,

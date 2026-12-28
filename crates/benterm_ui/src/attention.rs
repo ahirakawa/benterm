@@ -7,23 +7,29 @@
 //!
 //! The `[attention.*]` sections of the config choose, for each state of
 //! an agent, whether it marks, notifies, counts in the Dock badge and
-//! plays a sound.
+//! plays a sound. `[attention.command]` chooses the same for a command of
+//! a shell that ran long, and for which panes it is told.
+//!
+//! The notification of an agent that asks a permission says what it asks
+//! for, when its hook told it, and has Allow and Deny, which answer as
+//! those of the session list do. `[attention.permission]` turns them off.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use benterm_agent::{AgentState, WaitReason, builtin};
+use benterm_agent::{AgentState, Ask, WaitReason, builtin};
 use benterm_config::{Alerts, AttentionState};
 use benterm_layout::{PaneId, TabId, WorkspaceId};
-use benterm_terminal::Notification;
+use benterm_terminal::{FinishedCommand, Notification};
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
-use gpui::{App, Context, SystemNotification, Task, Window};
+use gpui::{App, Context, SystemNotification, SystemNotificationAction, Task, Window};
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_foundation::NSString;
 
+use crate::session_rows::{SessionButton, session_rows};
 use crate::{APP_NAME, AgentFeed, AgentNews, BentermWindow, MainView};
 
 /// What happened in a pane that the user should see.
@@ -49,6 +55,13 @@ pub enum AttentionKind {
     },
     /// The program asked for a notification with OSC 9 or OSC 777.
     Osc { title: Option<String>, body: String },
+    /// A command of the shell that was no agent's finished after it ran
+    /// for `ran`. `line` is its first line, if the shell told it.
+    Command {
+        line: Option<String>,
+        ran: Duration,
+        exit_code: Option<i32>,
+    },
 }
 
 /// A second event of a pane this soon after the one that was notified
@@ -92,6 +105,23 @@ impl Attention {
         if alerts.mark {
             self.marked.insert(event.pane);
         }
+        self.notify(event, alerts)
+    }
+
+    /// Takes an event that the user is told of also while looking at its
+    /// pane. Out of view it is taken as [`Self::take_with`] takes it; in
+    /// view it notifies and plays its sound, but does not mark.
+    pub fn take_also_in_view(&mut self, event: &AttentionEvent, alerts: Alerts) -> Fired {
+        if self.viewing == Some(event.pane) {
+            self.notify(event, alerts)
+        } else {
+            self.take_with(event, alerts)
+        }
+    }
+
+    /// What to do for an event besides its mark: nothing soon after an
+    /// earlier one of its pane.
+    fn notify(&mut self, event: &AttentionEvent, alerts: Alerts) -> Fired {
         let repeated = self.notified.get(&event.pane).is_some_and(|last| {
             event
                 .at
@@ -212,8 +242,15 @@ pub(crate) struct WindowAttention {
     /// The state of each agent that waits, failed or finished, for the
     /// Dock badge.
     states: HashMap<PaneId, AttentionState>,
+    /// The panes whose command finished and counts in the Dock badge
+    /// until the user looks at the pane.
+    commands: HashSet<PaneId>,
     /// The number the Dock badge shows, 0 for none.
     badge: usize,
+    /// The panes whose last notification has Allow and Deny, each with
+    /// the number of the permission it asks, which
+    /// [`crate::TerminalView::permission_ask`] gives.
+    asked: HashMap<PaneId, u64>,
     /// Hands the agent news to the window outside the update it came in.
     _agents: Option<Task<()>>,
 }
@@ -225,13 +262,20 @@ impl Default for WindowAttention {
             notifier: Rc::new(SystemNotifier),
             toasts: Default::default(),
             states: HashMap::new(),
+            commands: HashSet::new(),
             badge: 0,
+            asked: HashMap::new(),
             _agents: None,
         }
     }
 }
 
 const TAG_PREFIX: &str = "benterm-pane-";
+
+/// The ids of Allow and Deny on a notification. They are the same on
+/// every one, so that macOS keeps one set of buttons for the app.
+const ALLOW_ACTION: &str = "allow";
+const DENY_ACTION: &str = "deny";
 
 /// Who a notification a program asked for with OSC 9 or OSC 777 says it
 /// is from. The program chooses the rest of the words and may choose
@@ -259,12 +303,33 @@ pub fn pane_of_tag(tag: &str) -> Option<u64> {
 
 /// Has a click on a notification bring the window of its terminal to the
 /// front with the terminal in view: in its pane, or in the peek for an
-/// agent behind the window. Call once, at the start of the app.
+/// agent behind the window. Allow and Deny on it answer the agent as the
+/// session list does, and leave the window where it is. Call once, at
+/// the start of the app.
 pub fn answer_notifications(cx: &mut App) {
     cx.on_system_notification_response(|response, cx| {
         let Some(number) = pane_of_tag(&response.tag) else {
             return;
         };
+        if let Some(action) = &response.action_id {
+            let button = match action.as_ref() {
+                ALLOW_ACTION => SessionButton::Allow,
+                DENY_ACTION => SessionButton::Deny,
+                _ => return,
+            };
+            for window in cx.windows() {
+                let Some(window) = window.downcast::<BentermWindow>() else {
+                    continue;
+                };
+                let found = window.update(cx, |root, window, cx| {
+                    root.answer_from_notification(number, button, window, cx)
+                });
+                if found.unwrap_or(false) {
+                    return;
+                }
+            }
+            return;
+        }
         for window in cx.windows() {
             let Some(window) = window.downcast::<BentermWindow>() else {
                 continue;
@@ -315,6 +380,7 @@ impl BentermWindow {
             while let Some((pane, news, at)) = news.next().await {
                 let taken = this.update_in(cx, |this, window, cx| {
                     this.note_session_state(pane, news, at);
+                    this.bot_memory_news(pane, news);
                     this.take_agent_news(pane, news, at, window, cx);
                     // After the marks, which the session list reads.
                     this.session_news(pane, window, cx);
@@ -342,6 +408,8 @@ impl BentermWindow {
                     self.show_marks(cx);
                 }
                 self.attention.states.remove(&pane);
+                self.attention.commands.remove(&pane);
+                self.attention.asked.remove(&pane);
                 self.show_badge(cx);
                 return;
             }
@@ -392,7 +460,7 @@ impl BentermWindow {
     /// in it, when the number changed.
     pub(crate) fn show_badge(&mut self, cx: &mut Context<Self>) {
         let states = self.attention.states.values().copied();
-        let count = self.settings.attention().badge_count(states);
+        let count = self.settings.attention().badge_count(states) + self.attention.commands.len();
         if count != self.attention.badge {
             self.attention.badge = count;
             let notifier = self.attention.notifier.clone();
@@ -419,6 +487,48 @@ impl BentermWindow {
         self.take_attention(AttentionEvent { pane, kind, at }, alerts, window, cx);
     }
 
+    /// Takes a command of the shell of a pane that finished, which was no
+    /// agent's. It is told as `[attention.command]` chooses: a command
+    /// whose start the shell did not tell ran for a time not known, and
+    /// is not told.
+    pub(crate) fn take_command_end(
+        &mut self,
+        pane: PaneId,
+        command: FinishedCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ran) = command.duration else {
+            return;
+        };
+        // The focus may have moved since the window last looked.
+        self.look(window, cx);
+        let looked_at = self.attention.rules.viewing() == Some(pane);
+        let settings = self.settings.attention().command;
+        if !settings.fires(ran, looked_at) {
+            return;
+        }
+        let kind = AttentionKind::Command {
+            line: command.line,
+            ran,
+            exit_code: command.end.exit_code,
+        };
+        let event = AttentionEvent {
+            pane,
+            kind,
+            at: SystemTime::now(),
+        };
+        if settings.alerts.dock_badge && !looked_at {
+            self.attention.commands.insert(pane);
+            self.show_badge(cx);
+        }
+        let fired = self
+            .attention
+            .rules
+            .take_also_in_view(&event, settings.alerts);
+        self.fire(&event, fired, cx);
+    }
+
     fn take_attention(
         &mut self,
         event: AttentionEvent,
@@ -429,11 +539,30 @@ impl BentermWindow {
         // The focus may have moved since the window last looked.
         self.look(window, cx);
         let fired = self.attention.rules.take_with(&event, alerts);
+        self.fire(&event, fired, cx);
+    }
+
+    /// Shows the marks after an event, and posts its notification and
+    /// plays its sound if `fired` says so.
+    fn fire(&mut self, event: &AttentionEvent, fired: Fired, cx: &mut Context<Self>) {
         self.show_marks(cx);
         let notifier = self.attention.notifier.clone();
         if fired.notification {
-            self.show_toast(&event, cx);
-            let notification = self.notification(&event, cx);
+            self.show_toast(event, cx);
+            let ask = self.notified_ask(event, cx);
+            // What was cut off is not read, so a line that is not whole
+            // is not allowed from here.
+            let buttons = ask
+                .as_ref()
+                .filter(|(_, ask)| ask.whole && self.answers_from_notification(event, cx));
+            match buttons {
+                Some((number, _)) => self.attention.asked.insert(event.pane, *number),
+                // A notification takes the place of the pane's last one.
+                None => self.attention.asked.remove(&event.pane),
+            };
+            let shown = buttons.is_some();
+            let ask = ask.map(|(_, ask)| ask.line);
+            let notification = self.notification(event, ask.as_deref(), shown, cx);
             notifier.show(notification, cx);
         }
         if fired.sound {
@@ -452,6 +581,9 @@ impl BentermWindow {
         let viewing = pane.filter(|_| window.is_window_active());
         if self.attention.rules.set_viewing(viewing) {
             self.show_marks(cx);
+        }
+        if viewing.is_some_and(|pane| self.attention.commands.remove(&pane)) {
+            self.show_badge(cx);
         }
     }
 
@@ -511,10 +643,77 @@ impl BentermWindow {
         })
     }
 
+    /// What the permission of an event asks, with its number, for its
+    /// notification: `None` for another event, for a permission whose
+    /// hook did not tell it, and when `[attention.permission]` leaves it
+    /// out.
+    fn notified_ask(&self, event: &AttentionEvent, cx: &App) -> Option<(u64, Ask)> {
+        let AttentionKind::Waiting {
+            reason: WaitReason::Permission,
+            ..
+        } = event.kind
+        else {
+            return None;
+        };
+        if !self.settings.attention().permission.details {
+            return None;
+        }
+        self.terminal_with_id(event.pane, cx)?
+            .read(cx)
+            .permission_ask()
+    }
+
+    /// Whether the notification of an event that says what is asked has
+    /// Allow and Deny: when the settings keep them, and the row of the
+    /// agent has them too.
+    fn answers_from_notification(&self, event: &AttentionEvent, cx: &App) -> bool {
+        if !self.settings.attention().permission.shows_buttons() {
+            return false;
+        }
+        session_rows(self.session_entries(false, cx))
+            .into_iter()
+            .find(|row| row.pane == event.pane)
+            .is_some_and(|row| row.controls().buttons.contains(&SessionButton::Allow))
+    }
+
+    /// Answers the agent of the terminal numbered `number` with `button`
+    /// of its notification, as the session list does, if the
+    /// notification's permission is the one the agent waits for: a button
+    /// of a wait that is over sends nothing, so that no answer reaches
+    /// another question. A notification is answered once. Returns whether
+    /// the terminal is in this window.
+    pub(crate) fn answer_from_notification(
+        &mut self,
+        number: u64,
+        button: SessionButton,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.pane_numbered(number, cx) else {
+            return false;
+        };
+        let asked = self.attention.asked.remove(&pane);
+        let waits_for = self
+            .terminal_with_id(pane, cx)
+            .and_then(|view| view.read(cx).permission_ask())
+            .map(|(number, _)| number);
+        if asked.is_some() && asked == waits_for {
+            self.press_session_button(pane, button, window, cx);
+        }
+        true
+    }
+
     /// The notification of an event: what happened, and where: the
     /// workspace and the tab, or for an agent behind the window its name
-    /// and its folder.
-    fn notification(&self, event: &AttentionEvent, cx: &App) -> SystemNotification {
+    /// and its folder. A permission says `ask` under the place, and has
+    /// Allow and Deny with `buttons`.
+    fn notification(
+        &self,
+        event: &AttentionEvent,
+        ask: Option<&str>,
+        buttons: bool,
+        cx: &App,
+    ) -> SystemNotification {
         let place = self
             .place_of(event.pane, cx)
             .map(|(workspace, tab)| {
@@ -539,7 +738,13 @@ impl BentermWindow {
             AttentionKind::Waiting {
                 agent,
                 reason: WaitReason::Permission | WaitReason::Trust,
-            } => (format!("{} asks for permission", agent_name(*agent)), place),
+            } => {
+                let body = match ask {
+                    Some(ask) => format!("{place}\n{ask}"),
+                    None => place,
+                };
+                (format!("{} asks for permission", agent_name(*agent)), body)
+            }
             AttentionKind::Waiting {
                 agent,
                 reason: WaitReason::Question | WaitReason::Choice,
@@ -553,12 +758,35 @@ impl BentermWindow {
                     _ => body.clone(),
                 },
             ),
+            AttentionKind::Command {
+                line,
+                ran,
+                exit_code,
+            } => {
+                let line = line.as_deref().unwrap_or(COMMAND);
+                let title = if failed(*exit_code) {
+                    format!("{line} failed")
+                } else {
+                    format!("{line} finished")
+                };
+                (
+                    title,
+                    format!("{place}\n{}", command_outcome(*ran, *exit_code)),
+                )
+            }
         };
         SystemNotification {
             tag: tag_of(event.pane).into(),
             title: title.into(),
             body: body.into(),
-            actions: Vec::new(),
+            actions: if buttons {
+                vec![
+                    notification_action(ALLOW_ACTION, SessionButton::Allow),
+                    notification_action(DENY_ACTION, SessionButton::Deny),
+                ]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -602,9 +830,49 @@ impl BentermWindow {
     }
 }
 
+/// A button of a notification, under the label of the session list's.
+fn notification_action(id: &'static str, button: SessionButton) -> SystemNotificationAction {
+    SystemNotificationAction {
+        id: id.into(),
+        label: button.label().into(),
+    }
+}
+
 /// The name of an agent as the user knows it.
 pub(crate) fn agent_name(agent: Option<&str>) -> &'static str {
     agent
         .and_then(|id| builtin().into_iter().find(|definition| definition.id == id))
         .map_or("The agent", |definition| definition.name)
+}
+
+/// What a command whose line the shell did not tell is called.
+pub(crate) const COMMAND: &str = "Command";
+
+/// Whether a command ended with an exit code other than 0.
+pub(crate) fn failed(exit_code: Option<i32>) -> bool {
+    exit_code.is_some_and(|code| code != 0)
+}
+
+/// How long a command ran and, if it failed, its exit code, said in a
+/// sentence.
+pub(crate) fn command_outcome(ran: Duration, exit_code: Option<i32>) -> String {
+    let ran = ran_for(ran);
+    match exit_code {
+        Some(code) if code != 0 => format!("{ran}かかり、終了コード {code} で終わりました"),
+        _ => format!("{ran}かかりました"),
+    }
+}
+
+/// How long a command ran, in whole seconds under an hour and in whole
+/// minutes from an hour on.
+pub fn ran_for(ran: Duration) -> String {
+    let seconds = ran.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    match (hours, minutes, seconds) {
+        (0, 0, seconds) => format!("{seconds}秒"),
+        (0, minutes, 0) => format!("{minutes}分"),
+        (0, minutes, seconds) => format!("{minutes}分{seconds}秒"),
+        (hours, 0, _) => format!("{hours}時間"),
+        (hours, minutes, _) => format!("{hours}時間{minutes}分"),
+    }
 }

@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use benterm_ipc::cli::{self, CliEnv};
+use futures::StreamExt;
 use gpui::App;
 
 mod nofile;
@@ -47,7 +48,15 @@ fn run_app() {
     // shell, without making the window wait for it.
     let mut login_env =
         benterm_ui::login_env::start(std::env::vars_os(), benterm_ui::login_env::login_shell());
-    gpui_platform::application().run(move |cx: &mut App| {
+    // macOS hands over `benterm://` URLs, also the one the app was
+    // started for, which may come before the window is there. They wait
+    // in the channel until it is.
+    let (urls, mut opened_urls) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let application = gpui_platform::application();
+    application.on_open_urls(move |list| {
+        let _ = urls.unbounded_send(list);
+    });
+    application.run(move |cx: &mut App| {
         // The window closes when its last shell exits.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -60,8 +69,22 @@ fn run_app() {
         benterm_ui::attention::answer_notifications(cx);
         // The menu shows the keys bound by now.
         benterm_ui::menu::install(cx);
-        benterm_ui::open_main_window(login_env.take(), cx).expect("failed to open the main window");
+        let window = benterm_ui::open_main_window(login_env.take(), cx)
+            .expect("failed to open the main window");
         cx.activate(true);
+        cx.spawn(async move |cx| {
+            while let Some(list) = opened_urls.next().await {
+                let opened = window.update(cx, |root, window, cx| {
+                    for url in &list {
+                        root.open_url(url, window, cx);
+                    }
+                });
+                if opened.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         notify_check::post_if_requested(std::env::args().skip(1), cx);
     });
 }

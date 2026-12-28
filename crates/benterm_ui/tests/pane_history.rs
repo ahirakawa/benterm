@@ -1,6 +1,10 @@
 //! Back and Forward through the panes the user was in, across tabs and
 //! workspaces, from the keys and from the command palette.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use benterm_layout::{PaneId, TabId, WorkspaceId};
 use benterm_terminal::PtyConfig;
 use benterm_ui::settings::ConfigFeed;
@@ -12,12 +16,26 @@ const FORWARD: &str = "cmd-alt-]";
 
 /// Opens a window whose panes all sleep, with the app's key bindings.
 fn open(cx: &mut TestAppContext) -> (WindowHandle<BentermWindow>, VisualTestContext) {
+    open_with(ConfigFeed::defaults(), cx)
+}
+
+/// The window of before, whose sidebar has the Workspaces part with the
+/// rows and the field of a name.
+fn open_old(cx: &mut TestAppContext) -> (WindowHandle<BentermWindow>, VisualTestContext) {
+    open_with(
+        ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap()),
+        cx,
+    )
+}
+
+fn open_with(
+    feed: ConfigFeed,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<BentermWindow>, VisualTestContext) {
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let pty = PtyConfig::command("/bin/sh", ["-c", "sleep 100"]);
-    let window = cx
-        .update(|cx| open_terminal_window(pty, ConfigFeed::defaults(), cx))
-        .unwrap();
+    let window = cx.update(|cx| open_terminal_window(pty, feed, cx)).unwrap();
     let vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.run_until_parked();
     (window, vcx)
@@ -265,7 +283,7 @@ fn the_panes_of_a_closed_tab_are_passed_over(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_panes_of_a_closed_workspace_are_passed_over(cx: &mut TestAppContext) {
-    let (window, mut cx) = open(cx);
+    let (window, mut cx) = open_old(cx);
     let first = place(window, &mut cx);
     press("cmd-n cmd-d", &mut cx);
     press("cmd-n", &mut cx);
@@ -320,7 +338,7 @@ fn back_from_the_palette_closes_it_and_goes_back(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn back_from_a_workspace_name_being_typed_leaves_the_name_and_goes_back(cx: &mut TestAppContext) {
-    let (window, mut cx) = open(cx);
+    let (window, mut cx) = open_old(cx);
     let first = focused(window, &mut cx);
     press("cmd-d", &mut cx);
     press("cmd-shift-r", &mut cx);

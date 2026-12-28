@@ -9,6 +9,7 @@ publish.workspace = true
 benterm_agent.workspace = true
 benterm_config.workspace = true
 benterm_report.workspace = true
+benterm_task.workspace = true
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 # Settings files keep the order of their keys when setup rewrites them.

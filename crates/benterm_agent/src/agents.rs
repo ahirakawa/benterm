@@ -10,6 +10,11 @@
 //! agents were recorded. The hook command passes `hook_event_name`,
 //! `tool_name` and `notification_type` from its JSON input, and gives
 //! what Antigravity calls by other names under these.
+//!
+//! OpenCode and Pi tell their state with OSC 7501 alone, as OpenCode
+//! 2.6.7 and Pi 1.11.0 do by their sources. Their hooks are plugins that
+//! Benterm does not put in, and their screens are not read: the program
+//! in front names them, and the state is what they tell, or none.
 
 use crate::definition::{AgentDefinition, HookRule, Matcher, Region, ScreenRule};
 use crate::state::{AgentState, WaitReason};
@@ -28,7 +33,7 @@ const GONE: AgentState = AgentState::Unknown;
 
 /// Every built-in definition.
 pub fn builtin() -> Vec<AgentDefinition> {
-    vec![claude_code(), codex(), antigravity()]
+    vec![claude_code(), codex(), antigravity(), opencode(), pi()]
 }
 
 fn rule(state: AgentState, last_lines: usize, matcher: Matcher) -> ScreenRule {
@@ -94,6 +99,7 @@ pub fn claude_code() -> AgentDefinition {
             HookRule::new("SessionEnd", GONE),
         ],
         session_start: Some("SessionStart"),
+        program_idle: DONE,
     }
 }
 
@@ -168,6 +174,7 @@ pub fn codex() -> AgentDefinition {
             HookRule::new("SessionEnd", GONE),
         ],
         session_start: Some("SessionStart"),
+        program_idle: DONE,
     }
 }
 
@@ -236,6 +243,51 @@ pub fn antigravity() -> AgentDefinition {
             HookRule::new("Stop", DONE),
         ],
         session_start: Some("SessionStart"),
+        program_idle: DONE,
+    }
+}
+
+/// A banner no screen has: the program in front names the agent.
+fn no_banner() -> Matcher {
+    Any(Vec::new())
+}
+
+/// OpenCode, whose terminal UI is `opencode`, and `opencode2` beside it.
+///
+/// It tells that it works, and that it waits for a permission or for
+/// the answer to a question. It tells that a turn is done or failed
+/// only with `terminal-results` set in its settings; without it, it
+/// tells `idle` after a turn as at start-up, which says nothing of how
+/// the turn ended, so that is no state.
+pub fn opencode() -> AgentDefinition {
+    AgentDefinition {
+        id: "opencode",
+        name: "OpenCode",
+        commands: &["opencode", "opencode2"],
+        banner: no_banner(),
+        screen_rules: Vec::new(),
+        hook_rules: Vec::new(),
+        session_start: None,
+        program_idle: AgentState::Unknown,
+    }
+}
+
+/// Pi, the coding agent `pi`.
+///
+/// It tells that it works, that a run is done or failed, and that it is
+/// idle at start-up or after a run the user cancelled. It asks to allow
+/// nothing by itself: it waits for the user only in a dialog of an
+/// extension, or to log in.
+pub fn pi() -> AgentDefinition {
+    AgentDefinition {
+        id: "pi",
+        name: "Pi",
+        commands: &["pi"],
+        banner: no_banner(),
+        screen_rules: Vec::new(),
+        hook_rules: Vec::new(),
+        session_start: None,
+        program_idle: DONE,
     }
 }
 

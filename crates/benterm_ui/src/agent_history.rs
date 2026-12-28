@@ -233,9 +233,11 @@ impl BentermWindow {
             .map_or_else(Vec::new, |repo| self.board_branches(repo));
         let store = self.board_task_store();
         let github = self.github(self.shells.as_ref());
+        let cleanable = self.worktree_cleanup_candidates().into_iter().collect();
         board.update(cx, |board, cx| {
             board.take_records(records, places, cx);
             board.take_tasks(tasks, closed, cx);
+            board.set_cleanable(cleanable, cx);
             board.sync_pull_requests(repository, branches, store, github, cx);
         });
     }

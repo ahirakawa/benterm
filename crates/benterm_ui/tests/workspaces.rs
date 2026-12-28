@@ -1,6 +1,10 @@
 //! Workspaces in a window, each with tabs of its own, and the sidebar that
 //! lists them, from the keyboard and the mouse.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::time::{Duration, Instant};
 
 use benterm_config::{ConfigEvent, parse};
@@ -24,7 +28,13 @@ fn open(script: &str, cx: &mut TestAppContext) -> (WindowHandle<BentermWindow>, 
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let window = cx
-        .update(|cx| open_terminal_window(sh(script), ConfigFeed::defaults(), cx))
+        .update(|cx| {
+            open_terminal_window(
+                sh(script),
+                ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap()),
+                cx,
+            )
+        })
         .unwrap();
     let vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.run_until_parked();

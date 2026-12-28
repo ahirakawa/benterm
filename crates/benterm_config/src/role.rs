@@ -55,6 +55,10 @@ pub enum Agent {
     Codex,
     /// The CLI of Antigravity, `agy`.
     Antigravity,
+    /// The terminal UI of OpenCode, `opencode`.
+    OpenCode,
+    /// The coding agent Pi, `pi`.
+    Pi,
 }
 
 /// One role, as its file says.
@@ -100,6 +104,8 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Antigravity => "antigravity",
+            Agent::OpenCode => "opencode",
+            Agent::Pi => "pi",
         }
     }
 
@@ -109,6 +115,8 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Antigravity => "agy",
+            Agent::OpenCode => "opencode",
+            Agent::Pi => "pi",
         }
     }
 
@@ -116,11 +124,13 @@ impl Agent {
     /// option. Claude Code and Codex take it after `--`, so a prompt that
     /// starts with `-` is not taken for an option. `agy` takes it with
     /// `-i`, which goes on with the session after the prompt, and takes
-    /// the word after `-i` whatever it starts with.
+    /// the word after `-i` whatever it starts with. Pi takes it after
+    /// `--` too, and `opencode` with `--prompt`.
     pub fn prompt_args(self, prompt: &str) -> [String; 2] {
         let option = match self {
-            Agent::Claude | Agent::Codex => "--",
+            Agent::Claude | Agent::Codex | Agent::Pi => "--",
             Agent::Antigravity => "-i",
+            Agent::OpenCode => "--prompt",
         };
         [option.to_owned(), prompt.to_owned()]
     }
@@ -134,16 +144,26 @@ impl Agent {
             Agent::Claude => vec!["claude".to_owned()],
             Agent::Codex => vec!["codex".to_owned(), "--no-daemon".to_owned()],
             Agent::Antigravity => vec!["agy".to_owned()],
+            Agent::OpenCode => vec!["opencode".to_owned()],
+            Agent::Pi => vec!["pi".to_owned()],
         }
     }
 
     /// The option that takes [`Role::permission_mode`], and its values.
-    fn mode_option(self) -> (&'static str, &'static [&'static str]) {
+    /// OpenCode and Pi have no mode a role chooses.
+    fn mode_option(self) -> Option<(&'static str, &'static [&'static str])> {
         match self {
-            Agent::Claude => ("--permission-mode", &CLAUDE_MODES),
-            Agent::Codex => ("--sandbox", &CODEX_MODES),
-            Agent::Antigravity => ("--mode", &ANTIGRAVITY_MODES),
+            Agent::Claude => Some(("--permission-mode", &CLAUDE_MODES)),
+            Agent::Codex => Some(("--sandbox", &CODEX_MODES)),
+            Agent::Antigravity => Some(("--mode", &ANTIGRAVITY_MODES)),
+            Agent::OpenCode | Agent::Pi => None,
         }
+    }
+
+    /// Whether its program takes `--model`. The terminal UI of OpenCode
+    /// does not: the model is chosen in OpenCode.
+    fn takes_model(self) -> bool {
+        self != Agent::OpenCode
     }
 }
 
@@ -179,12 +199,27 @@ impl Role {
         if let Some(model) = &self.model {
             options.extend(["--model".to_owned(), model.clone()]);
         }
-        if let Some(mode) = &self.permission_mode {
-            let (option, _) = self.agent.mode_option();
+        if let Some(mode) = &self.permission_mode
+            && let Some((option, _)) = self.agent.mode_option()
+        {
             options.extend([option.to_owned(), mode.clone()]);
         }
-        options.extend(self.args.iter().cloned());
+        options.extend(self.args_with(&[]));
         options
+    }
+
+    /// The extra arguments, with each `{name}` of `values` put in as its
+    /// value. A launch that has no value for a name keeps the word as it
+    /// is. A bot's launch gives `home`, the bot's home folder.
+    pub fn args_with(&self, values: &[(&str, &str)]) -> Vec<String> {
+        self.args
+            .iter()
+            .map(|arg| {
+                values.iter().fold(arg.clone(), |arg, (name, value)| {
+                    arg.replace(&format!("{{{name}}}"), value)
+                })
+            })
+            .collect()
     }
 }
 
@@ -429,16 +464,30 @@ fn parse_role(text: &str, worker_rules: Option<PathBuf>) -> Result<Role, Problem
         "claude" => Agent::Claude,
         "codex" => Agent::Codex,
         "antigravity" => Agent::Antigravity,
+        "opencode" => Agent::OpenCode,
+        "pi" => Agent::Pi,
         other => {
             return Err(invalid(format!(
-                "agent must be \"claude\", \"codex\" or \"antigravity\", not {other:?}"
+                "agent must be \"claude\", \"codex\", \"antigravity\", \"opencode\" or \"pi\", \
+                 not {other:?}"
             )));
         }
     };
     let model = text("model", false)?.filter(|model| !model.trim().is_empty());
+    if model.is_some() && !agent.takes_model() {
+        return Err(invalid(format!(
+            "{} takes no model: choose it in the agent itself",
+            agent.program()
+        )));
+    }
     let permission_mode = text("permission_mode", false)?;
     if let Some(mode) = &permission_mode {
-        let (option, modes) = agent.mode_option();
+        let Some((option, modes)) = agent.mode_option() else {
+            return Err(invalid(format!(
+                "{} takes no permission_mode",
+                agent.program()
+            )));
+        };
         if !modes.contains(&mode.as_str()) {
             return Err(invalid(format!(
                 "permission_mode {mode:?} is not one of {} {option}: {}",

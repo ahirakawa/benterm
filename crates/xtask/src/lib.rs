@@ -75,6 +75,16 @@ pub fn info_plist(info: &BundleInfo) -> String {
          \t\t<key>NSAllowsArbitraryLoadsInWebContent</key>\n\t\t<true/>\n\
          \t</dict>\n",
     );
+    // `benterm://` URLs come to the app, which macOS starts if it is not
+    // running. The scheme is `benterm_ipc::open_url::URL_SCHEME`.
+    entries.push_str(&format!(
+        "\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n\
+         \t\t\t<key>CFBundleURLName</key>\n\t\t\t<string>{}</string>\n\
+         \t\t\t<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\
+         \t\t\t\t<string>benterm</string>\n\t\t\t</array>\n\
+         \t\t</dict>\n\t</array>\n",
+        escape(&info.identifier)
+    ));
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \

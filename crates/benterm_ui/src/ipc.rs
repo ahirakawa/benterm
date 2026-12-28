@@ -21,18 +21,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use benterm_agent::{AgentState, HookEvent, PlanUpdate, WaitReason};
+use benterm_agent::{AgentState, Ask, HookEvent, PlanUpdate, WaitReason, ask_line};
 use benterm_ipc::{
     AgentActivity, AgentHistory, AgentList, AgentShown, AgentSpawned, AgentStateChanged,
-    AgentsWaited, ApiError, CONTROL_TOKEN_ENV, CloseTask, ConnectionId, CreateTask,
-    CreateWorkspace, ErrorCode, Event, EventSink, KeyList, KillAgent, ListAgents, ListKeys,
-    ListPanes, ListTasks, OpenBrowser, PANE_ID_ENV, PANE_TOKEN_ENV, PaneAgentState, PaneClosed,
-    PaneCreated, PaneInfo, PaneList, PaneOutput, PermissionTable, ReadAgent, ReadAgentHistory,
-    ReadAgentState, ReadOutput, Reply, ReportAccepted, ReportChecked, ReportHook, ReportToParent,
-    SOCKET_ENV, SendKeys, SendText, SendToAgent, Server, ServerLimits, ShowAgent, SpawnAgent,
-    SplitPane, SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents, WaitingFor,
-    WorkspaceCreated,
+    AgentsWaited, ApiError, AskTaken, AskUser, CONTROL_TOKEN_ENV, CloseTask, ConnectionId,
+    CreateTask, CreateWorkspace, ErrorCode, Event, EventSink, KeyList, KillAgent, ListAgents,
+    ListKeys, ListPanes, ListTasks, OpenBrowser, PANE_ID_ENV, PANE_TOKEN_ENV, PaneAgentState,
+    PaneClosed, PaneCreated, PaneInfo, PaneList, PaneOutput, PermissionTable, ReadAgent,
+    ReadAgentHistory, ReadAgentState, ReadOutput, Reply, ReportAccepted, ReportChecked, ReportHook,
+    ReportToParent, SOCKET_ENV, SendKeys, SendText, SendToAgent, Server, ServerLimits, ShowAgent,
+    SpawnAgent, SplitPane, SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents,
+    WaitingFor, WorkForBot, WorkTaken, WorkspaceCreated,
 };
+use benterm_ipc::{AnswerBot, AnswerTaken, ConsultBot, ConsultTaken};
 use benterm_layout::{PaneId, SplitDirection};
 use benterm_session::{RestrictedPane, Terminal as SavedTerminal};
 
@@ -77,6 +78,10 @@ pub(crate) enum Call {
     KillAgent(KillAgent, Reply<()>),
     WaitForAgents(WaitForAgents, Reply<AgentsWaited>, ConnectionId),
     ReportToParent(ReportToParent, Reply<ReportAccepted>),
+    AskUser(AskUser, Reply<AskTaken>),
+    WorkForBot(WorkForBot, Reply<WorkTaken>),
+    ConsultBot(ConsultBot, Reply<ConsultTaken>),
+    AnswerBot(AnswerBot, Reply<AnswerTaken>),
     /// Not a request: a connection that waited has hung up. Nobody is
     /// answered, so it has no time to run out and is not counted against
     /// the capacity of the queue.
@@ -87,6 +92,8 @@ pub(crate) enum Call {
     ListTasks(ListTasks, Reply<TaskList>),
     CloseTask(CloseTask, Reply<TaskClosed>),
     ListKeys(ListKeys, Reply<KeyList>),
+    AddIssue(benterm_ipc::AddIssue, Reply<benterm_ipc::IssueAdded>),
+    ListIssues(benterm_ipc::ListIssues, Reply<benterm_ipc::IssueList>),
 }
 
 impl Call {
@@ -169,6 +176,10 @@ impl Call {
             Self::KillAgent(_, reply) => reply.expired(),
             Self::WaitForAgents(_, reply, _) => reply.expired(),
             Self::ReportToParent(_, reply) => reply.expired(),
+            Self::AskUser(_, reply) => reply.expired(),
+            Self::WorkForBot(_, reply) => reply.expired(),
+            Self::ConsultBot(_, reply) => reply.expired(),
+            Self::AnswerBot(_, reply) => reply.expired(),
             Self::HungUp(_) => false,
             Self::ReadAgentHistory(_, reply) => reply.expired(),
             Self::ListPanes(_, reply) => reply.expired(),
@@ -176,6 +187,8 @@ impl Call {
             Self::ListTasks(_, reply) => reply.expired(),
             Self::CloseTask(_, reply) => reply.expired(),
             Self::ListKeys(_, reply) => reply.expired(),
+            Self::AddIssue(_, reply) => reply.expired(),
+            Self::ListIssues(_, reply) => reply.expired(),
         }
     }
 
@@ -200,6 +213,10 @@ impl Call {
             Self::KillAgent(_, reply) => reply.expire(),
             Self::WaitForAgents(_, reply, _) => reply.expire(),
             Self::ReportToParent(_, reply) => reply.expire(),
+            Self::AskUser(_, reply) => reply.expire(),
+            Self::WorkForBot(_, reply) => reply.expire(),
+            Self::ConsultBot(_, reply) => reply.expire(),
+            Self::AnswerBot(_, reply) => reply.expire(),
             Self::HungUp(_) => {}
             Self::ReadAgentHistory(_, reply) => reply.expire(),
             Self::ListPanes(_, reply) => reply.expire(),
@@ -207,6 +224,8 @@ impl Call {
             Self::ListTasks(_, reply) => reply.expire(),
             Self::CloseTask(_, reply) => reply.expire(),
             Self::ListKeys(_, reply) => reply.expire(),
+            Self::AddIssue(_, reply) => reply.expire(),
+            Self::ListIssues(_, reply) => reply.expire(),
         }
     }
 
@@ -232,6 +251,10 @@ impl Call {
             Self::KillAgent(_, reply) => reply.err(error),
             Self::WaitForAgents(_, reply, _) => reply.err(error),
             Self::ReportToParent(_, reply) => reply.err(error),
+            Self::AskUser(_, reply) => reply.err(error),
+            Self::WorkForBot(_, reply) => reply.err(error),
+            Self::ConsultBot(_, reply) => reply.err(error),
+            Self::AnswerBot(_, reply) => reply.err(error),
             Self::HungUp(_) => {}
             Self::ReadAgentHistory(_, reply) => reply.err(error),
             Self::ListPanes(_, reply) => reply.err(error),
@@ -239,6 +262,8 @@ impl Call {
             Self::ListTasks(_, reply) => reply.err(error),
             Self::CloseTask(_, reply) => reply.err(error),
             Self::ListKeys(_, reply) => reply.err(error),
+            Self::AddIssue(_, reply) => reply.err(error),
+            Self::ListIssues(_, reply) => reply.err(error),
         }
     }
 }
@@ -392,6 +417,22 @@ impl benterm_ipc::App for ApiSender {
         self.submit(Call::ReportToParent(request, reply));
     }
 
+    fn ask_user(&self, request: AskUser, reply: Reply<AskTaken>) {
+        self.submit(Call::AskUser(request, reply));
+    }
+
+    fn work_for_bot(&self, request: WorkForBot, reply: Reply<WorkTaken>) {
+        self.submit(Call::WorkForBot(request, reply));
+    }
+
+    fn consult_bot(&self, request: ConsultBot, reply: Reply<ConsultTaken>) {
+        self.submit(Call::ConsultBot(request, reply));
+    }
+
+    fn answer_bot(&self, request: AnswerBot, reply: Reply<AnswerTaken>) {
+        self.submit(Call::AnswerBot(request, reply));
+    }
+
     fn hung_up(&self, connection: ConnectionId) {
         self.submit(Call::HungUp(connection));
     }
@@ -406,6 +447,14 @@ impl benterm_ipc::App for ApiSender {
 
     fn list_keys(&self, request: ListKeys, reply: Reply<KeyList>) {
         self.submit(Call::ListKeys(request, reply));
+    }
+
+    fn add_issue(&self, request: benterm_ipc::AddIssue, reply: Reply<benterm_ipc::IssueAdded>) {
+        self.submit(Call::AddIssue(request, reply));
+    }
+
+    fn list_issues(&self, request: benterm_ipc::ListIssues, reply: Reply<benterm_ipc::IssueList>) {
+        self.submit(Call::ListIssues(request, reply));
     }
 
     fn close_task(&self, request: CloseTask, reply: Reply<TaskClosed>) {
@@ -947,7 +996,15 @@ impl BentermWindow {
             }
             Call::ReportToParent(request, reply) => {
                 reply.send(self.report_to_parent(request, cx));
+                // A worker's report frees its place for the next work.
+                self.check_bot_work(window, cx);
             }
+            Call::AskUser(request, reply) => reply.send(self.ask_user(request, window, cx)),
+            Call::WorkForBot(request, reply) => {
+                reply.send(self.work_for_bot(request, window, cx));
+            }
+            Call::ConsultBot(request, reply) => reply.send(self.consult_bot(request, cx)),
+            Call::AnswerBot(request, reply) => reply.send(self.answer_bot(request, cx)),
             Call::HungUp(connection) => self.hung_up(connection),
             Call::ListPanes(_, reply) => reply.ok(self.list_panes(cx)),
             Call::CreateTask(request, reply) => {
@@ -958,6 +1015,8 @@ impl BentermWindow {
             Call::ListKeys(_, reply) => reply.ok(KeyList {
                 keys: crate::keymap::keys_in_effect(cx),
             }),
+            Call::AddIssue(request, reply) => self.add_issue_for(request, reply, cx),
+            Call::ListIssues(request, reply) => self.list_issues_for(request, reply, cx),
         }
     }
 
@@ -1150,6 +1209,18 @@ impl BentermWindow {
             request.tool_input.as_ref(),
             request.tool_response.as_ref(),
         );
+        // Cleaned again here: the line comes over the socket. It is kept
+        // only for a permission, and a line cut here is not whole either.
+        let ask = request
+            .ask
+            .filter(|_| request.event == "PermissionRequest")
+            .and_then(|told| {
+                let ask = ask_line(&told.line)?;
+                Some(Ask {
+                    whole: told.whole && ask.whole,
+                    ..ask
+                })
+            });
         let event = HookEvent {
             agent: request.agent,
             name: request.event,
@@ -1158,6 +1229,7 @@ impl BentermWindow {
             session: request.session_id,
             subagent: request.agent_id.is_some(),
             plan,
+            ask,
         };
         view.update(cx, |view, cx| view.report_hook(&event, cx));
         Ok(())

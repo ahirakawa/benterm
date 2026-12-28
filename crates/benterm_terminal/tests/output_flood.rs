@@ -45,10 +45,17 @@ fn the_ui_gets_the_lock_while_a_flood_of_repeats_is_read() {
     }
     let total = started.elapsed();
 
-    // Reading it all takes far longer than one hold of the lock may.
-    // The bound is loose, for a slow machine and an unoptimized build.
+    // Reading it all takes far longer than one hold of the lock may, so
+    // the worker gives the lock up again and again while it reads, and
+    // the UI gets it in between. A hold is counted in the bytes it fed:
+    // the worker ends one by the clock on the wall, which a busy machine
+    // only makes it end sooner, while a hold that waits for all of the
+    // output feeds all of it.
+    let flood = 2000 * "a\x1b[65535b".len();
+    let most = terminal.most_fed_in_a_hold();
     assert!(
-        longest < Duration::from_millis(500).min(total / 4),
-        "the UI waited {longest:?} of the {total:?} it took to read the output"
+        most > 0 && most <= flood / 4,
+        "one hold of the lock fed {most} bytes of a flood of {flood}; the UI waited {longest:?} \
+         of the {total:?} it took to read the output"
     );
 }

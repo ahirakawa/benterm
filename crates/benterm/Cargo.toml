@@ -11,6 +11,7 @@ runtime_shaders = ["gpui_platform/runtime_shaders"]
 [dependencies]
 benterm_ipc.workspace = true
 benterm_ui.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 libc = "0.2"

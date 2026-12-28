@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use benterm_task::{
-    LocalIssueChange, LocalIssueState, LocalIssues, LocalIssuesError, NewLocalIssue,
-    change_local_issues, local_issues_path, read_local_issues,
+    LocalIssueChange, LocalIssuePriority, LocalIssueState, LocalIssues, LocalIssuesError,
+    NewLocalIssue, change_local_issues, local_issues_path, read_local_issues,
 };
 
 fn write(root: &Path, text: &str) {
@@ -169,6 +169,9 @@ fn an_issue_is_edited_opened_and_closed() {
                 description: Some("Why".to_owned()),
                 parent: None,
                 blocked_by: vec![1, 2],
+                priority: None,
+                github: None,
+                bot: None,
             },
         },
     )
@@ -436,4 +439,283 @@ fn nothing_is_written_through_a_symbolic_link() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names.len(), 2, "{names:?}");
+}
+
+fn priority(number: u64, priority: Option<LocalIssuePriority>) -> LocalIssueChange {
+    LocalIssueChange::SetPriority { number, priority }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn an_issue_gets_the_time_it_was_made_and_the_time_it_was_last_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let before = now_ms();
+    assert_eq!(create(root, titled("New")), 1);
+    let after = now_ms();
+    let issues = read_local_issues(root).unwrap();
+    let issue = issues.issue(1).unwrap();
+    let made = issue.created_at_ms.unwrap();
+    assert!(
+        (before..=after).contains(&made),
+        "{made} not in {before}..={after}"
+    );
+    assert_eq!(issue.updated_at_ms, Some(made));
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["issues"][0]["created_at_ms"], made);
+    assert_eq!(value["issues"][0]["updated_at_ms"], made);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let edited = change(
+        root,
+        LocalIssueChange::Edit {
+            number: 1,
+            issue: titled("Renamed"),
+        },
+    )
+    .unwrap();
+    let issue = edited.issue(1).unwrap();
+    assert_eq!(issue.created_at_ms, Some(made));
+    let updated = issue.updated_at_ms.unwrap();
+    assert!(updated > made);
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let changed = change(root, priority(1, Some(LocalIssuePriority::High))).unwrap();
+    let issue = changed.issue(1).unwrap();
+    assert_eq!(issue.created_at_ms, Some(made));
+    assert!(issue.updated_at_ms.unwrap() > updated);
+}
+
+#[test]
+fn a_priority_is_written_set_anew_and_taken_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // A new issue has no priority unless it is given one.
+    assert_eq!(create(root, titled("Plain")), 1);
+    assert_eq!(
+        read_local_issues(root).unwrap().issue(1).unwrap().priority,
+        None
+    );
+    assert!(!text(root).contains("priority"));
+    let given = NewLocalIssue {
+        priority: Some(LocalIssuePriority::Low),
+        ..titled("Given")
+    };
+    assert_eq!(create(root, given), 2);
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["issues"][1]["priority"], "low");
+
+    for (set, written) in [
+        (Some(LocalIssuePriority::High), Some("high")),
+        (Some(LocalIssuePriority::Normal), Some("normal")),
+        (Some(LocalIssuePriority::Low), Some("low")),
+        (None, None),
+    ] {
+        let issues = change(root, priority(1, set)).unwrap();
+        assert_eq!(issues.issue(1).unwrap().priority, set);
+        let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+        assert_eq!(value["issues"][0]["priority"].as_str(), written);
+    }
+    refused_missing(root);
+}
+
+fn refused_missing(root: &Path) {
+    assert_eq!(
+        change_local_issues(root, priority(9, Some(LocalIssuePriority::High))),
+        Err(LocalIssuesError::IssueNotFound(9))
+    );
+}
+
+#[test]
+fn a_priority_this_build_does_not_know_is_none_and_kept_until_it_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        r#"{
+  "version": 1,
+  "issues": [
+    { "number": 1, "title": "Urgent", "priority": "urgent" },
+    { "number": 2, "title": "Odd", "priority": 3 },
+    { "number": 3, "title": "Capital", "priority": "High" }
+  ]
+}"#,
+    );
+    let issues = read_local_issues(root).unwrap();
+    for number in [1, 2, 3] {
+        assert_eq!(issues.issue(number).unwrap().priority, None, "#{number}");
+    }
+
+    // Other changes, also an edit that leaves the priority as it was
+    // shown, keep what the file said.
+    change(
+        root,
+        LocalIssueChange::SetState {
+            number: 1,
+            state: LocalIssueState::Closed,
+        },
+    )
+    .unwrap();
+    change(
+        root,
+        LocalIssueChange::Edit {
+            number: 2,
+            issue: titled("Odd, renamed"),
+        },
+    )
+    .unwrap();
+    create(root, titled("New"));
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["issues"][0]["priority"], "urgent");
+    assert_eq!(value["issues"][1]["priority"], 3);
+    assert_eq!(value["issues"][2]["priority"], "High");
+
+    // Setting one writes it in the place of what was there.
+    change(root, priority(1, Some(LocalIssuePriority::Normal))).unwrap();
+    change(root, priority(3, None)).unwrap();
+    let edited = NewLocalIssue {
+        priority: Some(LocalIssuePriority::High),
+        ..titled("Odd, renamed")
+    };
+    change(
+        root,
+        LocalIssueChange::Edit {
+            number: 2,
+            issue: edited,
+        },
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["issues"][0]["priority"], "normal");
+    assert_eq!(value["issues"][1]["priority"], "high");
+    assert!(value["issues"][2].get("priority").is_none());
+}
+
+#[test]
+fn a_file_of_the_current_form_is_read_and_keeps_what_is_not_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let current = r#"{
+  "version": 1,
+  "next_number": 4,
+  "project": { "name": "kept" },
+  "issues": [
+    { "number": 1, "title": "Epic", "labels": ["a"] },
+    { "number": 2, "title": "Child", "parent": 1, "blocked_by": [3], "estimate": 2 },
+    { "number": 3, "title": "First", "state": "closed", "description": "Body" }
+  ]
+}"#;
+    write(root, current);
+    let issues = read_local_issues(root).unwrap();
+    for issue in &issues.issues {
+        assert_eq!(issue.priority, None);
+        assert_eq!(issue.created_at_ms, None);
+        assert_eq!(issue.updated_at_ms, None);
+    }
+
+    change(root, priority(2, Some(LocalIssuePriority::High))).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["project"]["name"], "kept");
+    assert_eq!(value["next_number"], 4);
+    assert_eq!(value["issues"][0]["labels"], serde_json::json!(["a"]));
+    assert_eq!(value["issues"][1]["estimate"], 2);
+    assert_eq!(value["issues"][1]["priority"], "high");
+    assert_eq!(value["issues"][1]["blocked_by"], serde_json::json!([3]));
+    assert_eq!(value["issues"][2]["description"], "Body");
+    // A time is not made up for an issue that was made before.
+    assert!(value["issues"][1].get("created_at_ms").is_none());
+    assert!(value["issues"][1]["updated_at_ms"].is_u64());
+    assert!(value["issues"][0].get("updated_at_ms").is_none());
+}
+
+#[test]
+fn a_field_spelt_like_a_new_field_of_the_format_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in ["Priority", "createdAtMs", "updated-at-ms"] {
+        let broken =
+            format!(r#"{{"version": 1, "issues": [{{"number": 1, "title": "t", "{field}": 1}}]}}"#);
+        write(dir.path(), &broken);
+        assert!(
+            matches!(
+                read_local_issues(dir.path()),
+                Err(LocalIssuesError::Invalid(_))
+            ),
+            "{field}"
+        );
+    }
+}
+
+fn by_bot(title: &str, bot: &str) -> NewLocalIssue {
+    NewLocalIssue {
+        title: title.to_owned(),
+        bot: Some(bot.to_owned()),
+        ..NewLocalIssue::default()
+    }
+}
+
+#[test]
+fn an_issue_a_bot_wrote_keeps_its_name_and_an_edit_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let number = create(root, by_bot("見つけたこと", "keeper"));
+    let value: serde_json::Value = serde_json::from_str(&text(root)).unwrap();
+    assert_eq!(value["issues"][0]["bot"], "keeper");
+    assert!(value["issues"][0].get("priority").is_none());
+    let issues = read_local_issues(root).unwrap();
+    assert_eq!(issues.issues[0].bot.as_deref(), Some("keeper"));
+    assert_eq!(issues.issues[0].priority, None);
+
+    // The window's edit says nothing of the bot, and the name stays.
+    let issues = change(
+        root,
+        LocalIssueChange::Edit {
+            number,
+            issue: titled("直した題"),
+        },
+    )
+    .unwrap();
+    assert_eq!(issues.issues[0].bot.as_deref(), Some("keeper"));
+    // An issue the user writes has none.
+    let mine = create(root, titled("自分で書いた"));
+    let issues = read_local_issues(root).unwrap();
+    assert_eq!(issues.issue(mine).unwrap().bot, None);
+}
+
+#[test]
+fn a_bot_keeps_at_most_64_issues_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(benterm_task::BOT_ISSUE_LIMIT, 64);
+    for at in 0..64 {
+        create(root, by_bot(&format!("t{at}"), "keeper"));
+    }
+    refused(
+        root,
+        LocalIssueChange::Create(by_bot("over", "keeper")),
+        "the bot keeper has 64 open issues",
+    );
+    // Another bot, and the user, still write.
+    create(root, by_bot("other", "scout"));
+    create(root, titled("mine"));
+    // A closed one is not counted.
+    change(
+        root,
+        LocalIssueChange::SetState {
+            number: 1,
+            state: LocalIssueState::Closed,
+        },
+    )
+    .unwrap();
+    create(root, by_bot("again", "keeper"));
+    refused(
+        root,
+        LocalIssueChange::Create(by_bot("over", "keeper")),
+        "64",
+    );
 }

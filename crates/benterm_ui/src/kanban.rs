@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use benterm_github::{Checks, ChecksSummary, PullRequest, PullRequestState};
 use benterm_session::history::{Record, State};
 use benterm_task::Worktree;
 
@@ -179,9 +180,15 @@ pub struct Card {
     /// Whether the task is closed with its worktree and branch kept, so
     /// that they can be removed from the card.
     pub worktree_kept: bool,
+    /// Whether the task's worktree can be cleaned up: its pull request is
+    /// merged, and nothing in it would be lost.
+    pub cleanable: bool,
     /// The key of the pane the card tells about, whose terminal it goes
     /// to; none while no agent has done anything.
     pub pane: Option<String>,
+    /// How the checks of the task's pull request came out, which `meta`
+    /// says in words; none while it is not read or has none.
+    pub checks: ChecksSummary,
 }
 
 impl Card {
@@ -256,8 +263,74 @@ pub fn card(task: &BoardTask, records: &[Record], now_ms: u64) -> Card {
         meta,
         in_workspace: task.in_workspace,
         worktree_kept: task.closed == Some(Worktree::Kept),
+        cleanable: false,
         pane,
+        checks: ChecksSummary::None,
     }
+}
+
+/// Puts the pull request of the task on `card`: its number, its state,
+/// and its checks first in the line, and a merged one in Done.
+pub fn with_pull_request(card: &mut Card, pr: &PullRequest) {
+    let status = match pr.state {
+        PullRequestState::Draft => "draft",
+        PullRequestState::Open => "open",
+        PullRequestState::Closed => "closed",
+        PullRequestState::Merged => {
+            card.column = Column::Done;
+            card.state = WorkState::Done;
+            "merged"
+        }
+    };
+    let checks = checks_label(&pr.checks)
+        .map(|label| format!(" · {label}"))
+        .unwrap_or_default();
+    card.meta = format!("PR #{} {status}{checks} · {}", pr.number, card.meta);
+    card.checks = pr.checks.summary();
+}
+
+/// What the line under the name of a card says of a worktree that can
+/// be cleaned up.
+pub const CLEANABLE: &str = "ready to clean up";
+
+/// The button of the kanban that cleans up every worktree that can be.
+pub const CLEAN_UP_WORKTREES: &str = "Clean Up Worktrees";
+
+/// Marks `card` as that of a task whose worktree can be cleaned up.
+pub fn as_cleanable(card: &mut Card) {
+    card.cleanable = true;
+    card.meta = match card.meta.as_str() {
+        "" => CLEANABLE.to_owned(),
+        meta => format!("{meta} · {CLEANABLE}"),
+    };
+}
+
+/// The button that hands the failed checks of a task's pull request to
+/// its agent, on its card and in the details of its issue.
+pub const HAND_FAILURES: &str = "失敗した検査をエージェントに渡す";
+
+/// Whether `card` offers to hand the failed checks of its task's pull
+/// request to the agent: some failed, and an agent is at work in the
+/// task's workspace.
+pub fn hands_failures(card: &Card) -> bool {
+    matches!(card.checks, ChecksSummary::Failing(_)) && card.in_workspace && card.pane.is_some()
+}
+
+/// The checks of a pull request in a few words; none when it has none.
+pub fn checks_label(checks: &Checks) -> Option<String> {
+    match checks.summary() {
+        ChecksSummary::None => None,
+        ChecksSummary::Passing => Some("検査 成功".to_owned()),
+        ChecksSummary::Pending => Some("検査 実行中".to_owned()),
+        ChecksSummary::Failing(failed) => Some(format!("検査 {failed}件失敗")),
+    }
+}
+
+/// The names of the failed checks of a pull request; none when no name
+/// of one was read.
+pub fn failed_checks_line(checks: &Checks) -> Option<String> {
+    (!checks.failed_names.is_empty())
+        .then(|| format!("失敗した検査: {}", checks.failed_names.join(", ")))
 }
 
 /// The state and the line of a task whose agents are at work: the agents,

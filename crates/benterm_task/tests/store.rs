@@ -15,6 +15,7 @@ fn recorded(name: &str) -> Recorded {
         worktree: PathBuf::from("/w/benterm").join(name),
         role: Some("reviewer".to_owned()),
         issue: None,
+        batch: None,
     }
 }
 

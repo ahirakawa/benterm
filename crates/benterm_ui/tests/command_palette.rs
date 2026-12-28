@@ -155,10 +155,27 @@ fn the_palette_does_not_list_itself_and_starts_in_order_of_name(cx: &mut TestApp
             .iter()
             .all(|name| !name.starts_with("Command Palette"))
     );
-    let mut sorted = names.clone();
+    // The ways to the key help and the settings come first, once; the
+    // rest by name.
+    assert_eq!(names[..2], ["Help: Show Keys", "Settings: Show Settings"]);
+    let rest = names[2..].to_vec();
+    assert!(rest.iter().all(|name| name != "Help: Show Keys"));
+    assert!(rest.iter().all(|name| name != "Settings: Show Settings"));
+    let mut sorted = rest.clone();
     sorted.sort();
-    assert_eq!(names, sorted);
+    assert_eq!(rest, sorted);
     assert_eq!(selected(window, &mut cx), Some(0));
+}
+
+#[gpui::test]
+fn the_key_help_is_first_only_while_nothing_is_typed(cx: &mut TestAppContext) {
+    let (window, mut cx) = open("sleep 100", cx);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("split");
+    assert_eq!(
+        names(window, &mut cx),
+        vec!["Pane: Split Down", "Pane: Split Right"]
+    );
 }
 
 #[gpui::test]
@@ -431,8 +448,10 @@ fn the_commands_run_last_come_first_while_nothing_is_typed(cx: &mut TestAppConte
     cx.simulate_keystrokes("cmd-k");
     let names = names(window, &mut cx);
     assert_eq!(names[..2], ["Pane: Split Right", "Tab: New Tab"]);
-    // The rest keep their order of name, without the two again.
-    let rest = names[2..].to_vec();
+    // The ways to the key help and the settings come next, then the rest
+    // keep their order of name, without the two again.
+    assert_eq!(names[2..4], ["Help: Show Keys", "Settings: Show Settings"]);
+    let rest = names[4..].to_vec();
     let mut sorted = rest.clone();
     sorted.sort();
     assert_eq!(rest, sorted);
@@ -485,8 +504,10 @@ fn only_the_last_five_commands_come_first(cx: &mut TestAppContext) {
             "Pane: Split Right",
         ]
     );
-    // The oldest is back in its place by name.
-    let rest = names[5..].to_vec();
+    // The ways to the key help and the settings come next, then the
+    // oldest is back in its place by name.
+    assert_eq!(names[5..7], ["Help: Show Keys", "Settings: Show Settings"]);
+    let rest = names[7..].to_vec();
     let mut sorted = rest.clone();
     sorted.sort();
     assert_eq!(rest, sorted);

@@ -166,7 +166,26 @@ pub fn local_epic(
 /// are information and no instruction, and keeps each on the one line
 /// that is said of: a line break is a blank, the characters that set the
 /// direction of the text are left out, and a long description is cut.
-pub fn local_issue_work(number: u64, title: &str, description: Option<&str>) -> String {
+///
+/// `closes` is what the pull request writes in its body to close the
+/// issue of GitHub the local issue is linked to, like `Closes #12`.
+pub fn local_issue_work(
+    number: u64,
+    title: &str,
+    description: Option<&str>,
+    closes: Option<&str>,
+) -> String {
+    let work = issue_and_file(number, title, description);
+    match closes {
+        Some(closes) => format!(
+            "{work}\nThe issue is linked to an issue of GitHub. When you open a pull request \
+             for it, write this line in the body of the pull request: {closes}"
+        ),
+        None => work,
+    }
+}
+
+fn issue_and_file(number: u64, title: &str, description: Option<&str>) -> String {
     let file = format!("{LOCAL_ISSUES_DIRECTORY}/{LOCAL_ISSUES_FILE}");
     let title = one_line(title);
     let Some(description) = description else {
@@ -272,12 +291,17 @@ impl EpicReader for LocalEpicReader {
         let description = self
             .local_issue(repository, number)
             .and_then(|issue| issue.description);
-        local_issue_work(number, title, description.as_deref())
+        local_issue_work(number, title, description.as_deref(), None)
     }
 
     fn local_issue(&self, repository: &Repository, number: u64) -> Option<LocalIssue> {
         let known = self.known.lock().ok()?;
         known.get(local_root(repository)?)?.issue(number).cloned()
+    }
+
+    fn local_issues(&self, repository: &Repository) -> Option<LocalIssues> {
+        let known = self.known.lock().ok()?;
+        known.get(local_root(repository)?).cloned()
     }
 
     fn change_local_issues(

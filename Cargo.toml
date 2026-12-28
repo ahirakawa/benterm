@@ -13,12 +13,14 @@ alacritty_terminal = "0.26"
 anyhow = "1"
 base64 = "0.23"
 benterm_agent = { path = "crates/benterm_agent" }
+benterm_characters = { path = "crates/benterm_characters" }
 benterm_config = { path = "crates/benterm_config" }
 benterm_core = { path = "crates/benterm_core" }
 benterm_github = { path = "crates/benterm_github" }
 benterm_ipc = { path = "crates/benterm_ipc" }
 benterm_layout = { path = "crates/benterm_layout" }
 benterm_log = { path = "crates/benterm_log" }
+benterm_media = { path = "crates/benterm_media" }
 benterm_pty = { path = "crates/benterm_pty" }
 benterm_report = { path = "crates/benterm_report" }
 benterm_session = { path = "crates/benterm_session" }

@@ -426,7 +426,7 @@ fn the_header_buttons_follow_a_resize_of_the_window_alone(cx: &mut TestAppContex
     };
     assert_eq!(shown(&mut cx), 4, "all the buttons fit in a wide pane");
 
-    cx.simulate_resize(size(px(260.), px(700.)));
+    cx.simulate_resize(size(px(120.), px(700.)));
     cx.run_until_parked();
     let header = header_bounds(&mut cx, id).expect("the pane has a header");
     assert!(

@@ -205,7 +205,55 @@ fn zsh_tells_where_each_prompt_starts() {
     zsh.wait_for_prompt("zsh> ");
     zsh.wait_for_marks(&["A"]);
     assert_eq!(zsh.ends("true"), [end(0)]);
-    zsh.wait_for_marks(&["A", "D;0", "A"]);
+    zsh.wait_for_marks(&["A", "C;cmdline_url=true", "D;0", "A"]);
+}
+
+#[test]
+fn zsh_tells_the_line_of_each_command_and_how_long_it_ran() {
+    let mut zsh = start("/bin/zsh", &["-i"], home(&[ZSHRC]));
+    zsh.wait_for_prompt("zsh> ");
+    zsh.run("sleep 0.3; echo 'a;b' 100%");
+    let mut finished = Vec::new();
+    zsh.wait_until("the end of the command", |zsh| {
+        finished.extend(zsh.terminal.take_finished_commands());
+        !finished.is_empty()
+    });
+    let [command] = finished.try_into().unwrap();
+    assert_eq!(command.end, end(0));
+    assert_eq!(command.line.as_deref(), Some("sleep 0.3; echo 'a;b' 100%"));
+    let ran = command.duration.unwrap();
+    assert!(ran >= Duration::from_millis(300), "{ran:?}");
+    assert!(ran < TIMEOUT, "{ran:?}");
+}
+
+#[test]
+fn zsh_tells_only_the_first_line_of_a_command_of_many() {
+    let mut zsh = start("/bin/zsh", &["-i"], home(&[ZSHRC]));
+    zsh.wait_for_prompt("zsh> ");
+    zsh.run("true \\\n&& false");
+    let mut finished = Vec::new();
+    zsh.wait_until("the end of the command", |zsh| {
+        finished.extend(zsh.terminal.take_finished_commands());
+        !finished.is_empty()
+    });
+    assert_eq!(finished[0].end, end(1));
+    assert_eq!(finished[0].line.as_deref(), Some("true \\"));
+}
+
+#[test]
+fn bash_tells_no_line_and_no_time_of_a_command() {
+    // bash 3.2 has no hook before a command runs.
+    let mut bash = start("/bin/bash", &["--login", "-i"], home(&[BASH_PROFILE]));
+    bash.wait_for_prompt("bash> ");
+    bash.run("false");
+    let mut finished = Vec::new();
+    bash.wait_until("the end of the command", |bash| {
+        finished.extend(bash.terminal.take_finished_commands());
+        !finished.is_empty()
+    });
+    assert_eq!(finished[0].end, end(1));
+    assert_eq!(finished[0].line, None);
+    assert_eq!(finished[0].duration, None);
 }
 
 #[test]

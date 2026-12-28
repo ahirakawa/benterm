@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use super::{BoardEvent, ProgressBoard};
-use crate::pickup_list::{PickupList, PickupRow};
+use crate::pickup_list::{PickupBot, PickupList, PickupRow};
 use crate::sidebar_rows::repository_name;
 use crate::terminal_view::hsla;
 
@@ -22,9 +22,23 @@ const REPOSITORY_WIDTH: f32 = 130.;
 const NUMBER_WIDTH: f32 = 52.;
 const MODE_WIDTH: f32 = 80.;
 
-/// Said until Benterm starts agents for the marked issues itself.
-const NOT_STARTED: &str = "まだ自動では始まりません。Ready の Issue も、Issues タブで\
-                           「エージェントに渡す」を押すまでエージェントは起動しません。";
+/// What becomes of the issues that are taken up.
+const TO_BOTS: &str = "Ready の Issue は、そのリポジトリを受け持つ Bot に渡します。\
+                       受け持つ Bot のないリポジトリでは、一覧に出すだけで始まりません。";
+
+/// Which bot the issue `row` goes to, for one that goes to a bot or is
+/// taken up.
+fn bot_note(row: &PickupRow) -> Option<String> {
+    match &row.bot {
+        PickupBot::Handed(bot) => Some(format!("Bot「{bot}」に渡しました")),
+        _ if !row.reasons.is_empty() => None,
+        PickupBot::Keeper(bot) => Some(format!("Bot「{bot}」に渡します")),
+        PickupBot::NoBot => Some("受け持つ Bot がないので、一覧に出すだけです".to_owned()),
+        PickupBot::Stopped(bot) => {
+            Some(format!("Bot「{bot}」は止めてあるので、一覧に出すだけです"))
+        }
+    }
+}
 
 fn mode_label(mode: Option<PickupMode>) -> &'static str {
     match mode {
@@ -144,6 +158,13 @@ impl ProgressBoard {
                             .text_color(hsla(text))
                             .child(row.title.clone()),
                     )
+                    .children(bot_note(row).map(|note| {
+                        div()
+                            .debug_selector(move || format!("pickup-bot-{position}"))
+                            .text_size(px(crate::theme::small_text(theme.font_size)))
+                            .text_color(hsla(theme.label_text))
+                            .child(note)
+                    }))
                     .children(row.not_ready().map(|not_ready| {
                         div()
                             .debug_selector(move || format!("pickup-reason-{position}"))
@@ -228,11 +249,11 @@ impl ProgressBoard {
                 )
                 .child(
                     div()
-                        .debug_selector(|| "pickups-not-started".into())
+                        .debug_selector(|| "pickups-bots".into())
                         .px(px(4.))
                         .text_size(small)
                         .text_color(hsla(theme.label_text))
-                        .child(NOT_STARTED),
+                        .child(TO_BOTS),
                 )
                 .when(empty, |panel| {
                     panel.child(

@@ -230,7 +230,7 @@ fn isolated_setup_env(temp_dir: &Path) -> SetupEnv {
 fn is_hook_command(path: &[String]) -> bool {
     matches!(
         path.first().map(String::as_str),
-        Some("hook" | "report-check")
+        Some("hook" | "report-check" | "worker-gate" | "bot-gate")
     )
 }
 
@@ -544,6 +544,100 @@ fn no_command_marks_an_issue() {
         "task mark 3 auto",
         "task create login --mark auto",
         "agent mark w1 auto",
+    ] {
+        let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        let run = run_cli(&roles, &env, &args);
+        assert_eq!(run.code, 2, "benterm {line}: {}", run.stderr);
+    }
+    assert_eq!(server.app.requests(), []);
+}
+
+/// Only the user makes, changes and deletes a bot, and turns its looking
+/// around on or off, in the window.
+#[test]
+fn no_command_makes_changes_or_deletes_a_bot() {
+    let server = start_server();
+    let dir = tempfile::tempdir().unwrap();
+    let roles = dir.path().join("roles");
+    fs::create_dir_all(&roles).unwrap();
+    let env = CliEnv {
+        socket: Some(server.path.clone().into_os_string()),
+        pane: Some("3".into()),
+        ..CliEnv::default()
+    };
+
+    let help = run_cli(&roles, &env, &["--help".to_string()]);
+    let help = parse_main_help(&help.stdout);
+    let options = help.commands.iter().flat_map(|command| &command.options);
+    let options = options.chain(&help.global_options);
+    for option in options {
+        assert!(
+            !option.name.contains("bot"),
+            "{} is in the help",
+            option.name
+        );
+    }
+    // `bot ask` and `bot work` are for a bot to call; none of the
+    // commands of a bot makes, changes or deletes one.
+    let changes = [
+        "create",
+        "new",
+        "add",
+        "rename",
+        "edit",
+        "set",
+        "delete",
+        "remove",
+        "look-around",
+        "look",
+        "patrol",
+        "schedule",
+        "pause",
+        "on",
+        "off",
+        "stop",
+        "resume",
+        "start",
+        "restart",
+    ];
+    for command in &help.commands {
+        if command.path.iter().any(|word| word.contains("bot")) {
+            let changing = command
+                .path
+                .iter()
+                .any(|word| changes.contains(&word.as_str()));
+            assert!(!changing, "{:?} is in the help", command.path);
+        }
+    }
+
+    for line in [
+        "bot create keeper",
+        "bot new keeper",
+        "bot add keeper",
+        "bot rename keeper watcher",
+        "bot edit keeper --purpose x",
+        "bot purpose keeper x",
+        "bot repository keeper /home/u/src/benterm",
+        "bot delete keeper",
+        "bot remove keeper",
+        "bot lift keeper web",
+        "bot unlock keeper web",
+        "bot allow keeper web",
+        "bot constraints keeper",
+        "bot permissions keeper --allow web",
+        "bots create keeper",
+        "bot look-around keeper on",
+        "bot look-around keeper off",
+        "bot look keeper on",
+        "bot patrol keeper on",
+        "bot schedule keeper 4h",
+        "bot pause keeper",
+        "bot stop keeper",
+        "bot resume keeper",
+        "bot start keeper",
+        "bot restart keeper",
+        "agent spawn keeper --bot keeper",
+        "task create login --bot keeper",
     ] {
         let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
         let run = run_cli(&roles, &env, &args);

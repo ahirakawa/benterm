@@ -233,3 +233,19 @@ fn moving_up_and_down_keeps_the_column_a_wide_character_moved_it_from() {
         at(2, 3)
     );
 }
+
+#[test]
+fn o_selects_the_output_of_the_command_at_the_cursor() {
+    assert_eq!(
+        command("o", false, false, false),
+        Some(Command::SelectOutput)
+    );
+}
+
+#[test]
+fn whole_lines_can_be_selected_at_once() {
+    let mut mode = CopyMode::new(at(7, 3));
+    mode.select_lines(2..5);
+    assert_eq!(mode.selection(), Some((at(2, 0), at(4, 0), Shape::Lines)));
+    assert_eq!(mode.cursor(), at(4, 0));
+}

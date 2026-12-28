@@ -3,6 +3,10 @@
 //! real one and the programs are real; the agents' states come from
 //! made-up hook events over the real socket.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -38,6 +42,19 @@ struct Benterm {
 
 /// Opens a window as the app does, with a socket of its own.
 fn open(cx: &mut TestAppContext) -> Benterm {
+    open_with(ConfigFeed::defaults(), cx)
+}
+
+/// The window of before, whose sidebar has the rows of the Sessions part
+/// with their fields and buttons, which the shelf has not.
+fn open_old(cx: &mut TestAppContext) -> Benterm {
+    open_with(
+        ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap()),
+        cx,
+    )
+}
+
+fn open_with(feed: ConfigFeed, cx: &mut TestAppContext) -> Benterm {
     cx.executor().allow_parking();
     cx.update(bind_keys);
     let dir = tempfile::Builder::new()
@@ -47,7 +64,6 @@ fn open(cx: &mut TestAppContext) -> Benterm {
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let pty = PtyConfig::command("/bin/sh", ["-c", BYTES]);
-    let feed = ConfigFeed::defaults();
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
         .unwrap();
@@ -115,6 +131,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }
@@ -255,10 +272,15 @@ impl Benterm {
         self.cx.run_until_parked();
     }
 
-    /// Clicks what opens the peek in the row of `pane`.
+    /// Opens the peek at `pane`, as the button of its row in the
+    /// sidebar of before does, which the shelf has no button for.
     fn click_peek_of(&mut self, pane: PaneId) {
-        let row = self.row_of(pane);
-        self.click(&format!("session-peek-{row}"));
+        let opened = self
+            .window
+            .update(&mut self.cx, |root, window, cx| root.peek(pane, window, cx))
+            .unwrap();
+        assert!(opened, "the peek opens at {pane:?}");
+        self.draw();
     }
 
     /// Starts the agent `name` behind the window, as a child of the
@@ -461,7 +483,7 @@ fn in_the_order_of_attention_the_peek_goes_on_in_the_order_it_was_opened_in(
 
 #[gpui::test]
 fn an_agent_behind_the_window_is_opened_as_a_tab_from_its_peek(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     // The row of an agent with no pane to go to opens its peek.
@@ -530,7 +552,7 @@ fn the_board_opens_the_peek_of_an_agent_behind_the_window_and_gets_the_keyboard_
 
 #[gpui::test]
 fn looking_at_an_agent_in_the_peek_takes_its_mark_away(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     benterm.work_in(w1);
@@ -577,7 +599,7 @@ fn a_turn_that_ends_under_the_peek_marks_the_pane_the_peek_covers(cx: &mut TestA
 
 #[gpui::test]
 fn the_peek_of_a_terminal_behind_the_window_leaves_its_size_as_it_is(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     benterm.draw();
     let w1 = benterm.spawn_behind("w1", pane);
@@ -604,7 +626,7 @@ fn the_peek_of_a_terminal_behind_the_window_leaves_its_size_as_it_is(cx: &mut Te
 /// size again when the peek closes.
 #[gpui::test]
 fn a_pane_of_a_split_on_view_is_peeked_at_alone(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.focused();
     benterm.wait_for_ready(agent);
     benterm.work_in(agent);
@@ -650,7 +672,7 @@ fn a_pane_of_a_split_on_view_is_peeked_at_alone(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_peek_closes_when_its_program_exits(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     let w1 = benterm.spawn_behind("w1", pane);
     let row = benterm.row_of(w1);
@@ -809,7 +831,7 @@ const TOLD_SIZES: &str = "trap 'printf W' WINCH; printf ready:; while :; do slee
 fn the_program_of_a_terminal_behind_the_window_is_told_no_size_for_the_peek(
     cx: &mut TestAppContext,
 ) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     benterm.draw();
     let request = SpawnAgent {
@@ -868,7 +890,7 @@ fn a_click_in_the_peek_does_not_reach_the_pane_under_it(cx: &mut TestAppContext)
 fn going_to_another_pane_of_the_tab_of_the_peeked_one_gives_that_pane_the_keyboard(
     cx: &mut TestAppContext,
 ) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let a = benterm.focused();
     benterm.wait_for_ready(a);
     benterm.work_in(a);
@@ -942,7 +964,7 @@ fn a_pane_closed_under_the_peek_ends_its_program_and_the_peek(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_click_on_a_field_of_the_list_keeps_the_peek_and_takes_the_keyboard(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.done_behind("a");
     benterm.click_peek_of(agent);
     assert_eq!(benterm.peeked(), Some(agent));
@@ -957,7 +979,7 @@ fn a_click_on_a_field_of_the_list_keeps_the_peek_and_takes_the_keyboard(cx: &mut
 
 #[gpui::test]
 fn a_reply_sent_under_the_peek_gives_the_keyboard_back_to_the_peek(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.done_behind("a");
     benterm.click_peek_of(agent);
     benterm.click_reply_of(agent);
@@ -975,7 +997,7 @@ fn a_reply_sent_under_the_peek_gives_the_keyboard_back_to_the_peek(cx: &mut Test
 
 #[gpui::test]
 fn escape_in_a_field_under_the_peek_gives_the_keyboard_back_to_the_peek(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.done_behind("a");
     benterm.click_peek_of(agent);
     benterm.click_reply_of(agent);
@@ -990,7 +1012,7 @@ fn escape_in_a_field_under_the_peek_gives_the_keyboard_back_to_the_peek(cx: &mut
 
 #[gpui::test]
 fn a_reply_sent_without_the_peek_gives_the_keyboard_back_to_the_pane(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.focused();
     benterm.wait_for_ready(pane);
     let agent = benterm.done_behind("a");
@@ -1010,7 +1032,7 @@ fn a_reply_sent_without_the_peek_gives_the_keyboard_back_to_the_pane(cx: &mut Te
 
 #[gpui::test]
 fn the_field_of_another_agent_keeps_the_peek(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let first = benterm.done_behind("a");
     let second = benterm.done_behind("b");
     benterm.click_peek_of(first);
@@ -1031,7 +1053,7 @@ fn the_field_of_another_agent_keeps_the_peek(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_key_for_a_reply_keeps_the_peek_as_a_click_does(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.done_behind("a");
     benterm.click_peek_of(agent);
 
@@ -1046,7 +1068,7 @@ fn the_key_for_a_reply_keeps_the_peek_as_a_click_does(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn allow_in_the_list_keeps_the_peek(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let parent = benterm.focused();
     let agent = benterm.spawn_behind("a", parent);
     benterm.hook(agent, "PermissionRequest");
@@ -1067,7 +1089,7 @@ fn allow_in_the_list_keeps_the_peek(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_peek_closes_when_its_program_exits_while_a_field_has_the_keyboard(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let agent = benterm.done_behind("a");
     benterm.click_peek_of(agent);
     benterm.click_reply_of(agent);
@@ -1130,4 +1152,92 @@ fn the_peek_has_a_frame_around_its_terminal(cx: &mut TestAppContext) {
         terminal.bottom() <= frame.bottom() - line,
         "{frame:?} {terminal:?}"
     );
+}
+
+#[gpui::test]
+fn the_palette_over_the_peek_of_a_terminal_behind_the_window_offers_no_move_to_a_tab(
+    cx: &mut TestAppContext,
+) {
+    let mut benterm = open(cx);
+    let parent = benterm.focused();
+    let agent = benterm.spawn_behind("w1", parent);
+    benterm.work_in(agent);
+    // A pane of a split, with another tab, could go to that tab or to
+    // a new one.
+    benterm.cx.simulate_keystrokes("cmd-d");
+    benterm.cx.simulate_keystrokes("cmd-t");
+    benterm.cx.simulate_keystrokes("cmd-1");
+    benterm.cx.run_until_parked();
+    let moves = |benterm: &mut Benterm| {
+        benterm.cx.simulate_keystrokes("cmd-k");
+        let palette = benterm.root(|root, _| root.command_palette()).unwrap();
+        let names: Vec<String> = palette.read_with(&benterm.cx, |palette, cx| {
+            palette.shown(cx).into_iter().map(|c| c.name).collect()
+        });
+        benterm.cx.simulate_keystrokes("escape");
+        benterm.cx.run_until_parked();
+        names
+            .into_iter()
+            .filter(|name| name.starts_with("Pane: Move To"))
+            .count()
+    };
+    assert_eq!(moves(&mut benterm), 2);
+
+    benterm.click_peek_of(agent);
+    assert_eq!(benterm.peeked(), Some(agent));
+
+    assert_eq!(moves(&mut benterm), 0);
+    assert_eq!(benterm.peeked(), Some(agent));
+}
+
+/// The close button of the bar says, with its key, that it goes back to
+/// the terminal the peek was opened over, on the window with the shelf
+/// and on the one of before.
+#[gpui::test]
+fn the_close_button_says_it_goes_back_to_the_terminal(cx: &mut TestAppContext) {
+    close_button_says_it_goes_back(open(cx));
+}
+
+#[gpui::test]
+fn on_the_window_of_before_the_close_button_says_it_goes_back_too(cx: &mut TestAppContext) {
+    close_button_says_it_goes_back(open_old(cx));
+}
+
+fn close_button_says_it_goes_back(mut benterm: Benterm) {
+    {
+        let (agent, front) = benterm.agent_in_a_tab_behind();
+        benterm.click_peek_of(agent);
+
+        assert!(benterm.drawn("peek-close-label:元のターミナルに戻る"));
+        assert!(benterm.drawn("peek-close-key"));
+        let button = benterm.cx.debug_bounds("peek-close").unwrap();
+        let label = benterm
+            .cx
+            .debug_bounds("peek-close-label:元のターミナルに戻る")
+            .unwrap();
+        let key = benterm.cx.debug_bounds("peek-close-key").unwrap();
+        assert!(button.contains(&label.center()) && button.contains(&key.center()));
+
+        benterm.click("peek-close");
+        assert_eq!(benterm.peeked(), None);
+        assert_eq!(benterm.focused(), front);
+        assert!(benterm.pane_has_keyboard());
+    }
+}
+
+/// Over the progress board, the close button says it goes back to what
+/// was on view, as there is no terminal there to go back to.
+#[gpui::test]
+fn over_the_board_the_close_button_says_it_goes_back_to_the_board(cx: &mut TestAppContext) {
+    let mut benterm = open(cx);
+    let (agent, _) = benterm.agent_in_a_tab_behind();
+    benterm.cx.simulate_keystrokes("cmd-shift-b");
+    benterm.cx.run_until_parked();
+    benterm.click_peek_of(agent);
+
+    assert!(benterm.drawn("peek-close-label:元の画面に戻る"));
+    assert!(!benterm.drawn("peek-close-label:元のターミナルに戻る"));
+    benterm.click("peek-close");
+    assert_eq!(benterm.peeked(), None);
+    assert!(benterm.board_has_keyboard());
 }

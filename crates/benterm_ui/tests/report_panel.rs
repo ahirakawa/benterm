@@ -3,6 +3,10 @@
 //! which the keyboard closes. The window is a real one, the programs are
 //! real, and the reports are made up and come over the real socket.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -19,7 +23,7 @@ use benterm_layout::PaneId;
 use benterm_terminal::PtyConfig;
 use benterm_ui::session_rows::SessionRow;
 use benterm_ui::settings::ConfigFeed;
-use benterm_ui::{BentermWindow, MainView, StartedTerminal, Unsent, bind_keys, ipc};
+use benterm_ui::{BentermWindow, MainView, OpenReport, StartedTerminal, Unsent, bind_keys, ipc};
 use gpui::{
     Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase,
     VisualTestContext, WindowHandle, point,
@@ -44,10 +48,25 @@ fn open(cx: &mut TestAppContext) -> Benterm {
     open_running(cx, |_| READY.to_owned())
 }
 
+/// The window of before, whose sidebar has the rows of the Sessions part
+/// with the line of the report.
+fn open_old(cx: &mut TestAppContext) -> Benterm {
+    let feed = ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap());
+    open_running_with(cx, feed, |_| READY.to_owned())
+}
+
 /// Opens a window whose panes run the script `script` makes of the
 /// directory of the test.
 fn open_running(
     cx: &mut TestAppContext,
+    script: impl FnOnce(&std::path::Path) -> String,
+) -> Benterm {
+    open_running_with(cx, ConfigFeed::defaults(), script)
+}
+
+fn open_running_with(
+    cx: &mut TestAppContext,
+    feed: ConfigFeed,
     script: impl FnOnce(&std::path::Path) -> String,
 ) -> Benterm {
     cx.executor().allow_parking();
@@ -59,7 +78,6 @@ fn open_running(
     let socket = dir.path().join("benterm.sock");
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let pty = PtyConfig::command("/bin/sh", ["-c".to_owned(), script(dir.path())]);
-    let feed = ConfigFeed::defaults();
     let window = cx
         .update(|cx| ipc::open_window(pty, start, Some(socket.clone()), feed, cx))
         .unwrap();
@@ -135,6 +153,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }
@@ -217,6 +236,13 @@ impl Benterm {
     /// for it to be seen, as the user would.
     fn click(&mut self, selector: &'static str) {
         self.draw();
+        // The shelf has no line of the report; the palette opens the
+        // panel of the pane in use, as R does at the cursor of before.
+        if selector == "session-report-line-0" && !self.drawn(selector) {
+            self.cx.dispatch_action(OpenReport);
+            self.cx.run_until_parked();
+            return;
+        }
         self.scroll_into_view(selector);
         let bounds = self
             .cx
@@ -330,7 +356,7 @@ fn checked(pane: PaneId, title: &str, questions: &[&str], problems: &[&str]) -> 
 
 #[gpui::test]
 fn the_row_asks_the_question_and_opens_the_panel_which_escape_closes(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.agent();
 
     benterm.report(pane, "First work", &["Keep the old one?"], &[]);
@@ -385,7 +411,7 @@ fn the_keyboard_opens_the_panel_from_the_sidebar_and_gets_back_there(cx: &mut Te
 
 #[gpui::test]
 fn the_row_of_an_agent_without_a_report_asks_nothing_and_opens_nothing(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.agent();
 
     assert_eq!(benterm.question(pane), None);
@@ -422,7 +448,7 @@ fn a_second_report_takes_the_place_of_the_first_in_the_row_and_the_panel(cx: &mu
 
 #[gpui::test]
 fn a_report_that_ran_out_of_rounds_shows_what_is_left_in_the_panel(cx: &mut TestAppContext) {
-    let mut benterm = open(cx);
+    let mut benterm = open_old(cx);
     let pane = benterm.agent();
 
     benterm.report(pane, "Stopped work", &[], &["title is too plain."]);

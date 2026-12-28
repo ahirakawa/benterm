@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use benterm_agent::{AgentState, Detector, HookEvent, Plan, PlanTracker, builtin};
-use benterm_core::{ProgramState, Row};
+use benterm_agent::{AgentState, Ask, Detector, HookEvent, Plan, PlanTracker, WaitReason, builtin};
+use benterm_core::{ProgramState, Progress, ProgressKind, ProgressPacer, Row};
 use benterm_session::{Agent, Conversation};
 use benterm_terminal::{
     CommandEnd, ForegroundProcess, ProgramPartRecord, ProgramParts, ProgramRecord,
@@ -75,7 +75,15 @@ pub(crate) struct AgentWatch {
     shown_progress: Option<u8>,
     /// The parts as the views show them, which they share.
     shown_parts: Arc<[ProgramPart]>,
+    /// What the permission the agent waits for asks, as its hook told,
+    /// with the number of the `PermissionRequest` that told it. Kept in
+    /// memory only, and only while the agent waits for that permission.
+    ask: Option<(u64, Ask)>,
+    /// How many `PermissionRequest` events the pane has taken.
+    asks_taken: u64,
     listener: Option<AgentListener>,
+    /// How far the program told it is with OSC 9;4, as the tab shows it.
+    osc_progress: ProgressPacer,
 }
 
 impl AgentWatch {
@@ -98,9 +106,12 @@ impl AgentWatch {
             runs_ended: detector.program_runs_ended(),
             ended_through: 0,
             shown_progress: None,
+            ask: None,
+            asks_taken: 0,
             shown_parts: Arc::from([]),
             detector,
             listener,
+            osc_progress: ProgressPacer::default(),
         }
     }
 
@@ -124,6 +135,16 @@ impl AgentWatch {
             AgentState::Waiting(_) | AgentState::Error
         );
         show.then_some(self.program_msg.as_deref()).flatten()
+    }
+
+    /// What the permission the agent waits for asks, with the number
+    /// of the hook that told it, which a later permission does not share.
+    /// `None` when the agent waits for no permission, or its hook did not
+    /// tell what it asks.
+    pub(crate) fn permission_ask(&self) -> Option<(u64, &Ask)> {
+        let (number, ask) = self.ask.as_ref()?;
+        let waits = self.status().state == AgentState::Waiting(WaitReason::Permission);
+        waits.then_some((*number, ask))
     }
 
     /// How far the program's work is, in percent, as it told with OSC
@@ -237,6 +258,13 @@ impl AgentWatch {
         self.tell()
     }
 
+    /// Whether the command running now is an agent's: an agent is in
+    /// front, or one was named since the shell last told the end of a
+    /// command.
+    pub(crate) fn runs_agent(&self) -> bool {
+        self.detector.agent().is_some() || self.ran.is_some()
+    }
+
     /// Takes the end of a command, as the shell told it, and the program
     /// in front now. An agent the command started that exited with a
     /// code other than 0 is told as an error, and then as gone. Returns
@@ -286,7 +314,13 @@ impl AgentWatch {
     /// changed.
     pub(crate) fn observe_hook(&mut self, event: &HookEvent, now: Instant) -> bool {
         let plan_before = self.plan().cloned();
-        self.detector.observe_hook(event, now);
+        let took = self.detector.observe_hook(event, now);
+        // Each permission the pane takes is another one, also when the
+        // agent waited for one before it: what was asked before is gone.
+        if took && event.name == "PermissionRequest" {
+            self.asks_taken += 1;
+            self.ask = event.ask.clone().map(|ask| (self.asks_taken, ask));
+        }
         self.observe_plan(event);
         let plan_changed = self.plan() != plan_before.as_ref();
         self.tell() || plan_changed
@@ -331,9 +365,33 @@ impl AgentWatch {
         self.detector.turns_begun()
     }
 
-    /// When to look at the screen again although nothing was printed.
+    /// When to look at the screen again although nothing was printed,
+    /// or to show the progress of OSC 9;4 that waits.
     pub(crate) fn pending_deadline(&self) -> Option<Instant> {
-        self.detector.pending_deadline()
+        let progress = self.osc_progress.due();
+        match (self.detector.pending_deadline(), progress) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Takes how far the program told it is with OSC 9;4. Returns whether
+    /// what the tab shows changed.
+    pub(crate) fn observe_osc_progress(&mut self, told: Option<Progress>, now: Instant) -> bool {
+        self.osc_progress.tell(told, now)
+    }
+
+    /// How far the program is, as its tab shows it: what it told with
+    /// OSC 7501 comes first, then what it told with OSC 9;4, at most a
+    /// few changes a second.
+    pub(crate) fn tab_progress(&self) -> Option<Progress> {
+        match self.shown_progress {
+            Some(percent) => Some(Progress {
+                kind: ProgressKind::Normal,
+                percent: Some(percent),
+            }),
+            None => self.osc_progress.shown(),
+        }
     }
 
     /// Tells the listener a new status or a short turn that ended in the
@@ -342,6 +400,9 @@ impl AgentWatch {
     fn tell(&mut self) -> bool {
         let shown_changed = self.pick_shown();
         let status = self.status();
+        if status.state != AgentState::Waiting(WaitReason::Permission) {
+            self.ask = None;
+        }
         if status.agent.is_some() {
             self.ran = status.agent;
         }

@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use benterm_layout::{PaneId, WorkspaceId};
+use benterm_layout::{FoldedSections, PaneId, SidebarSection, WorkspaceId};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding,
@@ -121,6 +121,23 @@ pub(crate) enum SidebarItem {
     Heading(PathBuf),
     /// The row of the session list of the agent in this terminal.
     Session(PaneId),
+    /// The row of the bot with this name.
+    Bot(String),
+    /// The heading of a folded section, which the cursor stops at in
+    /// place of the section's rows.
+    Section(SidebarSection),
+}
+
+impl SidebarItem {
+    /// The section the row is in.
+    fn section(&self) -> SidebarSection {
+        match self {
+            Self::Workspace(_) | Self::Heading(_) => SidebarSection::Workspaces,
+            Self::Bot(_) => SidebarSection::Bots,
+            Self::Session(_) => SidebarSection::Sessions,
+            Self::Section(section) => *section,
+        }
+    }
 }
 
 /// What the window keeps for its sidebar.
@@ -129,6 +146,8 @@ pub(crate) struct SidebarState {
     pub(crate) folded: BTreeSet<PathBuf>,
     /// Whether the sidebar is collapsed to an icon rail.
     pub(crate) collapsed: bool,
+    /// The sections folded to their headings.
+    pub(crate) sections: FoldedSections,
     /// Takes the keyboard for the arrows.
     focus: FocusHandle,
     /// The row the arrows are at, while the sidebar has the keyboard.
@@ -147,6 +166,7 @@ impl SidebarState {
         Self {
             folded: BTreeSet::new(),
             collapsed: false,
+            sections: FoldedSections::default(),
             focus: cx.focus_handle(),
             cursor: None,
             drawn: Default::default(),
@@ -184,6 +204,11 @@ impl SidebarState {
         self.drawn.borrow_mut().clear();
     }
 
+    /// Whether the cursor is at `item`.
+    pub(crate) fn at(&self, item: &SidebarItem) -> bool {
+        self.cursor.as_ref() == Some(item)
+    }
+
     /// Whether the cursor is at the row of the agent of `pane`.
     pub(crate) fn at_session(&self, pane: PaneId) -> bool {
         self.cursor == Some(SidebarItem::Session(pane))
@@ -197,7 +222,7 @@ pub(crate) const WIDTH: f32 = 240.;
 /// The width of the sidebar when collapsed to an icon rail.
 pub(crate) const COLLAPSED_WIDTH: f32 = 48.;
 /// The space left and right of the sidebar's contents.
-const PADDING: f32 = 12.;
+pub(crate) const PADDING: f32 = 12.;
 /// The side of a workspace's icon.
 const ICON: f32 = 18.;
 /// The side of the mark that folds a group, which is what is pressed.
@@ -253,6 +278,17 @@ struct RowPlace {
 /// it is open.
 fn fold_mark(folded: bool) -> &'static str {
     if folded { "\u{25b8}" } else { "\u{25be}" }
+}
+
+/// What a folded section's heading counts: its rows, and of them those
+/// that need the user or stopped.
+#[derive(Clone, Copy, Debug, Default)]
+struct SectionCounts {
+    total: usize,
+    waiting: usize,
+    errors: usize,
+    stalled: usize,
+    stopped: usize,
 }
 
 fn tab_count(count: usize) -> String {
@@ -321,6 +357,167 @@ impl BentermWindow {
             .collect()
     }
 
+    /// Whether `section` of the sidebar is folded to its heading.
+    pub fn section_folded(&self, section: SidebarSection) -> bool {
+        self.sidebar.sections.is_folded(section)
+    }
+
+    /// Folds `section` of the sidebar to its heading, or opens it.
+    pub fn set_section_folded(
+        &mut self,
+        section: SidebarSection,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.sections.set(section, folded);
+        // The cursor on a row that is hidden now goes to the heading,
+        // and from the heading of a section opened to its first row.
+        let at = self.sidebar.cursor.as_ref();
+        if at.is_some_and(|item| item.section() == section) {
+            self.sidebar.cursor = if folded {
+                Some(SidebarItem::Section(section))
+            } else {
+                self.cursor_items(cx)
+                    .into_iter()
+                    .find(|item| item.section() == section)
+            };
+        }
+        if section == SidebarSection::Sessions && folded {
+            // The list is gone from under the pointer, which it is not
+            // told of.
+            self.forget_session_hover();
+        }
+        cx.notify();
+    }
+
+    fn toggle_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
+        let folded = self.section_folded(section);
+        self.set_section_folded(section, !folded, cx);
+    }
+
+    /// What the heading of `section` counts while it is folded.
+    fn section_counts(&self, section: SidebarSection, cx: &App) -> SectionCounts {
+        let mut counts = SectionCounts::default();
+        if section == SidebarSection::Bots {
+            counts.total = self.bots().len();
+            counts.stopped = self.bots().iter().filter(|bot| bot.stopped).count();
+            return counts;
+        }
+        let rows = self.session_rows(cx);
+        let rows = rows.iter().filter(|row| {
+            section == SidebarSection::Sessions || matches!(row.place, SessionPlace::Pane { .. })
+        });
+        for row in rows {
+            match row.state {
+                SessionState::Waiting(_) => counts.waiting += 1,
+                SessionState::Error => counts.errors += 1,
+                _ => {}
+            }
+            if row.stalled && section == SidebarSection::Sessions {
+                counts.stalled += 1;
+            }
+            counts.total += 1;
+        }
+        if section == SidebarSection::Workspaces {
+            counts.total = self.workspaces.iter().count();
+        }
+        counts
+    }
+
+    /// The name of `section` in its heading, with the mark that folds
+    /// it, and while it is folded what it counts. A press folds or opens
+    /// the section.
+    pub(crate) fn section_title(
+        &self,
+        section: SidebarSection,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = &self.settings.theme().sidebar;
+        let folded = self.section_folded(section);
+        let at = self.sidebar.at(&SidebarItem::Section(section));
+        let name = section.name();
+        let counts = folded.then(|| self.section_counts(section, cx));
+        let count = |kind: &'static str, value: usize, state: Option<WorkState>| {
+            let color = state.map_or(theme.section_header_text, |state| {
+                state.sidebar_color(theme)
+            });
+            div()
+                .debug_selector(move || format!("section-{kind}-{name}:{value}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(3.))
+                .text_color(hsla(color))
+                .children(state.map(|state| crate::icons::state(state, hsla(color), STATE_MARK)))
+                .child(value.to_string())
+        };
+        let marks = counts.map(|counts| {
+            let mut marks = vec![count("count", counts.total, None).into_any_element()];
+            if counts.waiting > 0 {
+                marks.push(
+                    count("waiting", counts.waiting, Some(WorkState::Waiting)).into_any_element(),
+                );
+            }
+            if counts.errors > 0 {
+                marks
+                    .push(count("error", counts.errors, Some(WorkState::Error)).into_any_element());
+            }
+            if counts.stalled > 0 {
+                marks.push(
+                    crate::design::pill(
+                        format!("Stalled {}", counts.stalled),
+                        theme.session_waiting,
+                        theme.font_size,
+                        false,
+                    )
+                    .debug_selector(move || format!("section-stalled-{name}:{}", counts.stalled))
+                    .into_any_element(),
+                );
+            }
+            if counts.stopped > 0 {
+                marks.push(
+                    crate::design::pill(
+                        format!("Stopped {}", counts.stopped),
+                        theme.item_secondary_text,
+                        theme.font_size,
+                        false,
+                    )
+                    .debug_selector(move || format!("section-stopped-{name}:{}", counts.stopped))
+                    .into_any_element(),
+                );
+            }
+            marks
+        });
+        div()
+            .id(("section-heading", section as usize))
+            .debug_selector(move || {
+                if at {
+                    format!("section-heading-{name}-at")
+                } else {
+                    format!("section-heading-{name}")
+                }
+            })
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .pr(px(4.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .cursor_pointer()
+            .hover(|title| title.text_color(hsla(theme.item_text)))
+            .when(at, |title| title.bg(hsla(theme.item_hover_background)))
+            .child(self.fold_mark_box().size(px(12.)).child(fold_mark(folded)))
+            .child(div().flex_none().child(label))
+            .children(marks.into_iter().flatten())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.toggle_section(section, cx)),
+            )
+            .into_any_element()
+    }
+
     /// Folds the group of `repository`, or opens it.
     pub fn set_folded(&mut self, repository: &Path, folded: bool, cx: &mut Context<Self>) {
         if folded {
@@ -361,16 +558,45 @@ impl BentermWindow {
     }
 
     /// The rows the cursor goes through, from top to bottom.
+    /// The rows the cursor goes through, from top to bottom. A folded
+    /// section has its heading in place of its rows.
     fn cursor_items(&self, cx: &App) -> Vec<SidebarItem> {
-        let workspaces = self.sidebar_rows(cx).into_iter().map(|row| match row {
-            SidebarRow::Workspace { id, .. } => SidebarItem::Workspace(id),
-            SidebarRow::Heading(group) => SidebarItem::Heading(group.repository),
-        });
-        let sessions = self
-            .session_rows(cx)
-            .into_iter()
-            .map(|row| SidebarItem::Session(row.pane));
-        workspaces.chain(sessions).collect()
+        let mut items = Vec::new();
+        if self.rack_shown() {
+            // The workspaces with a record on the rack, and the parts
+            // beside it only while they are there.
+            if self.rack.open {
+                let (on_rack, _) = self.rack_workspaces(cx);
+                items.extend(on_rack.into_iter().map(SidebarItem::Workspace));
+            }
+            if !self.rack_lists_shown() {
+                return items;
+            }
+        }
+        for section in SidebarSection::ALL {
+            if section == SidebarSection::Workspaces && self.rack_shown() {
+                continue;
+            }
+            if self.section_folded(section) {
+                items.push(SidebarItem::Section(section));
+                continue;
+            }
+            match section {
+                SidebarSection::Workspaces => {
+                    items.extend(self.sidebar_rows(cx).into_iter().map(|row| match row {
+                        SidebarRow::Workspace { id, .. } => SidebarItem::Workspace(id),
+                        SidebarRow::Heading(group) => SidebarItem::Heading(group.repository),
+                    }))
+                }
+                SidebarSection::Bots => items.extend(self.bot_items()),
+                SidebarSection::Sessions => items.extend(
+                    self.session_rows(cx)
+                        .into_iter()
+                        .map(|row| SidebarItem::Session(row.pane)),
+                ),
+            }
+        }
+        items
     }
 
     /// Whether the sidebar has the keyboard for its arrows.
@@ -397,6 +623,10 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         self.focus_sidebar(window, cx);
+        // A row is gone to in its section, which opens for it.
+        if !matches!(item, SidebarItem::Section(_)) {
+            self.sidebar.sections.set(item.section(), false);
+        }
         self.sidebar.cursor = Some(item);
     }
 
@@ -415,7 +645,7 @@ impl BentermWindow {
         let target = match &item {
             SidebarItem::Workspace(id) => MenuTarget::Workspace(*id),
             SidebarItem::Session(pane) => MenuTarget::Session(*pane),
-            SidebarItem::Heading(_) => return,
+            SidebarItem::Heading(_) | SidebarItem::Bot(_) | SidebarItem::Section(_) => return,
         };
         let at = self
             .sidebar
@@ -432,7 +662,12 @@ impl BentermWindow {
     /// selected workspace.
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming = None;
-        self.sidebar.cursor = Some(SidebarItem::Workspace(self.workspaces.selected()));
+        let folded = self.section_folded(SidebarSection::Workspaces) && !self.rack_shown();
+        self.sidebar.cursor = Some(if folded {
+            SidebarItem::Section(SidebarSection::Workspaces)
+        } else {
+            SidebarItem::Workspace(self.workspaces.selected())
+        });
         if self.sidebar._focus_out.is_none() {
             let focus = self.sidebar.focus.clone();
             self.sidebar._focus_out = Some(cx.on_focus_out(&focus, window, |this, _, _, cx| {
@@ -495,7 +730,27 @@ impl BentermWindow {
     }
 
     fn fold_at_cursor(&mut self, folded: bool, cx: &mut Context<Self>) {
-        if let Some(repository) = self.group_at_cursor(cx) {
+        let Some(at) = self.sidebar.cursor.clone() else {
+            return;
+        };
+        // A folded section opens from its heading.
+        if let SidebarItem::Section(section) = at {
+            if !folded {
+                self.set_section_folded(section, false, cx);
+            }
+            return;
+        }
+        let group = self.group_at_cursor(cx);
+        // Left folds the section of a row that has no group to fold:
+        // none, or one folded already.
+        let group_folded = group
+            .as_ref()
+            .is_some_and(|repository| self.sidebar.folded.contains(repository));
+        if folded && (group.is_none() || group_folded) {
+            self.set_section_folded(at.section(), true, cx);
+            return;
+        }
+        if let Some(repository) = group {
             self.set_folded(&repository, folded, cx);
             // The cursor goes to the row that heads the group, if it was
             // on a row that is hidden now.
@@ -531,6 +786,11 @@ impl BentermWindow {
                 }
             }
             Some(SidebarItem::Heading(repository)) => self.toggle_folded(&repository, cx),
+            Some(SidebarItem::Section(section)) => self.toggle_section(section, cx),
+            Some(SidebarItem::Bot(name)) => {
+                self.sidebar.cursor = None;
+                self.open_bot(&name, window, cx);
+            }
             // An agent behind the window has no pane to go to, and the
             // keyboard stays.
             Some(SidebarItem::Session(pane)) if self.place_of(pane, cx).is_some() => {
@@ -552,6 +812,10 @@ impl BentermWindow {
 
     /// Toggles the sidebar between full width and the collapsed icon rail.
     pub(crate) fn toggle_sidebar_collapse(&mut self, cx: &mut Context<Self>) {
+        if self.rack_shown() {
+            self.toggle_rack_lists(cx);
+            return;
+        }
         self.sidebar.collapsed = !self.sidebar.collapsed;
         if self.sidebar.collapsed {
             // The list is gone from under the pointer, which it is not
@@ -563,6 +827,13 @@ impl BentermWindow {
 
     /// The current sidebar width in pixels.
     pub(crate) fn sidebar_width(&self) -> f32 {
+        if self.rack_shown() {
+            if !self.rack.open {
+                return benterm_layout::workspace_rack::CLOSED_WIDTH;
+            }
+            let lists = if self.rack_lists_shown() { WIDTH } else { 0. };
+            return benterm_layout::workspace_rack::RACK_WIDTH + lists;
+        }
         if self.sidebar.collapsed {
             COLLAPSED_WIDTH
         } else {
@@ -749,6 +1020,10 @@ impl BentermWindow {
     ) -> gpui::AnyElement {
         self.sidebar.labels.borrow_mut().clear();
         self.sidebar.forget_drawn();
+        if self.rack_shown() {
+            return self.rack_sidebar(window, cx);
+        }
+        self.keep_turning(false, cx);
         if self.sidebar.collapsed {
             return self.collapsed_sidebar(cx).into_any_element();
         }
@@ -793,6 +1068,8 @@ impl BentermWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.new_workspace(window, cx)),
             );
+        let title = self.section_title(SidebarSection::Workspaces, "WORKSPACES", cx);
+        let theme = &self.settings.theme().sidebar;
         let header = div()
             .flex()
             .flex_none()
@@ -803,7 +1080,7 @@ impl BentermWindow {
             .px(px(PADDING))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.section_header_text))
-            .child("WORKSPACES")
+            .child(title)
             .child(
                 div()
                     .flex()
@@ -814,7 +1091,13 @@ impl BentermWindow {
             );
         let mut position = 0;
         let mut headings = 0;
-        let listed = self.sidebar_rows(cx);
+        let workspaces_folded = self.section_folded(SidebarSection::Workspaces);
+        // The rows of a folded section are not drawn.
+        let listed = if workspaces_folded {
+            Vec::new()
+        } else {
+            self.sidebar_rows(cx)
+        };
         let gutter = listed.iter().any(|row| {
             matches!(
                 row,
@@ -852,22 +1135,7 @@ impl BentermWindow {
         div()
             .id("sidebar")
             .debug_selector(|| "sidebar".into())
-            .key_context(SIDEBAR_CONTEXT)
-            // The fields and buttons in the sidebar take the keyboard
-            // too; the arrows are the sidebar's only while it has it.
-            .on_action(cx.listener(|this, _: &CursorDown, _, cx| this.move_cursor(1, cx)))
-            .on_action(cx.listener(|this, _: &CursorUp, _, cx| this.move_cursor(-1, cx)))
-            .on_action(cx.listener(|this, _: &Choose, window, cx| this.choose(window, cx)))
-            .on_action(cx.listener(|this, _: &Fold, _, cx| this.fold_at_cursor(true, cx)))
-            .on_action(cx.listener(|this, _: &Unfold, _, cx| this.fold_at_cursor(false, cx)))
-            .on_action(
-                cx.listener(|this, _: &OpenRowMenu, window, cx| this.open_row_menu(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &LeaveSidebar, window, cx| {
-                if this.sidebar.cursor.is_some() {
-                    this.leave_sidebar(window, cx);
-                }
-            }))
+            .map(|sidebar| self.sidebar_keys(sidebar, cx))
             .flex()
             .flex_col()
             .flex_none()
@@ -890,24 +1158,108 @@ impl BentermWindow {
                     .track_focus(&self.sidebar.focus),
             )
             .child(header)
+            .when(!workspaces_folded, |sidebar| {
+                sidebar.child(
+                    div()
+                        .id("workspace-list")
+                        .debug_selector(|| "workspace-list".into())
+                        .px(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .map(|list| {
+                            if any_session {
+                                list.flex_none().max_h(relative(0.5))
+                            } else {
+                                list.flex_1().min_h_0()
+                            }
+                        })
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+            })
+            .child(self.bots_section(cx))
+            .child(sessions)
+            .into_any_element()
+    }
+
+    /// What the keys do in the sidebar: the fields and buttons in it
+    /// take the keyboard too; the arrows are the sidebar's only while it
+    /// has it.
+    fn sidebar_keys(
+        &self,
+        sidebar: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        sidebar
+            .key_context(SIDEBAR_CONTEXT)
+            .on_action(cx.listener(|this, _: &CursorDown, _, cx| this.move_cursor(1, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, _, cx| this.move_cursor(-1, cx)))
+            .on_action(cx.listener(|this, _: &Choose, window, cx| this.choose(window, cx)))
+            .on_action(cx.listener(|this, _: &Fold, _, cx| this.fold_at_cursor(true, cx)))
+            .on_action(cx.listener(|this, _: &Unfold, _, cx| this.fold_at_cursor(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenRowMenu, window, cx| this.open_row_menu(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &LeaveSidebar, window, cx| {
+                if this.sidebar.cursor.is_some() {
+                    this.leave_sidebar(window, cx);
+                }
+            }))
+    }
+
+    /// The sidebar with the rack in place of the Workspaces part: the
+    /// rack, and beside it, while the sidebar is opened, the Bots and
+    /// Sessions parts. With the shelf of the sessions and bots, they
+    /// are never beside it.
+    fn rack_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let lists = self.rack_lists_shown().then(|| {
+            let (sessions, _) = self.session_list(window, cx);
+            let border = {
+                let theme = &self.settings.theme().sidebar;
+                crate::design::subtle_border_over(
+                    theme.border,
+                    theme.background,
+                    theme.background_alpha,
+                )
+            };
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(WIDTH))
+                .h_full()
+                .min_h_0()
+                .border_l_1()
+                .border_color(border)
+                .child(self.bots_section(cx))
+                .child(sessions)
+        });
+        let rack = self.workspace_rack(window, cx);
+        let theme = &self.settings.theme().sidebar;
+        div()
+            .id("sidebar")
+            .debug_selector(|| "sidebar".into())
+            .map(|sidebar| self.sidebar_keys(sidebar, cx))
+            .flex()
+            .flex_none()
+            .w(px(self.sidebar_width()))
+            .flex_1()
+            .min_h_0()
+            // A blurred window draws this color under the sidebar already;
+            // drawn again, its alpha would tint the sidebar twice.
+            .when(!self.settings.theme().window.blurred, |sidebar| {
+                sidebar.bg(hsla(theme.background))
+            })
+            .font_family(theme.font_family.clone())
+            .text_size(px(theme.font_size))
             .child(
                 div()
-                    .id("workspace-list")
-                    .px(px(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .map(|list| {
-                        if any_session {
-                            list.flex_none().max_h(relative(0.5))
-                        } else {
-                            list.flex_1().min_h_0()
-                        }
-                    })
-                    .overflow_y_scroll()
-                    .children(rows),
+                    .key_context(CURSOR_CONTEXT)
+                    .track_focus(&self.sidebar.focus),
             )
-            .child(sessions)
+            .child(rack)
+            .children(lists)
             .into_any_element()
     }
 
@@ -952,7 +1304,7 @@ impl BentermWindow {
     }
 
     /// What a workspace is shown by in the frame being drawn.
-    fn drawn_workspace(&self, id: WorkspaceId, cx: &App) -> ShownWorkspace {
+    pub(crate) fn drawn_workspace(&self, id: WorkspaceId, cx: &App) -> ShownWorkspace {
         if self.sidebar.labels.borrow().is_empty() {
             *self.sidebar.labels.borrow_mut() = self.shown_workspaces(cx);
         }
@@ -1032,7 +1384,7 @@ impl BentermWindow {
 
     /// The state of each workspace with an agent that is at work or asks
     /// something of the user: that of the one that most needs the user.
-    fn workspace_states(&self, cx: &App) -> HashMap<WorkspaceId, WorkState> {
+    pub(crate) fn workspace_states(&self, cx: &App) -> HashMap<WorkspaceId, WorkState> {
         let mut states: HashMap<WorkspaceId, WorkState> = HashMap::new();
         for entry in self.session_entries(false, cx) {
             let SessionPlace::Pane { workspace, .. } = entry.place else {
@@ -1088,7 +1440,6 @@ impl BentermWindow {
             .filter(|renaming| renaming.id == id)
             .map(|renaming| renaming.editor.clone());
         let name = div()
-            .flex_1()
             .min_w_0()
             .truncate()
             .text_color(hsla(theme.item_text))
@@ -1174,38 +1525,59 @@ impl BentermWindow {
             }
             None => None,
         };
-        let marked = fold.is_some();
+        // A task's workspace says its branch, as the mock's tasks do, and
+        // the others how many tabs they have: in small letters after the
+        // name, on the same line. The tasks made at once from one request
+        // say so, and which of them each is.
+        let batch = self
+            .task_of_workspace(id)
+            .and_then(|task| self.task_batch_place(task.id))
+            .map(|(at, of)| {
+                div()
+                    .debug_selector(move || format!("workspace-batch-{position}"))
+                    .flex_none()
+                    .child(format!("同じ依頼 {at}/{of}"))
+            });
+        let secondary = match place.branch {
+            Some(branch) => div()
+                .debug_selector(move || format!("workspace-branch-{position}"))
+                .min_w_0()
+                .truncate()
+                .child(branch),
+            None => div()
+                .debug_selector(move || format!("workspace-tabs-{position}"))
+                .flex_none()
+                .child(tab_count(tabs)),
+        };
+        let secondary = div()
+            .flex()
+            .flex_initial()
+            .min_w_0()
+            .items_center()
+            .gap(px(GAP))
+            .text_size(px(crate::theme::small_text(theme.font_size)))
+            .text_color(hsla(theme.item_secondary_text))
+            .child(secondary)
+            .children(batch);
+        let name = name.flex_initial();
         let top = div()
             .flex()
             .items_center()
             .gap(px(GAP))
+            .min_h(px(ICON))
             .children(fold)
             .child(icon)
             .map(|top| match editor {
                 Some(editor) => top.child(editor),
                 None => top
                     .child(name)
+                    .child(secondary)
+                    .child(div().flex_1())
                     .children(mark)
                     .children(state_mark)
                     .children(count)
                     .child(close),
             });
-        // A task's workspace says its branch, as the mock's tasks do.
-        let secondary = match place.branch {
-            Some(branch) => div()
-                .debug_selector(move || format!("workspace-branch-{position}"))
-                .truncate()
-                .child(branch),
-            None => div().child(tab_count(tabs)),
-        }
-        .pl(px(if marked {
-            CHEVRON + GAP + ICON + GAP
-        } else {
-            ICON + GAP
-        }))
-        .mt(px(2.))
-        .text_size(px(crate::theme::small_text(theme.font_size)))
-        .text_color(hsla(theme.item_secondary_text));
         // Where the row's first thing starts: the mark of a group at the
         // edge, a task under the icon of its group.
         let left = if place.depth > 0 {
@@ -1265,7 +1637,6 @@ impl BentermWindow {
             // color in place of the accent.
             .when(active && at, |row| row.border_color(hsla(theme.item_text)))
             .child(top)
-            .child(secondary)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {

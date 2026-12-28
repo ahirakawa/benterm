@@ -31,8 +31,9 @@ use benterm_ipc::{
 };
 use benterm_layout::{PaneId, WorkspaceId};
 use benterm_task::{
-    AtRisk, CloseError, Closing, Git, IssueOrigin, IssueSource, IssueTasks, LocalIssueChange,
-    LocalIssueState, NewTask as TaskToMake, Task, TaskError, TaskStore, change_local_issues,
+    AtRisk, CloseError, Closing, Git, INCLUDE_FILE, Included, IssueOrigin, IssueSource, IssueTasks,
+    LocalIssueChange, LocalIssueState, MAX_INCLUDED_BYTES, MAX_INCLUDED_FILES,
+    NewTask as TaskToMake, NotCopiedReason, Task, TaskError, TaskStore, change_local_issues,
 };
 use gpui::{App, AppContext, Context, PromptButton, PromptLevel, Window, actions};
 
@@ -225,7 +226,7 @@ impl Tasks {
     }
 
     /// Reads the tasks again.
-    fn read(&mut self) {
+    pub(crate) fn read(&mut self) {
         match self.store.tasks() {
             Ok(list) => {
                 self.list = list;
@@ -294,14 +295,41 @@ pub(crate) struct TaskRequest {
     pub(crate) agent: Option<TaskAgent>,
     /// What the agent is to do; may be empty.
     pub(crate) work: String,
+    /// The layout the task's workspace opens with, in place of one pane
+    /// with the role or the agent. The agent of its first role is given
+    /// the work, and the task has that role.
+    pub(crate) layout: Option<benterm_config::Layout>,
     /// Whether the task's workspace is put on view.
     pub(crate) select: bool,
+    /// The worker the app starts for a bot, in place of a role or an
+    /// agent: with its pane's credential alone.
+    pub(crate) worker: Option<WorkerLaunch>,
+    /// Whether a branch that is there already gets `-2`, `-3` and so on
+    /// after it, in place of stopping the task.
+    pub(crate) numbered: bool,
+    /// What the tasks made at once from one request share.
+    pub(crate) batch: Option<u64>,
 }
+
+/// How the app starts a worker for a bot.
+pub(crate) struct WorkerLaunch {
+    pub(crate) name: String,
+    pub(crate) command: WorkerCommand,
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// What puts together the command of a worker once its worktree is
+/// made, with the files its agent needs there; or why it cannot start.
+pub(crate) type WorkerCommand = Box<dyn FnOnce(&Path) -> Result<Vec<String>, String>>;
 
 struct TaskAgentLaunch {
     name: String,
     command: Vec<String>,
+    /// The worker's, which takes the place of `command`.
+    worker_command: Option<WorkerCommand>,
     env: Vec<(String, String)>,
+    /// Whether the agent gets a credential for the whole API.
+    control: bool,
 }
 
 /// A task that was made, with its workspace.
@@ -309,6 +337,8 @@ pub(crate) struct TaskStarted {
     pub(crate) task: Task,
     pub(crate) workspace: WorkspaceId,
     pub(crate) pane: PaneId,
+    /// The name of the agent in its first pane, if one runs there.
+    pub(crate) agent: Option<String>,
 }
 
 /// Called when a task has been closed or could not be, on the window's
@@ -319,6 +349,17 @@ type Closed = Box<dyn FnOnce(Result<Closing, CloseError>) -> Option<String>>;
 /// Called in an update of the window when what was asked for is done.
 type Done<T, E> =
     Box<dyn FnOnce(&mut BentermWindow, Result<T, E>, &mut Window, &mut Context<BentermWindow>)>;
+
+/// Called when each of several tasks has been made or could not be, with
+/// what became of each by its name.
+pub(crate) type EachDone = Box<
+    dyn FnOnce(
+        &mut BentermWindow,
+        Vec<(String, Result<TaskStarted, TaskError>)>,
+        &mut Window,
+        &mut Context<BentermWindow>,
+    ),
+>;
 
 fn info(task: &Task, workspace: Option<WorkspaceId>) -> TaskInfo {
     let text = |path: &Path| path.to_string_lossy().into_owned();
@@ -584,7 +625,7 @@ impl BentermWindow {
             .map(|workspace| workspace.id())
     }
 
-    pub(crate) fn shown_task_notice(&self) -> Option<String> {
+    pub fn shown_task_notice(&self) -> Option<String> {
         self.tasks.notice.clone()
     }
 
@@ -615,25 +656,43 @@ impl BentermWindow {
     /// worktree. `done` is told the task, or why nothing was made.
     pub(crate) fn create_task(
         &mut self,
-        request: TaskRequest,
+        mut request: TaskRequest,
         shells: &Rc<Shells>,
         window: &mut Window,
         cx: &mut Context<Self>,
         done: Done<TaskStarted, TaskError>,
     ) {
+        // A worker of a bot reads issues anyone could write: it gets no
+        // file of .worktreeinclude, which may hold secrets.
+        let copy_included = request.worker.is_none();
+        if let Some(layout) = &request.layout {
+            request.role = layout.first_role().map(str::to_owned);
+            request.agent = None;
+        }
+        let layout = request.layout.take();
         let prepared = (|| {
-            let launch = match &request.role {
-                Some(name) => {
+            let launch = match (request.worker.take(), &request.role) {
+                (None, _) if layout.is_some() => None,
+                (Some(worker), _) => Some(TaskAgentLaunch {
+                    name: worker.name,
+                    command: Vec::new(),
+                    worker_command: Some(worker.command),
+                    env: worker.env,
+                    control: false,
+                }),
+                (None, Some(name)) => {
                     let roles = self.settings.roles();
                     let role = roles.iter().find(|role| &role.name == name);
                     let role = role.ok_or(format!("there is no role {name:?}"))?;
                     Some(TaskAgentLaunch {
                         name: role.name.clone(),
                         command: role.command(&request.work),
+                        worker_command: None,
                         env: role.env.clone(),
+                        control: true,
                     })
                 }
-                None => request.agent.as_ref().map(|agent| {
+                (None, None) => request.agent.as_ref().map(|agent| {
                     let name = agent.agent.program().to_owned();
                     let mut command = agent.agent.launch();
                     if let Some(model) = &agent.model {
@@ -645,7 +704,9 @@ impl BentermWindow {
                     TaskAgentLaunch {
                         name,
                         command,
+                        worker_command: None,
                         env: Vec::new(),
+                        control: true,
                     }
                 }),
             };
@@ -674,27 +735,79 @@ impl BentermWindow {
             branch: request.branch,
             role: request.role,
             issue: request.issue,
+            batch: request.batch,
             root,
         };
+        let numbered = request.numbered;
         let made = cx.background_spawn({
             let git = git.clone();
-            async move { benterm_task::create(&git, &store, make) }
+            async move {
+                let task = if numbered {
+                    benterm_task::create_numbered(&git, &store, make)?
+                } else {
+                    benterm_task::create(&git, &store, make)?
+                };
+                let included = copy_included
+                    .then(|| benterm_task::copy_included(&git, &task.repository, &task.worktree));
+                Ok((task, included))
+            }
         });
         let shells = shells.clone();
         let select = request.select;
+        let work = request.work;
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
             // A window that has closed leaves the task without a
             // workspace; its worktree is there to be used.
             let _ = this.update_in(cx, |this, window, cx| {
-                let started = made.and_then(|task| {
-                    this.start_task(task, launch, select, &shells, &git, window, cx)
-                        .map_err(TaskError::new)
+                let started = made.and_then(|(task, included)| {
+                    let started = match &layout {
+                        Some(layout) => this.start_task_with_layout(
+                            task, layout, &work, select, &shells, &git, window, cx,
+                        ),
+                        None => this.start_task(task, launch, select, &shells, &git, window, cx),
+                    }
+                    .map_err(TaskError::new)?;
+                    if let Some(notice) = included.as_ref().and_then(included_notice) {
+                        this.tasks.notice = Some(notice);
+                        this.dismissed = false;
+                    }
+                    Ok(started)
                 });
                 done(this, started, window, cx);
             });
         })
         .detach();
+    }
+
+    /// Makes the tasks of `requests` one after another, as
+    /// [`create_task`](Self::create_task) makes each, and tells `done`
+    /// what became of each, by its name. One that cannot be made does not
+    /// stop the next.
+    pub(crate) fn create_tasks(
+        &mut self,
+        mut requests: std::collections::VecDeque<(String, TaskRequest)>,
+        mut results: Vec<(String, Result<TaskStarted, TaskError>)>,
+        shells: &Rc<Shells>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: EachDone,
+    ) {
+        let Some((name, request)) = requests.pop_front() else {
+            return done(self, results, window, cx);
+        };
+        let next = shells.clone();
+        let one: Done<TaskStarted, TaskError> = Box::new(move |this, started, window, cx| {
+            results.push((name, started));
+            this.create_tasks(requests, results, &next, window, cx, done);
+        });
+        self.create_task(request, shells, window, cx, one);
+    }
+
+    /// Where the task `id` is among the tasks made at once with it from
+    /// one request, and how many they are.
+    pub fn task_batch_place(&self, id: u64) -> Option<(usize, usize)> {
+        benterm_task::batch_place(&self.tasks.list, id)
     }
 
     /// Opens the workspace of a task that was just made. If its first
@@ -721,9 +834,21 @@ impl BentermWindow {
             crate::roles::free_name(&launch.name, &taken)
         });
         let first = (|| match (launch, &agent) {
-            (Some(TaskAgentLaunch { command, env, .. }), Some(agent)) => {
+            (
+                Some(TaskAgentLaunch {
+                    command,
+                    worker_command,
+                    env,
+                    control,
+                    ..
+                }),
+                Some(agent),
+            ) => {
                 let path = git.path.clone();
-                let mut command = command;
+                let mut command = match worker_command {
+                    Some(worker_command) => worker_command(&worktree)?,
+                    None => command,
+                };
                 benterm_config::fit_codex_launch(&mut command, path.as_deref());
                 let request = SpawnAgent {
                     name: agent.clone(),
@@ -750,7 +875,8 @@ impl BentermWindow {
                 let program =
                     crate::agents::program(&request, &shells.pty, shells.login_env.path())
                         .map_err(|error| error.message)?;
-                let spawn = shells.spawn_program(program, Some(worktree.clone()));
+                let spawn =
+                    shells.spawn_program_with_permissions(program, Some(worktree.clone()), control);
                 FirstPane::start(&spawn, &theme.terminal, None, size)
                     .map_err(|error| format!("the agent could not be started: {error}"))
             }
@@ -779,7 +905,7 @@ impl BentermWindow {
             ..Self::workspace_tabs_with(first, shell, theme, window, cx)
         };
         let workspace = self.workspaces.add(Some(&task.name), tabs);
-        if let Some(agent) = agent
+        if let Some(agent) = agent.clone()
             && let Some(place) = self.locate(pane.get(), cx)
             && let Some(view) = place.grid.read(cx).terminal(place.pane).cloned()
         {
@@ -805,6 +931,59 @@ impl BentermWindow {
             task,
             workspace,
             pane,
+            agent,
+        })
+    }
+
+    /// Opens the workspace of a task that was just made with the panes of
+    /// `layout` in its worktree. If they cannot start, the task is taken
+    /// back.
+    #[allow(clippy::too_many_arguments)]
+    fn start_task_with_layout(
+        &mut self,
+        task: Task,
+        layout: &benterm_config::Layout,
+        work: &str,
+        select: bool,
+        shells: &Rc<Shells>,
+        git: &Git,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TaskStarted, String> {
+        // The agents of a task's layout have control, as that of a task's
+        // role does.
+        let started = self.start_layout(layout, &task.worktree, work, true, shells, window, cx);
+        let started = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Nothing has worked in the worktree yet.
+                let undone = benterm_task::undo(git, &self.tasks.store, &task);
+                self.tasks.read();
+                return Err(match undone {
+                    Ok(()) => error,
+                    Err(left) => format!(
+                        "{error}; the task {} is left with its worktree at {}: {left}",
+                        task.id,
+                        task.worktree.display()
+                    ),
+                });
+            }
+        };
+        started.tabs.task.set(Some(task.id));
+        let workspace = self.workspaces.add(Some(&task.name), started.tabs);
+        let agent = started.agents.first().map(|agent| agent.name.clone());
+        self.adopt_layout_agents(started.agents, shells, window, cx);
+        self.tasks.read();
+        self.sync_board(cx);
+        if select {
+            self.select_workspace(workspace, window, cx);
+        }
+        cx.notify();
+        Ok(TaskStarted {
+            task,
+            workspace,
+            pane: started.focused,
+            agent,
         })
     }
 
@@ -1162,6 +1341,11 @@ impl BentermWindow {
                 format!("there is no pane {caller}, which the request came from"),
             ));
         }
+        // The workspace is the child of the pane that asked.
+        let caller = request
+            .caller
+            .and_then(|caller| self.find_terminal(caller, cx).ok())
+            .map(|(pane, _)| pane);
         let request = TaskRequest {
             directory: PathBuf::from(request.cwd),
             name: request.name,
@@ -1170,9 +1354,19 @@ impl BentermWindow {
             issue: None,
             agent: None,
             work: request.work.unwrap_or_default(),
+            layout: None,
             select: false,
+            worker: None,
+            numbered: false,
+            batch: None,
         };
-        let done: Done<TaskStarted, TaskError> = Box::new(move |_, started, _, _| {
+        let done: Done<TaskStarted, TaskError> = Box::new(move |this, started, _, cx| {
+            if let Ok(started) = &started
+                && let Some(workspace) = this.workspaces.get(started.workspace)
+            {
+                workspace.content().parent.set(caller);
+                cx.notify();
+            }
             reply.send(
                 started
                     .map_err(|error| failed(error.to_string()))
@@ -1253,6 +1447,55 @@ pub(crate) fn typed_directory(text: &str, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// What the window says of the files of `.worktreeinclude` a new task
+/// got. Nothing, when the repository has no such file.
+fn included_notice(included: &Result<Option<Included>, TaskError>) -> Option<String> {
+    let included = match included {
+        Ok(included) => included.as_ref()?,
+        Err(error) => {
+            return Some(format!(
+                "worktree に {INCLUDE_FILE} のファイルを写せませんでした（{error}）。"
+            ));
+        }
+    };
+    if let Some(named) = included.too_many {
+        return Some(format!(
+            "{INCLUDE_FILE} に当てはまるファイルが {named} 個あり、上限の {MAX_INCLUDED_FILES} 個を超えるので、\
+             1つも写していません。フォルダーごとではなく、要るファイルを絞って書いてください。"
+        ));
+    }
+    if included.copied.is_empty() && included.not_copied.is_empty() {
+        return Some(format!(
+            "{INCLUDE_FILE} に当てはまり、git が無視しているファイルはありませんでした。"
+        ));
+    }
+    let mut notice = format!(
+        "worktree に、{INCLUDE_FILE} のファイルを {} 個写しました。",
+        included.copied.len()
+    );
+    if !included.not_copied.is_empty() {
+        let files: Vec<String> = included
+            .not_copied
+            .iter()
+            .map(|file| {
+                let reason = match &file.reason {
+                    NotCopiedReason::Link => "シンボリックリンク".to_owned(),
+                    NotCopiedReason::Outside => "写す先が worktree の外".to_owned(),
+                    NotCopiedReason::TooLarge => {
+                        format!("{} MiB より大きい", MAX_INCLUDED_BYTES >> 20)
+                    }
+                    NotCopiedReason::NotAFile => "普通のファイルではない".to_owned(),
+                    NotCopiedReason::There => "worktree に同じ名前のファイルがある".to_owned(),
+                    NotCopiedReason::Failed(error) => format!("読み書きできなかった: {error}"),
+                };
+                format!("{}（{reason}）", file.path.display())
+            })
+            .collect();
+        notice.push_str(&format!("写せなかったファイル: {}。", files.join("、")));
+    }
+    Some(notice)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1280,6 +1523,7 @@ mod tests {
                 worktree: PathBuf::from("/w/benterm").join(branch),
                 role: None,
                 issue: None,
+                batch: None,
             })
             .unwrap()
     }
