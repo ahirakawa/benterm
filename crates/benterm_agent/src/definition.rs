@@ -1,5 +1,6 @@
 //! The data that describes one agent.
 
+use crate::ask::Ask;
 use crate::plan::PlanUpdate;
 use benterm_core::{Row, Snapshot};
 
@@ -27,6 +28,10 @@ pub struct AgentDefinition {
     /// the agent sends one. It tells one run of the agent from the next
     /// when the program in front does not.
     pub session_start: Option<&'static str>,
+    /// The state of the agent when it tells with OSC 7501 that it is
+    /// idle: done for an agent whose idle is its prompt, and unknown for
+    /// one that tells idle after a turn without telling how it ended.
+    pub program_idle: AgentState,
 }
 
 impl AgentDefinition {
@@ -238,6 +243,9 @@ pub struct HookEvent {
     /// What the event does to the agent's plan, for the call of a tool
     /// the agent keeps its plan with.
     pub plan: Option<PlanUpdate>,
+    /// What a `PermissionRequest` asks for, in one short line, when the
+    /// hook told it. It is kept only while the agent waits for the answer.
+    pub ask: Option<Ask>,
 }
 
 impl HookEvent {
@@ -250,6 +258,7 @@ impl HookEvent {
             session: None,
             subagent: false,
             plan: None,
+            ask: None,
         }
     }
 
@@ -263,6 +272,13 @@ impl HookEvent {
     pub fn with_session(self, session: impl Into<String>) -> Self {
         Self {
             session: Some(session.into()),
+            ..self
+        }
+    }
+
+    pub fn with_ask(self, ask: Ask) -> Self {
+        Self {
+            ask: Some(ask),
             ..self
         }
     }

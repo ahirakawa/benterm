@@ -216,15 +216,25 @@ impl App {
     }
 
     /// Lets the app run until the answer is there.
+    ///
+    /// The time is counted on the test's clock, which the app's timers
+    /// follow: a wait the app keeps for a time it was asked to is never
+    /// cut short by a busy machine, on which the clock falls behind the
+    /// real one. It never runs ahead of the real one.
     fn answer<T>(&mut self, answer: &Receiver<T>) -> T {
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = self.now() + TIMEOUT;
         loop {
             if let Ok(result) = answer.try_recv() {
                 return result;
             }
-            assert!(Instant::now() < deadline, "no answer before the timeout");
+            assert!(self.now() < deadline, "no answer before the timeout");
             self.pass_time();
         }
+    }
+
+    /// The time on the test's clock, which the app's timers follow.
+    fn now(&self) -> Instant {
+        self.cx.executor().now()
     }
 
     fn call<M>(&mut self, request: M) -> Result<M::Output, ClientError>
@@ -720,13 +730,17 @@ fn a_wait_returns_when_the_agent_is_done(cx: &mut TestAppContext) {
 fn a_wait_for_an_agent_that_does_not_change_runs_out(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.spawn("w1", Some(app.pane), "sleep 100");
-    let started = Instant::now();
+    // On the clock the app's timers follow.
+    let started = app.now();
 
     let result = app.call(App::wait_request("w1", Some(1000)));
 
-    let took = started.elapsed();
+    let took = app.now() - started;
     assert_eq!(code(result), ErrorCode::WaitTimedOut);
-    assert!(took >= Duration::from_millis(900), "ran out after {took:?}");
+    assert!(
+        took >= Duration::from_millis(1000),
+        "ran out after {took:?}"
+    );
     assert!(took < Duration::from_secs(5), "ran out after {took:?}");
     assert_eq!(app.waits(), 0);
     assert_eq!(app.names(), ["w1"], "the agent is as it was");
@@ -736,27 +750,50 @@ fn a_wait_for_an_agent_that_does_not_change_runs_out(cx: &mut TestAppContext) {
 fn a_state_counts_for_a_wait_once_it_has_lasted(cx: &mut TestAppContext) {
     let mut app = open(cx);
     // Done for a moment, then at work again, as when a hook sends an
-    // agent on after it has stopped.
-    let script = app.claude(
-        "cat claude-working; sleep 1; cat claude-done; sleep 1.5; cat claude-working; sleep 2; \
-         cat claude-done; sleep 100",
+    // agent on after it has stopped. Each screen stays until the test
+    // lets the agent go on.
+    let go = |n: usize| app.dir.path().join(format!("go{n}"));
+    let wait_for = |n: usize| format!("while [ ! -e '{}' ]; do sleep 0.05; done", go(n).display());
+    let script = format!(
+        "cat claude-working; {}; cat claude-done; {}; cat claude-working; {}; cat claude-done; \
+         sleep 100",
+        wait_for(1),
+        wait_for(2),
+        wait_for(3)
     );
+    let (go1, go2, go3) = (go(1), go(2), go(3));
+    let script = app.claude(&script);
     app.spawn("w1", Some(app.pane), &script);
-    for state in [AgentActivity::Working, AgentActivity::Done] {
-        app.wait_until("the first turn", |app| app.list()[0].state == state);
-    }
-    let started = Instant::now();
+    let state_is = |state| move |app: &mut App| app.list()[0].state == state;
+    app.wait_until("the first turn", state_is(AgentActivity::Working));
+    std::fs::write(&go1, "").unwrap();
+    app.wait_until("the end of the first turn", state_is(AgentActivity::Done));
 
     let request = WaitForAgents {
         settle_ms: Some(2000),
         ..App::wait_request("w1", Some(30_000))
     };
-    let waited = app.call(request).unwrap();
+    let answer = app.start(request);
+    app.wait_until("the wait to begin", |app| app.waits() == 1);
+    // Done for longer than a wait takes a state unless it says otherwise,
+    // and not for as long as this one asked. All on the clock the app's
+    // timers follow.
+    let begun = app.now();
+    while app.now() - begun < Duration::from_millis(1200) {
+        app.pass_time();
+    }
+    assert!(answer.try_recv().is_err(), "the first done was taken");
+    std::fs::write(&go2, "").unwrap();
+    app.wait_until("the second turn", state_is(AgentActivity::Working));
+    std::fs::write(&go3, "").unwrap();
+    let second_done = app.now();
+    let waited = app.answer(&answer).unwrap();
 
     assert_eq!(waited.agents[0].state, AgentActivity::Done);
+    let lasted = app.now() - second_done;
     assert!(
-        started.elapsed() >= Duration::from_millis(2500),
-        "the first done did not last"
+        lasted >= Duration::from_millis(2000),
+        "the second done was taken after {lasted:?}"
     );
 }
 
@@ -787,18 +824,26 @@ fn a_wait_for_the_children_ends_when_none_of_them_works(cx: &mut TestAppContext)
     let quick = app.claude("cat claude-working; sleep 1; cat claude-done; sleep 100");
     app.spawn("slow", Some(app.pane), &slow);
     app.spawn("quick", Some(app.pane), &quick);
-    app.spawn("gone", Some(app.pane), "sleep 0.5");
+    // Ends once it is let to, after the wait has begun: a child that
+    // ended before the wait is no longer one of the children.
+    let may_end = app.dir.path().join("gone-may-end");
+    let gone = format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done",
+        may_end.display()
+    );
+    app.spawn("gone", Some(app.pane), &gone);
     // Not a child of the pane: it is not waited for.
     app.spawn("other", None, "sleep 100");
     let started = Instant::now();
 
-    let waited = app
-        .call(WaitForAgents {
-            children_of: Some(ApiPaneId::new(app.pane)),
-            wait_ms: Some(30_000),
-            ..WaitForAgents::default()
-        })
-        .unwrap();
+    let answer = app.start(WaitForAgents {
+        children_of: Some(ApiPaneId::new(app.pane)),
+        wait_ms: Some(30_000),
+        ..WaitForAgents::default()
+    });
+    app.wait_until("the wait to start", |app| app.waits() == 1);
+    std::fs::write(&may_end, "").unwrap();
+    let waited = app.answer(&answer).unwrap();
 
     let states: Vec<_> = waited
         .agents
@@ -884,7 +929,7 @@ fn a_report_is_not_typed_into_a_shell_in_the_parents_pane(cx: &mut TestAppContex
         status: None,
     });
 
-    assert_eq!(accepted.unwrap().parent.get(), app.pane);
+    assert_eq!(accepted.unwrap().parent.map(ApiPaneId::get), Some(app.pane));
     app.let_a_report_arrive();
     assert!(!marker.exists(), "the shell ran the report as a command");
     assert_eq!(app.read_pane(app.pane), before, "no letter and no Enter");
@@ -1000,7 +1045,7 @@ fn a_report_arrives_once_as_input_of_the_parents_program(cx: &mut TestAppContext
         })
         .unwrap();
 
-    assert_eq!(accepted.parent.get(), app.pane);
+    assert_eq!(accepted.parent.map(ApiPaneId::get), Some(app.pane));
     let line = format!("<benterm from=w1 pane={child}> done: PR #1 </benterm>\n");
     app.wait_until("the report", |_| read_lines(&received).contains(&line));
     for _ in 0..20 {
@@ -1343,6 +1388,7 @@ fn an_agent_run_as_a_tool_of_a_child_does_not_change_the_childs_state(cx: &mut T
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     };
     app.call(hook("outer", "UserPromptSubmit")).unwrap();
     app.call(hook("outer", "PreToolUse")).unwrap();
@@ -1516,19 +1562,31 @@ fn an_agent_that_was_given_nothing_and_is_done_is_not_waited_for(cx: &mut TestAp
     app.call(App::wait_request("w1", Some(30_000))).unwrap();
 
     // Its turn has ended and nothing was sent since: there is nothing to
-    // wait for, however often it is asked.
-    let started = Instant::now();
+    // wait for, however often it is asked. On the clock the app's timers
+    // follow, it takes the state as soon as a state is taken at all.
+    let started = app.now();
     let waited = app.call(App::wait_request("w1", Some(30_000))).unwrap();
 
     assert_eq!(waited.agents[0].state, AgentActivity::Done);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let took = app.now() - started;
+    assert!(took < Duration::from_secs(5), "took {took:?}");
 }
 
 #[gpui::test]
 fn the_states_of_an_agent_behind_the_window_are_recorded(cx: &mut TestAppContext) {
     let mut app = open(cx);
-    let script = app.claude("cat claude-working; sleep 0.8; cat claude-done; sleep 100");
+    // At work until the app has taken the state, however long a busy
+    // machine makes that take.
+    let go = app.dir.path().join("go");
+    let script = app.claude(&format!(
+        "cat claude-working; while [ ! -e '{}' ]; do sleep 0.05; done; cat claude-done; sleep 100",
+        go.display()
+    ));
     let pane = app.spawn("w1", Some(app.pane), &script);
+    app.wait_until("the agent at work", |app| {
+        app.list()[0].state == AgentActivity::Working
+    });
+    std::fs::write(&go, "").unwrap();
     app.call(App::wait_request("w1", Some(30_000))).unwrap();
 
     let history = app.call(ReadAgentHistory { since_ms: None }).unwrap();
@@ -1617,6 +1675,7 @@ fn working_told_again_after_the_end_a_hook_told_is_not_the_turn_a_message_starts
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     })
     .unwrap();
 
@@ -1835,6 +1894,7 @@ fn a_hook_after_send_ends_the_wait_even_after_unseen_working(cx: &mut TestAppCon
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     })
     .unwrap();
     let waited_a = app.answer(&waited_a).unwrap();
@@ -2313,4 +2373,146 @@ fn siblings_can_exchange_messages_via_inbox_only_when_both_allow_peers(cx: &mut 
     let names: Vec<&str> = siblings.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(names, ["bob"]);
     assert!(siblings[0].allow_peers);
+}
+
+/// The search of all panes lists what the panes show, and not what an
+/// agent behind the window shows.
+#[gpui::test]
+fn the_search_of_all_panes_leaves_out_the_agents_behind_the_window(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.spawn("w1", Some(app.pane), "echo hidden-needle; sleep 100");
+    app.wait_until("the agent has printed", |app| {
+        app.read("w1").contains("hidden-needle")
+    });
+    let pane = app.pane;
+    app.type_into(pane, "hidden-needle\n");
+    app.wait_until("the pane has printed", |app| {
+        app.read_pane(pane).contains("> hidden-needle")
+    });
+
+    app.cx.dispatch_action(benterm_ui::SearchAllPanes);
+    app.cx.run_until_parked();
+    app.cx.simulate_input("hidden-needle");
+    app.wait_until("the search has ended", |app| {
+        app.window
+            .update(&mut app.cx, |root, _, cx| {
+                root.pane_search().is_some_and(|search| {
+                    let search = search.read(cx);
+                    search.query() == "hidden-needle" && !search.is_searching()
+                })
+            })
+            .unwrap()
+    });
+    let found: Vec<(u64, String)> = app
+        .window
+        .update(&mut app.cx, |root, _, cx| {
+            root.pane_search()
+                .unwrap()
+                .read(cx)
+                .results()
+                .iter()
+                .map(|result| (result.pane.get(), result.text.clone()))
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(found, [(pane, "> hidden-needle".to_owned())]);
+}
+
+impl App {
+    /// The tabs of the window, from left to right.
+    fn tab_ids(&mut self) -> Vec<benterm_layout::TabId> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| root.tabs().read(cx).tabs())
+            .unwrap()
+    }
+
+    /// The ids of the panes of each tab, from left to right.
+    fn panes_of_tabs(&mut self) -> Vec<Vec<u64>> {
+        self.window
+            .update(&mut self.cx, |root, _, cx| {
+                let tabs = root.tabs().read(cx);
+                tabs.tabs()
+                    .into_iter()
+                    .map(|tab| {
+                        let grid = tabs.grid(tab).unwrap().read(cx);
+                        grid.panes().into_iter().map(|id| id.get()).collect()
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// Selects the tab at `index` and gives the keyboard to its focused
+    /// pane.
+    fn select_tab(&mut self, index: usize) {
+        let id = self.tab_ids()[index];
+        self.window
+            .update(&mut self.cx, |root, window, cx| {
+                root.tabs()
+                    .update(cx, |tabs, cx| tabs.select(id, window, cx));
+            })
+            .unwrap();
+        self.pass_time();
+    }
+
+    /// Moves the focused pane of the selected tab to the tab at `index`.
+    fn move_focused_to_tab(&mut self, index: usize) {
+        let id = self.tab_ids()[index];
+        self.cx.dispatch_action(benterm_ui::MoveToTab(id));
+        self.pass_time();
+    }
+}
+
+#[gpui::test]
+fn a_report_reaches_its_parent_after_the_parent_moved_to_another_tab(cx: &mut TestAppContext) {
+    let (mut app, received) = open_at_claude(cx);
+    let child = app.spawn("w1", Some(app.pane), "sleep 100");
+    app.cx.dispatch_action(benterm_ui::NewTab);
+    app.pass_time();
+    let other = app.panes_of_tabs()[1][0];
+    app.select_tab(0);
+
+    app.move_focused_to_tab(1);
+
+    assert_eq!(app.panes_of_tabs(), [vec![other, app.pane]]);
+    let accepted = app
+        .call(ReportToParent {
+            from: ApiPaneId::new(child),
+            text: "done: PR #2".into(),
+            status: None,
+        })
+        .unwrap();
+    assert_eq!(accepted.parent.map(ApiPaneId::get), Some(app.pane));
+    let line = format!("<benterm from=w1 pane={child}> done: PR #2 </benterm>\n");
+    app.wait_until("the report", |_| read_lines(&received).contains(&line));
+}
+
+#[gpui::test]
+fn a_moved_agent_keeps_its_pane_id_and_its_parent(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let child = app.spawn("w1", Some(app.pane), "echo kept; cat");
+    app.wait_until("the agent to print", |app| app.read("w1").contains("kept"));
+    app.call(ShowAgent {
+        agent: named("w1"),
+        select: true,
+    })
+    .unwrap();
+    app.select_tab(1);
+
+    app.move_focused_to_tab(0);
+
+    assert_eq!(app.panes_of_tabs(), [vec![app.pane, child]]);
+    let agent = app.list().into_iter().find(|agent| agent.name == "w1");
+    let agent = agent.expect("the agent is still there");
+    assert_eq!(agent.pane.get(), child);
+    assert_eq!(agent.parent.map(ApiPaneId::get), Some(app.pane));
+    // The same program, which still reads, with what it showed.
+    app.call(SendToAgent {
+        agent: named("w1"),
+        text: "more".into(),
+        caller: None,
+    })
+    .unwrap();
+    app.wait_until("the echo", |app| app.read("w1").contains("more"));
+    assert!(app.read("w1").contains("kept"));
 }

@@ -56,6 +56,9 @@ pub enum Command {
     /// Starts selecting in this shape, changes the shape, or with the
     /// shape already in use stops selecting.
     Select(Shape),
+    /// Selects the lines of the output of the command at the cursor, as
+    /// the shell marks it.
+    SelectOutput,
     /// Copies what is selected and leaves the mode.
     Copy,
     /// Leaves the mode.
@@ -70,7 +73,7 @@ pub enum Command {
 /// `left`, `$` or `v`, with the modifiers held. A key with Command is
 /// not given here.
 pub fn command(key: &str, shift: bool, control: bool, alt: bool) -> Option<Command> {
-    use Command::{Copy, Exit, Move, NextMatch, PreviousMatch, Search, Select};
+    use Command::{Copy, Exit, Move, NextMatch, PreviousMatch, Search, Select, SelectOutput};
     use Motion::*;
     let command = match (key, shift, control, alt) {
         ("v", false, true, false) => Select(Shape::Block),
@@ -93,6 +96,7 @@ pub fn command(key: &str, shift: bool, control: bool, alt: bool) -> Option<Comma
         ("pagedown", false, ..) => Move(PageDown),
         ("v", false, ..) => Select(Shape::Characters),
         ("v", true, ..) => Select(Shape::Lines),
+        ("o", false, ..) => SelectOutput,
         ("y" | "enter", false, ..) => Copy,
         ("escape", false, ..) => Exit,
         ("/", ..) => Search,
@@ -155,6 +159,14 @@ impl CopyMode {
             Some((anchor, _)) => Some((anchor, shape)),
             None => Some((self.cursor, shape)),
         };
+    }
+
+    /// Selects `lines`, which are not empty, as whole lines, with the
+    /// cursor on the last of them.
+    pub fn select_lines(&mut self, lines: std::ops::Range<usize>) {
+        let line = |line| Position { line, col: 0 };
+        self.selecting = Some((line(lines.start), Shape::Lines));
+        self.jump_to(line(lines.end.saturating_sub(1).max(lines.start)));
     }
 
     pub fn stop_selecting(&mut self) {

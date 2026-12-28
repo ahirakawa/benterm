@@ -8,39 +8,62 @@ mod agents;
 pub mod answer_copy;
 pub mod attention;
 pub mod auto_issues;
+pub mod bot_commands;
+mod bot_consult;
+mod bot_schedule;
+mod bot_work;
+mod bots;
 pub mod browser;
+mod character;
 pub mod checked_reports;
 pub mod command_match;
 mod command_palette;
 mod context_menu;
+pub mod crew_shelf;
 pub mod design;
 pub mod diff_view;
 mod file_browser;
 pub mod file_preview;
 pub mod file_tree;
+mod font_size;
+pub mod github_links;
 pub mod graph;
+mod hand_failures;
+mod hints;
 mod icons;
 pub mod ime;
 pub mod input;
 pub mod ipc;
+mod issue_api;
+pub mod issue_capture;
 pub mod issue_graph;
 pub mod issue_graph_view;
 pub mod kanban;
+mod key_help;
 pub mod keymap;
 pub mod layout;
+mod layouts;
 pub mod links;
 pub mod local_issue_form;
 pub mod local_issue_marks;
 pub mod local_issues;
 pub mod login_env;
+mod look_around;
 pub mod mailbox;
 mod main_view;
 pub mod markdown;
+mod marked_issues;
+mod memory_history;
 pub mod menu;
+mod motion;
 pub mod name_editor;
+mod needs_you;
+mod notification_list;
 mod pane_area;
 mod pane_grid;
 mod pane_history;
+pub mod pane_search;
+pub mod past_conversations;
 mod peek;
 pub mod pickup_list;
 pub mod program_icon;
@@ -57,6 +80,7 @@ pub mod session;
 mod session_list;
 pub mod session_rows;
 pub mod settings;
+mod settings_view;
 mod sidebar;
 pub mod sidebar_rows;
 mod stall;
@@ -64,25 +88,32 @@ mod tab_group;
 mod tab_panes;
 mod task_form;
 mod tasks;
+mod terminal_pictures;
 pub mod terminal_search;
 mod terminal_view;
 pub mod theme;
+mod themes;
 pub mod timeline;
 pub mod titlebar;
 pub mod toast;
 pub mod tooltip;
+mod usage;
 pub mod viewport;
+mod window_edge;
 pub mod work_state;
+mod workspace_rack;
+mod worktree_cleanup;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use benterm_config::ConfigEvent;
+use benterm_config::{Appearance, ConfigEvent};
 use benterm_layout::{
     PaneId, SplitDirection, WorkspaceColor, WorkspaceError, WorkspaceId, WorkspaceList,
 };
 use benterm_terminal::PtyConfig;
 use futures::StreamExt;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext, Bounds, Context, Entity, EntityId, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Render, Styled, Subscription, TitlebarOptions, Window,
@@ -99,19 +130,39 @@ pub use crate::command_palette::{
     CommandPalette, SelectNextCommand, SelectPreviousCommand, ShownCommand, ToggleCommandPalette,
 };
 
+pub use crate::bot_work::{BOT_WORK_INTERVAL, ResumeWork, StopAllWork};
+pub use crate::bots::{BOT_ROLE_NOTE, BOTS_EMPTY_TOOLTIP, BotForm, NewBot};
 pub use crate::context_menu::{ContextMenu, MenuItemShown};
+pub use crate::crew_shelf::{SHELF_BOTS_HINT, SHELF_NEEDS_YOU_NOTE, ToggleCrewShelf};
 pub use crate::file_browser::{FileBrowser, FileReader, FsReader, ToggleFileBrowser};
+pub use crate::hints::start_hints;
+pub use crate::issue_capture::{CaptureIssue, IssueCapture};
 pub use crate::issue_graph_view::{
-    EpicReader, EpicTarget, IssueGraphView, NewLocalChildIssue, NewLocalEpic, OpenEpic,
-    OpenLocalEpic, OpenLocalIssues, OpenRepositoryIssues,
+    EpicReader, EpicTarget, IssueGraphView, NewLocalChildIssue, NewLocalEpic, OpenAllLocalIssues,
+    OpenEpic, OpenLocalEpic, OpenLocalIssues, OpenRepositoryIssues,
 };
+pub use crate::key_help::{CloseKeys, KeyHelpView, ShowKeys, ShownKeyGroup};
+pub use crate::layouts::OpenLayout;
 pub use crate::main_view::{
     MainView, ShowTerminals, ToggleDiff, ToggleIssues, ToggleProgressBoard,
+};
+pub use crate::memory_history::{
+    CloseMemoryHistory, NextMemoryVersion, PreviousMemoryVersion, RestoreMemoryVersion,
+};
+pub use crate::needs_you::{CloseNeedsYou, NeedsYou, OpenNeedsYou};
+pub use crate::notification_list::{
+    CloseNotifications, NotificationList, OpenNotification, SelectNextNotification,
+    SelectPreviousNotification, ShowNotifications, ShownNotification,
 };
 pub use crate::pane_grid::{
     EqualizePanes, FirstPane, FocusDown, FocusLeft, FocusRight, FocusUp, PaneGrid, PaneGridEvent,
     PaneHeader, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, RestoredPanes, SavedPane,
     SpawnTerminal, SplitDown, SplitRight, ToggleZoom,
+};
+pub use crate::pane_search::{PaneSearch, PaneSearchResult, SearchAllPanes};
+pub use crate::past_conversations::{
+    ForkConversation, PastConversations, ShowPastConversations, ShownConversation,
+    ToggleRepositoryFilter,
 };
 pub use crate::peek::{ClosePeek, OpenPeekAsTab, PeekNextAgent};
 pub use crate::progress_board::{BoardMode, ProgressBoard};
@@ -120,6 +171,7 @@ pub use crate::report_panel::{CloseReport, OpenReport};
 pub use crate::roles::LaunchRole;
 pub use crate::session_list::{CloseSession, FocusReply, Unsent};
 use crate::settings::{ConfigFeed, Settings};
+pub use crate::settings_view::{CloseSettings, SettingsView, ShowSettings};
 pub use crate::sidebar::directory_label;
 pub use crate::sidebar::{
     CloseWorkspace, FocusSidebar, NewWorkspace, RenameWorkspace, SelectNextWorkspace,
@@ -127,8 +179,8 @@ pub use crate::sidebar::{
 };
 pub use crate::stall::StallMark;
 pub use crate::tab_group::{
-    Close, CloseOtherTabs, GotoTab, NewTab, RenameTab, SelectLastTab, SelectNextTab,
-    SelectPreviousTab, TabGroup, TabGroupEvent,
+    Close, CloseOtherTabs, GotoTab, MoveToTab, MoveToTabOfItsOwn, NewTab, RenameTab, SelectLastTab,
+    SelectNextTab, SelectPreviousTab, TabGroup, TabGroupEvent,
 };
 pub use crate::tab_panes::TabPaneRow;
 pub use crate::task_form::{TaskForm, TaskFormValues};
@@ -137,7 +189,11 @@ pub use crate::terminal_search::{FindNext, FindPrevious, OpenSearch};
 use crate::terminal_view::hsla;
 pub use crate::terminal_view::{
     Copy, EnterCopyMode, Paste, SYNC_UPDATE_TIMEOUT, StartedTerminal, TerminalEvent, TerminalView,
+    ToggleOutputFold,
 };
+pub use crate::themes::TryTheme;
+pub use crate::usage::{CloseUsage, ShowUsage, ShownLimit, ShownUsage, UsageView};
+pub use crate::worktree_cleanup::CLEANUP_INTERVAL;
 
 /// The application name shown to the user.
 pub const APP_NAME: &str = "Benterm";
@@ -145,17 +201,29 @@ pub const APP_NAME: &str = "Benterm";
 /// Binds the app's keys. Every one of them has command held, which is
 /// what keeps them apart from the keys that go to the program.
 pub fn bind_keys(cx: &mut App) {
+    bots::bind_keys(cx);
     browser::bind_keys(cx);
     command_palette::bind_keys(cx);
     context_menu::bind_keys(cx);
+    crew_shelf::bind_keys(cx);
     file_browser::bind_keys(cx);
+    font_size::bind_keys(cx);
+    issue_capture::bind_keys(cx);
+    key_help::bind_keys(cx);
+    settings_view::bind_keys(cx);
     main_view::bind_keys(cx);
     menu::bind_keys(cx);
     name_editor::bind_keys(cx);
+    needs_you::bind_keys(cx);
+    memory_history::bind_keys(cx);
     local_issue_form::bind_keys(cx);
     local_issue_marks::bind_keys(cx);
     pane_grid::bind_keys(cx);
     pane_history::bind_keys(cx);
+    pane_search::bind_keys(cx);
+    notification_list::bind_keys(cx);
+    past_conversations::bind_keys(cx);
+    usage::bind_keys(cx);
     peek::bind_keys(cx);
     report_panel::bind_keys(cx);
     progress_board::bind_keys(cx);
@@ -168,6 +236,7 @@ pub fn bind_keys(cx: &mut App) {
     task_form::bind_keys(cx);
     terminal_search::bind_keys(cx);
     terminal_view::bind_keys(cx);
+    workspace_rack::bind_keys(cx);
     // What the settings put over.
     keymap::remember_defaults(cx);
 }
@@ -178,6 +247,9 @@ struct WorkspaceTabs {
     /// The number of the task the workspace shows, if it shows one. A
     /// workspace that stays when its task is closed shows none.
     task: std::cell::Cell<Option<u64>>,
+    /// The pane whose program made the workspace with `task.create`,
+    /// which the workspace is a child of while that pane is open.
+    parent: std::cell::Cell<Option<PaneId>>,
     /// The window follows the events of the tabs and redraws the sidebar
     /// when they change.
     _subscriptions: [Subscription; 2],
@@ -201,6 +273,22 @@ pub struct BentermWindow {
     renaming: Option<Renaming>,
     sidebar: sidebar::SidebarState,
     palette: Option<command_palette::OpenPalette>,
+    /// The search of all panes, while it is open.
+    pane_search: Option<pane_search::OpenPaneSearch>,
+    /// The line that writes a local issue down, while it is open.
+    capture: Option<issue_capture::OpenCapture>,
+    /// The list of the notifications shown, while it is open.
+    notification_list: Option<notification_list::OpenNotificationList>,
+    /// The list of past conversations, while it is open.
+    past_conversations: Option<past_conversations::OpenPastConversations>,
+    /// The usage of the agents, while it is shown.
+    usage: Option<usage::OpenUsage>,
+    /// The key help, while it is shown.
+    key_help: Option<key_help::OpenKeyHelp>,
+    /// The settings screen, while it is shown.
+    settings_view: Option<settings_view::OpenSettingsView>,
+    /// Where the agents keep the transcripts the list reads.
+    transcript_roots: answer_copy::TranscriptRoots,
     /// The right-click menu, while it is open.
     context_menu: Option<context_menu::OpenContextMenu>,
     files: Option<file_browser::OpenFileBrowser>,
@@ -219,6 +307,8 @@ pub struct BentermWindow {
     /// The GitHub reader a test has set for the Issues tab. Without one,
     /// the tab reads with `gh` on the panes' `PATH`.
     epic_reader: Option<std::sync::Arc<dyn issue_graph_view::EpicReader>>,
+    /// The reader of the linked issues of GitHub a test has set.
+    linked_reader: Option<std::sync::Arc<dyn github_links::LinkedIssueReader>>,
     /// A press on the empty part of the window's top row, which moves the
     /// window when the mouse moves.
     window_drag: benterm_layout::titlebar::WindowDrag,
@@ -242,6 +332,8 @@ pub struct BentermWindow {
     session_notice: Option<String>,
     /// Why the app has no socket API, until the bar is closed.
     socket_notice: Option<String>,
+    /// What the bar says of the last fork of a conversation.
+    fork_notice: Option<String>,
     /// The agents started over the socket API; see [`agents`].
     agents: agents::Agents,
     /// The messages and the closed agents of the board's graph.
@@ -252,6 +344,10 @@ pub struct BentermWindow {
     /// The panes the user was in, for Back and Forward.
     pane_history: benterm_layout::PaneHistory,
     sessions: session_list::Sessions,
+    /// The shelf of the sessions and bots under the title bar.
+    shelf: crew_shelf::Shelf,
+    /// The rack of the workspaces at the left.
+    rack: workspace_rack::RackState,
     /// What starts the terminals of the agents, if the window has its
     /// panes started by [`ipc::open_window`].
     shells: Option<Rc<ipc::Shells>>,
@@ -260,6 +356,9 @@ pub struct BentermWindow {
     checked_reports: std::collections::HashMap<PaneId, checked_reports::CheckedReport>,
     /// Why a role did not start, until the bar is closed.
     role_notice: Option<String>,
+    /// The built-in theme tried from the palette and the line that keeps
+    /// it, until the bar is closed or the file is saved.
+    theme_notice: Option<String>,
     /// Why the programs start with the app's own environment and not the
     /// one of the user's shell, until the bar is closed.
     login_env_notice: Option<String>,
@@ -267,6 +366,23 @@ pub struct BentermWindow {
     tasks: tasks::Tasks,
     /// The marks the user gave local issues.
     issue_marks: std::sync::Arc<benterm_task::MarkStore>,
+    /// The marked issues handed to the bots; see
+    /// [`BentermWindow::hand_marked_issues`].
+    handed_issues: marked_issues::Handing,
+    /// The bots, and the form of one while it is open.
+    bots: bots::Bots,
+    /// The workers the app started and their reports; see
+    /// [`BentermWindow::record_worker`].
+    worker_reports: benterm_task::WorkerReports,
+    /// The questions of the bots, and the list of what waits for the
+    /// user while it is open.
+    needs_you: needs_you::NeedsYouState,
+    /// The history of the bots' memory, and its list while it is open.
+    memory_history: memory_history::MemoryHistoryState,
+    /// The work the bots asked for; see [`BentermWindow::work_for_bot`].
+    bot_work: bot_work::WorkQueue,
+    /// The worktrees of tasks that are done, to clean up.
+    worktree_cleanup: worktree_cleanup::WorktreeCleanup,
     /// The panes and tabs the user closed, to open again.
     closed: reopen::Closed,
     /// Drops the closed pane or tab kept longest when its time is up.
@@ -300,6 +416,9 @@ impl BentermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut feed = feed;
+        feed.settings
+            .set_system_appearance(system_appearance(window.appearance()));
         let theme = feed.settings().theme().clone();
         let first = Self::workspace_tabs_with(first, spawn.clone(), theme, window, cx);
         Self::with_workspaces(WorkspaceList::new(None, first), spawn, feed, window, cx)
@@ -338,7 +457,7 @@ impl BentermWindow {
         // bar shows them.
         settings.set_key_messages(keymap::apply(settings.keys(), cx));
         // The menu bar lists the roles of the window that came last.
-        cx.set_menus(menu::menus_with_roles(settings.roles()));
+        cx.set_menus(menu::menus_with(settings.roles(), &settings.layouts()));
         if let Some(mut events) = events {
             cx.spawn(async move |this, cx| {
                 while let Some(event) = events.next().await {
@@ -355,12 +474,28 @@ impl BentermWindow {
         // The pane in view changes when the window comes to the front or
         // goes to the back.
         cx.observe_window_activation(window, Self::look).detach();
+        // The colors follow the light and dark appearance of macOS.
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.follow_appearance(system_appearance(window.appearance()), cx);
+        })
+        .detach();
+        let theme_before = settings.theme().clone();
+        settings.set_system_appearance(system_appearance(window.appearance()));
+        let appearance_changed = settings.theme() != &theme_before;
         let mut this = Self {
             workspaces,
             spawn,
             renaming: None,
             sidebar: sidebar::SidebarState::new(cx),
             palette: None,
+            pane_search: None,
+            capture: None,
+            notification_list: None,
+            past_conversations: None,
+            usage: None,
+            key_help: None,
+            settings_view: None,
+            transcript_roots: answer_copy::TranscriptRoots::from_env(),
             context_menu: None,
             files: None,
             main_view: MainView::Terminals,
@@ -370,6 +505,7 @@ impl BentermWindow {
             asking_to_quit: false,
             epic_prompt: None,
             epic_reader: None,
+            linked_reader: None,
             window_drag: Default::default(),
             peek: None,
             report_panel: None,
@@ -380,6 +516,7 @@ impl BentermWindow {
             session: None,
             session_notice: None,
             socket_notice: None,
+            fork_notice: None,
             checked_reports: std::collections::HashMap::new(),
             agents: agents::Agents::default(),
             graph: agent_graph::AgentGraph::default(),
@@ -387,11 +524,21 @@ impl BentermWindow {
             agent_history: agent_history::AgentRecorder::default(),
             pane_history: benterm_layout::PaneHistory::default(),
             sessions: session_list::Sessions::default(),
+            shelf: crew_shelf::Shelf::default(),
+            rack: workspace_rack::RackState::default(),
             shells: None,
             role_notice: None,
+            theme_notice: None,
             login_env_notice: None,
             tasks: tasks::Tasks::default(),
             issue_marks: std::sync::Arc::default(),
+            handed_issues: marked_issues::Handing::default(),
+            bots: bots::Bots::default(),
+            worker_reports: benterm_task::WorkerReports::default(),
+            needs_you: needs_you::NeedsYouState::default(),
+            memory_history: memory_history::MemoryHistoryState::default(),
+            bot_work: bot_work::WorkQueue::default(),
+            worktree_cleanup: worktree_cleanup::WorktreeCleanup::default(),
             closed: reopen::Closed::default(),
             closed_expiry: None,
             stalls: Self::watch_stalls(cx),
@@ -402,6 +549,10 @@ impl BentermWindow {
         };
         this.init_mailbox(cx);
         this.check_auto_repositories(cx);
+        // The workspaces were made before the appearance was known.
+        if appearance_changed {
+            this.spread_theme(cx);
+        }
         this
     }
 
@@ -430,6 +581,7 @@ impl BentermWindow {
         WorkspaceTabs {
             tabs,
             task: std::cell::Cell::new(None),
+            parent: std::cell::Cell::new(None),
             _subscriptions: [events, changes],
         }
     }
@@ -593,9 +745,20 @@ impl BentermWindow {
 
     /// Makes a workspace with a new shell at the bottom, and selects it.
     pub fn new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_workspace_in(None, window, cx);
+    }
+
+    /// Makes a workspace with a new shell at the bottom, started in
+    /// `directory` if there is one, and selects it.
+    fn new_workspace_in(
+        &mut self,
+        directory: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let size = pane_area::terminal_size(window, self.settings.theme(), cx);
         let theme = &self.settings.theme().terminal;
-        let first = match FirstPane::start(&self.spawn, theme, None, size) {
+        let first = match FirstPane::start(&self.spawn, theme, directory, size) {
             Ok(first) => first,
             Err(error) => {
                 eprintln!("benterm: could not start a terminal for the new workspace: {error}");
@@ -604,6 +767,23 @@ impl BentermWindow {
         };
         let id = self.add_workspace(None, first, self.spawn.clone(), window, cx);
         self.select_workspace(id, window, cx);
+    }
+
+    /// Opens the folder a `benterm://` URL names in a new workspace, as
+    /// a new workspace of the user's: nothing of the URL but the folder
+    /// reaches the shell. A URL that asks for anything else opens nothing
+    /// and says why in a notification.
+    pub fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match benterm_ipc::open_url::folder_to_open(url) {
+            Ok(folder) => {
+                self.new_workspace_in(Some(&folder), window, cx);
+                window.activate_window();
+            }
+            Err(error) => {
+                eprintln!("benterm: refused a benterm:// URL: {error:?}");
+                self.show_refused_url(&error, cx);
+            }
+        }
     }
 
     /// Selects a workspace and gives the keyboard to the focused pane of
@@ -809,6 +989,9 @@ impl BentermWindow {
             TabGroupEvent::Notified(pane, notification) => {
                 self.take_notification(pane, notification, window, cx);
             }
+            TabGroupEvent::CommandFinished(pane, command) => {
+                self.take_command_end(pane, command, window, cx);
+            }
             TabGroupEvent::Emptied => self.close_workspace(id, window, cx),
             TabGroupEvent::MenuRequested(pane, position) => {
                 let target = context_menu::MenuTarget::Pane(pane);
@@ -840,12 +1023,17 @@ impl BentermWindow {
 
     pub fn apply_config(&mut self, event: ConfigEvent, cx: &mut Context<Self>) {
         let theme_changed = self.settings.apply(event);
+        // The file's colors are drawn again.
+        self.theme_notice = None;
         self.check_auto_repositories(cx);
         // A saved change of the keys applies at once, and the menu bar
         // shows the keys in effect.
         let key_messages = keymap::apply(self.settings.keys(), cx);
         self.settings.set_key_messages(key_messages);
-        cx.set_menus(menu::menus_with_roles(self.settings.roles()));
+        cx.set_menus(menu::menus_with(
+            self.settings.roles(),
+            &self.settings.layouts(),
+        ));
         if let Some(shells) = &self.shells {
             // For the panes opened from now on.
             shells.report_check.set(self.settings.checks_reports());
@@ -856,6 +1044,40 @@ impl BentermWindow {
             }
         }
         if theme_changed {
+            self.spread_theme(cx);
+        }
+        // The badge may count other states now.
+        self.show_badge(cx);
+        self.dismissed = false;
+        cx.notify();
+    }
+
+    /// Takes the appearance of macOS, and draws everything with its
+    /// colors when they are other colors.
+    pub fn follow_appearance(&mut self, system: Appearance, cx: &mut Context<Self>) {
+        if self.settings.set_system_appearance(system) {
+            self.spread_theme(cx);
+            cx.notify();
+        }
+    }
+
+    /// Changes the size of the terminal's text in every pane of the
+    /// window. Each pane fits its rows and columns to the new size when
+    /// it is drawn, and tells its program.
+    fn change_font_size(
+        &mut self,
+        change: impl FnOnce(&mut benterm_config::FontZoom) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.change_font_size(change) {
+            self.spread_theme(cx);
+            cx.notify();
+        }
+    }
+
+    /// Gives the theme in use to the views that keep a copy of it.
+    fn spread_theme(&mut self, cx: &mut Context<Self>) {
+        {
             let theme = self.settings.theme().clone();
             for workspace in self.workspaces.iter() {
                 let theme = theme.clone();
@@ -871,10 +1093,6 @@ impl BentermWindow {
             self.set_session_theme(&theme.sidebar, cx);
             self.set_report_panel_theme(&theme.sidebar, cx);
         }
-        // The badge may count other states now.
-        self.show_badge(cx);
-        self.dismissed = false;
-        cx.notify();
     }
 
     /// What the window's background was last set to.
@@ -911,7 +1129,10 @@ impl BentermWindow {
         // What the bar said about the session is not said again.
         self.session_notice = None;
         self.socket_notice = None;
+        self.fork_notice = None;
         self.role_notice = None;
+        self.theme_notice = None;
+        self.bots.launch_notice = None;
         self.login_env_notice = None;
         self.tasks.notice = None;
         self.dismissed = true;
@@ -1021,14 +1242,21 @@ impl Render for BentermWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Drawn first in every frame: the views it holds are drawn after.
         redraw_stats::frame_drawn(cx);
+        terminal_pictures::frame_drawn(cx);
         let groups: Vec<_> = [
             ("Session", self.shown_session_notice().into_iter().collect()),
             (
                 "Socket API",
                 self.shown_socket_notice().into_iter().collect(),
             ),
+            (
+                "Fork Conversation",
+                self.shown_fork_notice().into_iter().collect(),
+            ),
             (CONFIG_FILE_HEADING, self.shown_messages()),
             ("Roles", self.role_notice.iter().cloned().collect()),
+            ("Theme", self.theme_notice.iter().cloned().collect()),
+            ("Bots", self.bots.launch_notice.iter().cloned().collect()),
             ("Tasks", self.shown_task_notice().into_iter().collect()),
             (
                 "Shell environment",
@@ -1044,6 +1272,7 @@ impl Render for BentermWindow {
         browser::begin_frame(window, cx);
         let main = self.main_area(bar, window, cx);
         let top_row = self.top_row(window, cx);
+        let can_fork = self.focused_fork(cx).is_some();
         let sidebar = self.sidebar_under_titlebar(window, cx);
         let root = div()
             .size_full()
@@ -1054,8 +1283,49 @@ impl Render for BentermWindow {
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SearchAllPanes, window, cx| {
+                this.toggle_pane_search(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &CaptureIssue, window, cx| {
+                    this.open_issue_capture(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ShowNotifications, window, cx| {
+                this.toggle_notification_list(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowPastConversations, window, cx| {
+                this.toggle_past_conversations(window, cx)
+            }))
+            // Only while the focused pane has a conversation to fork, so
+            // that the palette lists it only then.
+            .when(can_fork, |root| {
+                root.on_action(cx.listener(|this, _: &ForkConversation, window, cx| {
+                    this.fork_focused(window, cx)
+                }))
+            })
+            .on_action(cx.listener(|this, _: &ShowUsage, window, cx| this.toggle_usage(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowKeys, window, cx| this.toggle_key_help(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.toggle_settings_view(window, cx)
+            }))
             .on_action(cx.listener(|this, action: &LaunchRole, window, cx| {
                 this.launch_role(&action.0, window, cx)
+            }))
+            .on_action(cx.listener(|this, action: &TryTheme, _, cx| this.try_theme(&action.0, cx)))
+            .on_action(cx.listener(|this, action: &OpenLayout, window, cx| {
+                this.ask_to_open_layout(&action.0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &font_size::Increase, _, cx| {
+                this.change_font_size(benterm_config::FontZoom::larger, cx)
+            }))
+            .on_action(cx.listener(|this, _: &font_size::Decrease, _, cx| {
+                this.change_font_size(benterm_config::FontZoom::smaller, cx)
+            }))
+            .on_action(cx.listener(|this, _: &font_size::Reset, _, cx| {
+                this.change_font_size(benterm_config::FontZoom::reset, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleFileBrowser, window, cx| {
                 this.toggle_file_browser(window, cx)
@@ -1064,6 +1334,18 @@ impl Render for BentermWindow {
                 cx.listener(|this, _: &NewWorkspace, window, cx| this.new_workspace(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewTask, window, cx| this.open_task_form(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewBot, window, cx| this.open_new_bot_form(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenNeedsYou, window, cx| this.open_needs_you(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &StopAllWork, window, cx| this.stop_bot_work(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ResumeWork, window, cx| this.resume_bot_work(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &CloseWorkspace, window, cx| {
                 this.ask_to_close_workspace(this.selected_workspace(), window, cx)
             }))
@@ -1088,6 +1370,8 @@ impl Render for BentermWindow {
                 this.start_renaming(this.selected_workspace(), window, cx)
             }));
         let root = self.session_list_actions(root, cx);
+        let root = self.crew_shelf_actions(root, cx);
+        let root = self.bot_command_actions(root, cx);
         let root = self.peek_actions(root, cx);
         let root = self.pane_history_actions(root, cx);
         let root = self.report_panel_actions(root, cx);
@@ -1108,10 +1392,23 @@ impl Render for BentermWindow {
             )
             .children(self.report_panel_overlay(window, cx))
             .children(self.command_palette_overlay())
+            .children(self.pane_search_overlay())
+            .children(self.issue_capture_overlay())
+            .children(self.notification_list_overlay())
+            .children(self.past_conversations_overlay())
+            .children(self.usage_overlay())
+            .children(self.key_help_overlay())
+            .children(self.settings_view_overlay())
             .children(self.epic_prompt_overlay())
             .children(self.task_form_overlay())
+            .children(self.bot_form_overlay())
+            .children(self.needs_you_overlay(window, cx))
+            .children(self.memory_history_overlay(window, cx))
             .children(self.toast_overlay(cx))
+            .children(self.rack_list_overlay(cx))
+            .children(self.rack_rename_overlay())
             .children(self.context_menu_overlay(cx))
+            .children(self.window_edge(window, cx))
     }
 }
 
@@ -1163,6 +1460,7 @@ pub fn open_main_window(
         cx,
     );
     let feed = ConfigFeed::user_config();
+    hints::start_hints(benterm_session::hints_path(), cx);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     // The folders an earlier version made for worktrees are made the
     // user's alone, as the ones made now are.
@@ -1196,6 +1494,14 @@ fn in_directory(pty: &PtyConfig, directory: Option<&Path>) -> PtyConfig {
 
 /// Opens a window whose panes each run `pty`, with the settings of `feed`.
 /// A new tab and a split pane start in the directory of the focused pane.
+/// The appearance of macOS that GPUI tells the window has.
+fn system_appearance(appearance: gpui::WindowAppearance) -> Appearance {
+    match appearance {
+        gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight => Appearance::Light,
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark => Appearance::Dark,
+    }
+}
+
 /// A pane closes when its program exits, a tab closes with its last pane,
 /// a workspace with its last tab, and the window with its last workspace.
 pub fn open_terminal_window(
@@ -1383,6 +1689,73 @@ mod tests {
         apply(window, cx, "[colors.terminal]\nbackground = \"#010203\"");
         wait_for_window(window, cx, |root, cx| {
             root.terminal(cx).read(cx).theme().terminal.background == benterm_core::Rgb(1, 2, 3)
+        });
+    }
+
+    const TWO_SETS: &str = "[light.colors.terminal]\nbackground = \"#fafafa\"\n\
+                            [dark.colors.terminal]\nbackground = \"#010203\"\n";
+
+    fn terminal_background(root: &BentermWindow, cx: &App) -> benterm_core::Rgb {
+        root.terminal(cx).read(cx).theme().terminal.background
+    }
+
+    fn follow(window: WindowHandle<BentermWindow>, cx: &mut TestAppContext, system: Appearance) {
+        window
+            .update(cx, |root, _, cx| root.follow_appearance(system, cx))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn the_terminal_starts_in_the_colors_of_the_appearance_of_the_window(cx: &mut TestAppContext) {
+        // The test window is light.
+        let feed = ConfigFeed::new(benterm_config::load(TWO_SETS));
+        let window = open_with("sleep 100", feed, cx);
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(0xfa, 0xfa, 0xfa)
+                && root.settings.theme().terminal.background == benterm_core::Rgb(0xfa, 0xfa, 0xfa)
+        });
+    }
+
+    #[gpui::test]
+    fn a_change_of_the_appearance_changes_the_colors_of_the_open_terminal(cx: &mut TestAppContext) {
+        let window = open("sleep 100", cx);
+        apply(window, cx, TWO_SETS);
+        follow(window, cx, Appearance::Dark);
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(1, 2, 3)
+        });
+        follow(window, cx, Appearance::Light);
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(0xfa, 0xfa, 0xfa)
+        });
+        // A save of the file keeps the appearance in use.
+        apply(
+            window,
+            cx,
+            "[light.colors.terminal]\nbackground = \"#f0f0f0\"\n",
+        );
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(0xf0, 0xf0, 0xf0)
+        });
+    }
+
+    #[gpui::test]
+    fn a_fixed_appearance_keeps_its_colors_when_the_system_changes(cx: &mut TestAppContext) {
+        let window = open("sleep 100", cx);
+        apply(
+            window,
+            cx,
+            &format!("[ui]\nappearance = \"dark\"\n{TWO_SETS}"),
+        );
+        follow(window, cx, Appearance::Light);
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(1, 2, 3)
+        });
+        // The appearance of the system is kept for when the file stops
+        // fixing it.
+        apply(window, cx, TWO_SETS);
+        wait_for_window(window, cx, |root, cx| {
+            terminal_background(root, cx) == benterm_core::Rgb(0xfa, 0xfa, 0xfa)
         });
     }
 

@@ -268,6 +268,8 @@ impl PtySession {
 }
 
 #[cfg(test)]
+mod front_tests;
+#[cfg(test)]
 mod tests;
 
 impl Drop for PtySession {

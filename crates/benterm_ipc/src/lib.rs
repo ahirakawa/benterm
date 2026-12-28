@@ -8,16 +8,18 @@ mod refusals;
 
 pub use auth::{Grant, PermissionScope, PermissionTable};
 pub use protocol::{
-    AgentActivity, AgentHistory, AgentInfo, AgentList, AgentRecord, AgentShown, AgentSpawned,
-    AgentStateChanged, AgentTarget, AgentsWaited, ApiError, CloseTask, CreateTask, CreateWorkspace,
-    DEFAULT_MAX_PEER_ROUNDS, ErrorCode, Event, InvalidServerMessage, KeyInfo, KeyList, KillAgent,
-    ListAgents, ListKeys, ListPanes, ListTasks, Method, OpenBrowser, PaneAgentState, PaneClosed,
-    PaneCreated, PaneId, PaneInfo, PaneList, PaneOutput, ReadAgent, ReadAgentHistory,
+    AddIssue, AgentActivity, AgentHistory, AgentInfo, AgentList, AgentRecord, AgentShown,
+    AgentSpawned, AgentStateChanged, AgentTarget, AgentsWaited, AnswerBot, AnswerTaken, ApiError,
+    AskTaken, AskUser, AskedQuestion, CloseTask, ConsultBot, ConsultTaken, CreateTask,
+    CreateWorkspace, DEFAULT_MAX_PEER_ROUNDS, ErrorCode, Event, InvalidServerMessage, IssueAdded,
+    IssueGithub, IssueInfo, IssueList, KeyInfo, KeyList, KillAgent, ListAgents, ListIssues,
+    ListKeys, ListPanes, ListTasks, Method, OpenBrowser, PaneAgentState, PaneClosed, PaneCreated,
+    PaneId, PaneInfo, PaneList, PaneOutput, PermissionAsk, ReadAgent, ReadAgentHistory,
     ReadAgentState, ReadOutput, ReportAccepted, ReportChecked, ReportHook, ReportStatus,
     ReportToParent, Request, RequestError, RequestFrame, SendKeys, SendText, SendToAgent,
     ServerMessage, ShowAgent, SpawnAgent, SplitDirection, SplitPane, SubscribeAgentState,
     TaskClosed, TaskClosure, TaskCreated, TaskInfo, TaskList, UnknownReportStatus, WaitForAgents,
-    WaitedAgent, WaitingFor, WorkspaceCreated, WorkspaceId, WorktreeLeft,
+    WaitedAgent, WaitingFor, WorkForBot, WorkTaken, WorkspaceCreated, WorkspaceId, WorktreeLeft,
 };
 pub use refusals::{MAX_RECORDS as MAX_REFUSAL_RECORDS, RefusalReason, RefusalSink};
 mod server;
@@ -36,4 +38,5 @@ mod client;
 
 pub use client::{Client, ClientError};
 pub mod cli;
+pub mod open_url;
 pub mod setup;

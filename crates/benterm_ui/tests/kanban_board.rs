@@ -171,6 +171,7 @@ impl Benterm {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }

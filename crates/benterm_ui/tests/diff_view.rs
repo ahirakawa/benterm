@@ -80,6 +80,7 @@ impl Place {
             branch: None,
             role: None,
             issue: None,
+            batch: None,
             root: root.join("trees"),
         };
         let task = create(&Git::default(), &store, new).unwrap();

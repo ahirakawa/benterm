@@ -140,6 +140,7 @@ fn work(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Out
             agent_id: call.input.agent_id.clone(),
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         if let Err(error) = call.send(&stop) {
             notes.push(format!("the app was not told of the Stop: {error}"));

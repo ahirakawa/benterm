@@ -197,6 +197,7 @@ fn the_agent_operations_return_their_typed_answers() {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         })
         .unwrap();
     let state = client

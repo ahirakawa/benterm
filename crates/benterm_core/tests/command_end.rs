@@ -45,9 +45,56 @@ fn options_after_the_exit_code_are_left_out() {
     );
 }
 
+fn started(command: Option<&str>) -> TerminalEvent {
+    TerminalEvent::CommandStarted {
+        command: command.map(str::to_owned),
+    }
+}
+
+#[test]
+fn the_start_of_a_command_tells_its_line_as_kitty_sends_it() {
+    assert_eq!(
+        events_after(&[b"\x1b]133;C;cmdline_url=cargo%20build%20--release\x07"]),
+        [started(Some("cargo build --release"))]
+    );
+    assert_eq!(events_after(&[b"\x1b]133;C\x07"]), [started(None)]);
+    assert_eq!(events_after(&[b"\x1b]133;C;aid=7\x07"]), [started(None)]);
+}
+
+#[test]
+fn the_line_of_a_command_is_its_first_line_without_control_characters() {
+    assert_eq!(
+        events_after(&[b"\x1b]133;C;cmdline_url=make%09all%1b%5B31m%0Aecho%20second\x07"]),
+        [started(Some("make all[31m"))]
+    );
+    // An encoding that is no UTF-8 and a bad escape are kept as well as
+    // they can be.
+    assert_eq!(
+        events_after(&[b"\x1b]133;C;cmdline_url=a%ffb%zz\x07"]),
+        [started(Some("a\u{fffd}b%zz"))]
+    );
+}
+
+#[test]
+fn a_long_line_of_a_command_is_cut() {
+    let long = "x".repeat(500);
+    let sequence = format!("\x1b]133;C;cmdline_url={long}\x07");
+    let events = events_after(&[sequence.as_bytes()]);
+    let [
+        TerminalEvent::CommandStarted {
+            command: Some(command),
+        },
+    ] = events.as_slice()
+    else {
+        panic!("no start with a line: {events:?}");
+    };
+    assert_eq!(command.chars().count(), benterm_core::COMMAND_CHARS);
+    assert!(command.ends_with('…'));
+}
+
 #[test]
 fn the_other_marks_are_no_events() {
-    for mark in ["B", "C", "B;aid=7", "P;k=i"] {
+    for mark in ["B", "B;aid=7", "P;k=i"] {
         let sequence = format!("\x1b]133;{mark}\x07");
         assert!(
             events_after(&[sequence.as_bytes()]).is_empty(),

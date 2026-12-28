@@ -30,7 +30,23 @@ pub struct AutoRepository {
     /// The name of the role that does the heavy work. The usual one,
     /// unless the file names another.
     pub heavy_role: String,
+    /// The commands a worker of a bot runs to check its work before it
+    /// pushes, each one command as it is written. None unless listed.
+    pub checks: Vec<String>,
+    /// Whether a worker of a bot may be started with Codex. Its rules
+    /// match the start of a command alone, so a push with `HEAD:main`
+    /// after the branch, and a pull request with a second `-R`, get
+    /// through them. Not unless the file says so.
+    pub allow_codex_worker: bool,
+    /// Whether a worker of a bot may be started with Antigravity. Its
+    /// gate is a hook, which `agy` passes by when it fails, and it lets a
+    /// tool it does not know by name through. Not unless the file says so.
+    pub allow_antigravity_worker: bool,
 }
+
+/// What in a command would run another one after or beside it, or put
+/// the output of another in it.
+const CHAINS: [&str; 6] = [";", "&", "|", "\n", "`", "$("];
 
 impl AutoIssueSettings {
     pub(crate) const KEYS: &'static [&'static str] = &["repositories"];
@@ -68,7 +84,15 @@ impl AutoIssueSettings {
 }
 
 impl AutoRepository {
-    const KEYS: [&'static str; 4] = ["path", "without_approval", "role", "heavy_role"];
+    const KEYS: [&'static str; 7] = [
+        "path",
+        "without_approval",
+        "role",
+        "heavy_role",
+        "checks",
+        "allow_codex_worker",
+        "allow_antigravity_worker",
+    ];
 
     fn read(value: &Value) -> Result<Self, String> {
         let Value::Table(table) = value else {
@@ -86,16 +110,49 @@ impl AutoRepository {
         let required = |key: &str| text(key)?.ok_or_else(|| format!("{key} is missing"));
         let path = PathBuf::from(required("path")?);
         let role = required("role")?;
+        let flag = |key: &str| match table.get(key) {
+            None => Ok(false),
+            Some(Value::Boolean(b)) => Ok(*b),
+            Some(_) => Err(format!("{key} must be true or false")),
+        };
         Ok(Self {
             path,
-            without_approval: match table.get("without_approval") {
-                None => false,
-                Some(Value::Boolean(b)) => *b,
-                Some(_) => return Err("without_approval must be true or false".into()),
-            },
+            without_approval: flag("without_approval")?,
+            allow_codex_worker: flag("allow_codex_worker")?,
+            allow_antigravity_worker: flag("allow_antigravity_worker")?,
             heavy_role: text("heavy_role")?.unwrap_or_else(|| role.clone()),
             role,
+            checks: Self::checks(table.get("checks"))?,
         })
+    }
+
+    /// The commands of `checks`, each of which must be one command: a
+    /// worker is allowed to run it as it is written.
+    fn checks(value: Option<&Value>) -> Result<Vec<String>, String> {
+        let items = match value {
+            None => return Ok(Vec::new()),
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err("checks must be a list of commands".into()),
+        };
+        let mut checks = Vec::new();
+        for item in items {
+            let Value::String(command) = item else {
+                return Err("checks must be a list of commands".into());
+            };
+            let command = command.trim();
+            if command.is_empty() {
+                return Err("a command of checks is empty".into());
+            }
+            if let Some(chain) = CHAINS.iter().find(|chain| command.contains(**chain)) {
+                let chain = chain.escape_debug();
+                return Err(format!(
+                    "checks: {command:?} has \"{chain}\"; each check is one command, and it \
+                     would run another one with it"
+                ));
+            }
+            checks.push(command.to_owned());
+        }
+        Ok(checks)
     }
 
     /// The folder as an absolute path, for the home directory `home`.

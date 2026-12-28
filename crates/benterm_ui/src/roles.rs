@@ -186,7 +186,7 @@ fn role_request(
     request_with_env(shells, &role.env, name, command)
 }
 
-fn request_with_env(
+pub(crate) fn request_with_env(
     shells: &crate::ipc::Shells,
     env: &[(String, String)],
     name: String,
@@ -259,6 +259,8 @@ impl TaskStarter {
                 Agent::Claude => "Claude Code".to_owned(),
                 Agent::Codex => "Codex".to_owned(),
                 Agent::Antigravity => "Antigravity".to_owned(),
+                Agent::OpenCode => "OpenCode".to_owned(),
+                Agent::Pi => "Pi".to_owned(),
             },
         }
     }
@@ -366,7 +368,10 @@ impl BentermWindow {
     pub(crate) fn apply_roles(&mut self, roles: Roles, cx: &mut Context<Self>) {
         self.settings.set_roles(roles);
         self.check_auto_repositories(cx);
-        cx.set_menus(menu::menus_with_roles(self.settings.roles()));
+        cx.set_menus(menu::menus_with(
+            self.settings.roles(),
+            &self.settings.layouts(),
+        ));
         self.dismissed = false;
         cx.notify();
     }

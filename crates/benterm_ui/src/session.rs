@@ -27,9 +27,12 @@ use benterm_core::history_bytes_within;
 use benterm_layout::{PaneId, SplitDirection, TreeShape, WorkspaceColor, WorkspaceList};
 use benterm_session::{
     Axis, Browser, MAX_SCROLLBACK_BYTES, Node, PaneAgent, Session, SessionStore, Split, Tab,
-    Terminal, Ticket, Workspace, new_scrollback_key,
+    Terminal, Ticket, WindowPlace, WindowRect, WindowState, Workspace, new_scrollback_key,
 };
-use gpui::{App, AppContext, Context, Entity, Subscription, Task, Window, WindowHandle};
+use gpui::{
+    App, AppContext, Bounds, Context, Entity, Pixels, Subscription, Task, Window, WindowBounds,
+    WindowHandle, point, px, size,
+};
 
 use crate::agents::RestoredAgent;
 use crate::ipc::Shells;
@@ -69,8 +72,11 @@ pub(crate) struct SessionSaver {
     /// The window is closing or has closed its last pane: what was
     /// saved or removed then stays.
     done: bool,
+    /// Where the window is and how it is shown, as it last told.
+    window: WindowPlace,
     _tick: Task<()>,
     _quit: Subscription,
+    _bounds: Subscription,
 }
 
 /// The file that holds what a pane showed, and how far it is behind.
@@ -103,13 +109,19 @@ impl Kept {
 struct StartedSession {
     /// The scrollback keys the session file has for the panes.
     keys: Vec<(PaneId, String)>,
+    /// The slots of the marks the session file has for the panes.
+    marks: Vec<(PaneId, u32)>,
     workspaces: Vec<StartedWorkspace>,
     selected: usize,
     made: u64,
     /// The repositories whose tasks were folded in the sidebar.
     folded: Vec<String>,
+    /// The sections of the sidebar that were folded.
+    sections: Vec<String>,
     /// How the session list ordered its rows.
     order: benterm_session::SessionOrder,
+    /// Whether the rack of the workspaces was opened.
+    rack_open: bool,
     /// The agents whose panes and parents' panes were made again.
     agents: Vec<RestoredAgent>,
     /// The children that ran behind the window, with their parents' panes.
@@ -120,6 +132,8 @@ struct StartedWorkspace {
     name: String,
     /// The task the workspace shows, if the tasks file has it open.
     task: Option<u64>,
+    /// The pane whose program made the workspace, under its new id.
+    parent: Option<PaneId>,
     color: Option<WorkspaceColor>,
     tabs: Vec<RestoredPanes>,
     /// The names the user gave the tabs, in the same order.
@@ -160,11 +174,40 @@ pub(crate) fn open_with_shells(
     let tasks = crate::tasks::Tasks::new(tasks);
     let issue_marks =
         benterm_task::MarkStore::open(path.map(benterm_task::marks_path_beside).as_deref());
+    let handed_issues = crate::marked_issues::Handing::new(benterm_task::HandedIssues::open(
+        path.map(benterm_task::handed_issues_path_beside).as_deref(),
+    ));
+    let bots = crate::bots::Bots::new(benterm_task::BotStore::open(
+        path.map(benterm_task::bots_path_beside).as_deref(),
+    ));
+    let worker_reports = benterm_task::WorkerReports::open(
+        path.map(benterm_task::worker_reports_path_beside)
+            .as_deref(),
+    );
+    let bot_asks = crate::needs_you::NeedsYouState::new(benterm_task::BotAsks::open(
+        path.map(benterm_task::bot_asks_path_beside).as_deref(),
+    ));
+    let memory_history =
+        crate::memory_history::MemoryHistoryState::new(benterm_task::MemoryHistory::open(
+            path.map(benterm_task::bot_memory_history_path_beside)
+                .as_deref(),
+        ));
+    // Work the app was doing when it last closed is not taken up again.
+    let bot_work = crate::bot_work::WorkQueue::new(benterm_task::BotWorks::open(
+        path.map(benterm_task::bot_work_path_beside).as_deref(),
+    ))
+    .with_consults(benterm_task::BotConsults::open(
+        path.map(benterm_task::bot_consults_path_beside).as_deref(),
+    ));
     let opened = path.map(benterm_session::open);
     let (saved, mut notice, mut store) = match opened {
         Some(opened) => (opened.session, opened.notice, opened.store),
         None => (None, None, None),
     };
+    // Also when the workspaces are not made again.
+    let place = saved
+        .as_ref()
+        .and_then(|saved| saved.windows.first().copied());
     // A task may have been closed after the session was last saved: its
     // workspace is not made again, and its agent's conversation is not
     // taken up.
@@ -217,7 +260,10 @@ pub(crate) fn open_with_shells(
         Some(_) => None,
         None => Some(FirstPane::start(&spawn, &theme, None, None)?),
     };
-    let options = window_options(cx);
+    let mut options = window_options(cx);
+    if let Some(place) = place {
+        options.window_bounds = Some(bounds_of(place, cx));
+    }
     cx.open_window(options, |window, cx| {
         let root = cx.new(|cx| {
             let mut root = match (started, first) {
@@ -228,10 +274,18 @@ pub(crate) fn open_with_shells(
             root.session_notice = notice;
             root.tasks = tasks;
             root.issue_marks = std::sync::Arc::new(issue_marks);
+            root.handed_issues = handed_issues;
+            root.bots = bots;
+            root.worker_reports = worker_reports;
+            root.needs_you = bot_asks;
+            root.memory_history = memory_history;
+            root.bot_work = bot_work;
+            root.watch_bot_work(window, cx);
+            root.watch_worktree_cleanup(window, cx);
             if let Some(store) = store {
                 // What was restored is in the file already.
                 let last = saved.filter(|_| restored && !pruned);
-                root.keep_session(store, last, keys.unwrap_or_default(), cx);
+                root.keep_session(store, last, keys.unwrap_or_default(), window, cx);
             }
             // The app quits with its window.
             let this = cx.weak_entity();
@@ -251,6 +305,56 @@ pub(crate) fn open_with_shells(
         grid.update(cx, |grid, cx| grid.focus_terminal(window, cx));
         root
     })
+}
+
+/// Where the window opens and how, as it was at `place`. A window that
+/// is no longer on any screen opens on the main screen. A maximized one
+/// opens as large as it was, without being maximized again.
+fn bounds_of(place: WindowPlace, cx: &App) -> WindowBounds {
+    let screens: Vec<WindowRect> = cx
+        .displays()
+        .iter()
+        .map(|display| rect_of(display.bounds()))
+        .collect();
+    let bounds = match cx.primary_display() {
+        Some(main) => place
+            .bounds
+            .fitted(&screens, rect_of(main.visible_bounds())),
+        None => place.bounds,
+    };
+    let bounds = Bounds::new(
+        point(px(bounds.x as f32), px(bounds.y as f32)),
+        size(px(bounds.width as f32), px(bounds.height as f32)),
+    );
+    match place.state {
+        WindowState::Fullscreen => WindowBounds::Fullscreen(bounds),
+        WindowState::Windowed | WindowState::Maximized => WindowBounds::Windowed(bounds),
+    }
+}
+
+fn rect_of(bounds: Bounds<Pixels>) -> WindowRect {
+    WindowRect {
+        x: f64::from(f32::from(bounds.origin.x)),
+        y: f64::from(f32::from(bounds.origin.y)),
+        width: f64::from(f32::from(bounds.size.width)),
+        height: f64::from(f32::from(bounds.size.height)),
+    }
+}
+
+/// Where `window` is and how it is shown. Of a full screen window, where
+/// it goes back to.
+fn place_of(window: &Window) -> WindowPlace {
+    let state = if window.is_fullscreen() {
+        WindowState::Fullscreen
+    } else if window.is_maximized() {
+        WindowState::Maximized
+    } else {
+        WindowState::Windowed
+    };
+    WindowPlace {
+        bounds: rect_of(window.window_bounds().get_bounds()),
+        state,
+    }
 }
 
 /// Starts the terminals of `session`. If one of them starts neither in
@@ -304,6 +408,8 @@ fn start(
             // A task that the tasks file does not have leaves a
             // workspace like any other.
             task: workspace.task.filter(|task| tasks.keeps_link(*task)),
+            // Given once every pane has its new id.
+            parent: None,
             color: workspace.color.and_then(WorkspaceColor::from_index),
             tabs,
             tab_names: workspace.tabs.iter().map(|tab| tab.name.clone()).collect(),
@@ -312,12 +418,20 @@ fn start(
     }
     // The file has the places of the parents, as the ids change with
     // every start.
+    for (started, saved) in workspaces.iter_mut().zip(&session.workspaces) {
+        started.parent = saved
+            .parent
+            .and_then(|parent| placed.get(parent))
+            .and_then(|(pane, _)| *pane);
+    }
     let mut agents = Vec::new();
     let mut lost = Vec::new();
+    let mut marks = Vec::new();
     for (pane, leaf) in &placed {
         let (Some(pane), Node::Terminal(terminal)) = (pane, leaf) else {
             continue;
         };
+        marks.extend(terminal.mark.map(|slot| (*pane, slot)));
         if let Some(agent) = &terminal.agent
             && let Some((Some(parent), Node::Terminal(_))) = placed.get(agent.parent)
             && parent != pane
@@ -336,11 +450,14 @@ fn start(
         agents,
         lost,
         keys,
+        marks,
         workspaces,
         selected: session.selected_workspace,
         made: session.workspaces_made,
         folded: session.folded_repositories.clone(),
+        sections: session.folded_sections.clone(),
         order: session.session_order,
+        rack_open: session.rack_open,
     })
 }
 
@@ -395,7 +512,11 @@ pub(crate) fn leaf_of(
         .and_then(TerminalView::working_directory)
         .or_else(|| known.cloned());
     let mut terminal = Terminal::in_directory(directory.as_deref());
-    terminal.conversation = view.and_then(TerminalView::conversation);
+    // A bot starts a new conversation each time, and a worker's is not
+    // taken up again.
+    terminal.conversation = view
+        .filter(|view| !view.bot && !view.worker)
+        .and_then(TerminalView::conversation);
     terminal.restricted = view.and_then(|view| view.restricted.clone());
     (Node::Terminal(terminal), directory)
 }
@@ -515,6 +636,7 @@ impl BentermWindow {
             names.push(workspace.name);
             let tabs = crate::WorkspaceTabs {
                 task: std::cell::Cell::new(workspace.task),
+                parent: std::cell::Cell::new(workspace.parent),
                 ..Self::workspace_tabs_of(tabs, window, cx)
             };
             contents.push((workspace.color, tabs));
@@ -529,6 +651,12 @@ impl BentermWindow {
         let mut root = Self::with_workspaces(workspaces, spawn, feed, window, cx);
         root.sidebar.folded = started.folded.into_iter().map(PathBuf::from).collect();
         root.sessions.order = started.order;
+        root.rack.open = started.rack_open;
+        for (pane, slot) in started.marks {
+            root.sessions.marks.keep(pane, slot as usize);
+        }
+        root.sidebar.sections =
+            benterm_layout::FoldedSections::from_names(started.sections.iter().map(String::as_str));
         root.restore_agents(started.agents, started.lost, window, cx);
         root
     }
@@ -581,6 +709,7 @@ impl BentermWindow {
                             })
                         });
                         terminal.children_behind = self.agents.children_behind(pane);
+                        terminal.mark = self.sessions.marks.slot(&pane).map(|slot| slot as u32);
                     }
                     directories.extend(directory.map(|directory| (pane, directory)));
                     node
@@ -589,6 +718,11 @@ impl BentermWindow {
             let selected = group.selected();
             workspaces.push(Workspace {
                 task: workspace.content().task.get(),
+                parent: workspace
+                    .content()
+                    .parent
+                    .get()
+                    .and_then(|parent| places.get(&parent).copied()),
                 name: workspace.name().to_owned(),
                 color: Some(workspace.color().index()),
                 selected_tab: ids.iter().position(|id| *id == selected).unwrap_or(0),
@@ -599,14 +733,22 @@ impl BentermWindow {
             selected_workspace: self.workspaces.selected_index(),
             workspaces_made: self.workspaces.made(),
             folded_repositories: self.folded_repositories(),
+            folded_sections: self.sidebar.sections.names(),
             session_order: self.session_order(),
+            rack_open: self.rack.open,
             workspaces,
+            windows: self
+                .session
+                .as_ref()
+                .map(|saver| saver.window)
+                .into_iter()
+                .collect(),
         };
         (session, directories)
     }
 
     /// Every pane of the window with its terminal.
-    fn panes(&self, cx: &App) -> Vec<(PaneId, Entity<TerminalView>)> {
+    pub(crate) fn panes(&self, cx: &App) -> Vec<(PaneId, Entity<TerminalView>)> {
         let mut panes = Vec::new();
         for workspace in self.workspaces.iter() {
             let group = workspace.content().tabs.read(cx);
@@ -692,14 +834,22 @@ impl BentermWindow {
 
     /// Saves the session to `store` from now on. `last` is the session
     /// the file holds already, if the window was made from it, and
-    /// `keys` are the scrollback keys it has for the panes.
+    /// `keys` are the scrollback keys it has for the panes. Where
+    /// `window` is goes with the session.
     fn keep_session(
         &mut self,
         store: SessionStore,
         last: Option<Session>,
         keys: Vec<(PaneId, String)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Noted as the window moves, and saved in the next round.
+        let bounds = cx.observe_window_bounds(window, |this, window, _| {
+            if let Some(saver) = &mut this.session {
+                saver.window = place_of(window);
+            }
+        });
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(SAVE_INTERVAL).await;
@@ -727,8 +877,10 @@ impl BentermWindow {
             gone: Vec::new(),
             failed: false,
             done: false,
+            window: place_of(window),
             _tick: tick,
             _quit: quit,
+            _bounds: bounds,
         });
     }
 

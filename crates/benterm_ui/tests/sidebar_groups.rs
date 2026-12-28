@@ -6,6 +6,10 @@
 //! The window is a real one, and the repository is a real one in a
 //! temporary directory.
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,7 +80,10 @@ impl Place {
         let trees = root.join("trees");
         std::fs::write(
             config.join("config.toml"),
-            format!("[worktrees]\ndirectory = {:?}\n", trees.to_str().unwrap()),
+            old_look(&format!(
+                "[worktrees]\ndirectory = {:?}\n",
+                trees.to_str().unwrap()
+            )),
         )
         .unwrap();
         Self {
@@ -232,6 +239,7 @@ impl App {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         };
         self.call(hook).unwrap();
     }

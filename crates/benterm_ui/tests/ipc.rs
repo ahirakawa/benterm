@@ -403,7 +403,7 @@ fn a_pane_that_is_not_shown_is_split_for_the_size_the_window_has_now(cx: &mut Te
     // The window shrinks until no pane can be split to the right. The
     // workspace is still not shown, and must not go by the old size.
     api.cx
-        .simulate_resize(gpui::size(gpui::px(300.), gpui::px(400.)));
+        .simulate_resize(gpui::size(gpui::px(120.), gpui::px(400.)));
     api.cx.run_until_parked();
     let shown = api.focused();
     let on_view = api.split(shown, SplitDirection::Right);

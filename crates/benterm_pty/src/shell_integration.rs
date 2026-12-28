@@ -1,7 +1,9 @@
 //! Benterm's shell integration: zsh and bash started on the PTY tell where
 //! each command ends, with its exit code (OSC 133 ; D), and where each
-//! prompt starts (OSC 133 ; A), without any setting of the user's. The
-//! user's startup files are not changed.
+//! prompt starts (OSC 133 ; A), without any setting of the user's. zsh
+//! also tells where each command starts, with its first line (OSC 133 ;
+//! C); bash 3.2 has no hook to tell it from. The user's startup files are
+//! not changed.
 //!
 //! The start of the prompt is told from the same hook as the end of the
 //! command, right after it, as Orca does: before each prompt, the first
@@ -60,9 +62,28 @@ else
 fi
 
 if [[ -o interactive ]]; then
-  # Tells the end of each command line run, with its exit code, and then
-  # the start of the prompt. An empty line runs nothing and tells no end.
-  __benterm_preexec() { __benterm_ran=1 }
+  # Tells the start of each command line run, with its first line as
+  # kitty sends it (cmdline_url=, its bytes encoded as in a URL), the end
+  # of it, with its exit code, and then the start of the prompt. An empty
+  # line runs nothing and tells no start or end.
+  __benterm_preexec() {
+    builtin emulate -L zsh
+    __benterm_ran=1
+    builtin local __benterm_line=${1%%$'\n'*}
+    __benterm_line=${__benterm_line[1,200]}
+    builtin local LC_ALL=C __benterm_c __benterm_url=
+    for __benterm_c in "${(@s::)__benterm_line}"; do
+      case $__benterm_c in
+        [A-Za-z0-9._~/-]) __benterm_url+=$__benterm_c ;;
+        *) builtin printf -v __benterm_c '%%%02X' "'$__benterm_c"; __benterm_url+=$__benterm_c ;;
+      esac
+    done
+    if [[ -n $__benterm_line ]]; then
+      builtin printf '\033]133;C;cmdline_url=%s\007' "$__benterm_url"
+    else
+      builtin printf '\033]133;C\007'
+    fi
+  }
   __benterm_precmd() {
     builtin local __benterm_status=$?
     if [[ -n ${__benterm_ran-} ]]; then

@@ -4,7 +4,8 @@ use std::path::Path;
 
 use benterm_session::{
     Agent, Axis, Browser, Conversation, MAX_FILE_BYTES, MAX_PANES, Node, PaneAgent, Session,
-    SessionOrder, Split, Tab, Terminal, Unusable, Workspace, new_scrollback_key,
+    SessionOrder, Split, Tab, Terminal, Unusable, WindowPlace, WindowRect, WindowState, Workspace,
+    new_scrollback_key,
 };
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -32,9 +33,13 @@ fn one_tab(root: Node) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![Workspace {
             task: None,
+            parent: None,
             name: "Workspace 1".into(),
             color: Some(0),
             selected_tab: 0,
@@ -53,10 +58,14 @@ fn example() -> Session {
         selected_workspace: 1,
         workspaces_made: 3,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![
             Workspace {
                 task: None,
+                parent: None,
                 name: "api".into(),
                 color: Some(0),
                 selected_tab: 0,
@@ -68,6 +77,7 @@ fn example() -> Session {
             },
             Workspace {
                 task: None,
+                parent: None,
                 name: "Workspace 3".into(),
                 color: Some(2),
                 selected_tab: 1,
@@ -300,9 +310,13 @@ fn a_file_without_the_optional_fields_is_read() {
             selected_workspace: 0,
             workspaces_made: 0,
             folded_repositories: Vec::new(),
+            folded_sections: Vec::new(),
             session_order: benterm_session::SessionOrder::Panes,
+            rack_open: false,
+            windows: Vec::new(),
             workspaces: vec![Workspace {
                 task: None,
+                parent: None,
                 name: "a".into(),
                 color: None,
                 selected_tab: 0,
@@ -677,6 +691,7 @@ fn workspace() -> impl Strategy<Value = Workspace> {
     )
         .prop_map(|(name, color, tabs, selected)| Workspace {
             task: None,
+            parent: None,
             name,
             color,
             selected_tab: selected.index(tabs.len()),
@@ -694,7 +709,10 @@ fn session() -> impl Strategy<Value = Session> {
             selected_workspace: selected.index(workspaces.len()),
             workspaces_made: made,
             folded_repositories: Vec::new(),
+            folded_sections: Vec::new(),
             session_order: benterm_session::SessionOrder::Panes,
+            rack_open: false,
+            windows: Vec::new(),
             workspaces,
         })
 }
@@ -790,6 +808,46 @@ fn an_order_that_is_a_number_or_null_is_read_as_that_of_the_panes() {
 fn a_file_without_folded_repositories_has_none() {
     let session = Session::from_json(FIRST_VERSION.as_bytes()).unwrap();
     assert!(session.folded_repositories.is_empty());
+}
+
+#[test]
+fn the_folded_sections_are_written_and_read_back() {
+    let mut session = example();
+    session.folded_sections = vec!["workspaces".into(), "sessions".into()];
+
+    let text = session.to_json().unwrap();
+
+    assert!(text.contains("\"folded_sections\""));
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
+fn no_folded_section_is_not_written() {
+    let text = example().to_json().unwrap();
+    assert!(!text.contains("folded_sections"));
+}
+
+#[test]
+fn a_file_without_folded_sections_has_none() {
+    let session = Session::from_json(FIRST_VERSION.as_bytes()).unwrap();
+    assert!(session.folded_sections.is_empty());
+}
+
+#[test]
+fn folded_sections_that_are_not_a_list_of_names_are_read_as_none() {
+    for odd in [
+        serde_json::json!("bots"),
+        serde_json::json!([1, "bots"]),
+        serde_json::Value::Null,
+    ] {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&example().to_json().unwrap()).unwrap();
+        value["folded_sections"] = odd;
+
+        let session = Session::from_json(value.to_string().as_bytes()).unwrap();
+
+        assert!(session.folded_sections.is_empty());
+    }
 }
 
 fn browser(url: &str) -> Node {
@@ -1037,6 +1095,7 @@ fn an_agent_name_that_is_not_a_name_or_that_an_earlier_agent_has_is_dropped() {
 fn dropping_a_workspace_counts_the_places_of_the_parents_anew() {
     let workspace = |name: &str, root: Node| Workspace {
         task: None,
+        parent: None,
         name: name.into(),
         color: Some(0),
         selected_tab: 0,
@@ -1087,4 +1146,202 @@ fn dropping_a_workspace_counts_the_places_of_the_parents_anew() {
         ]
     );
     assert_eq!(read[0].1, ["w4"]);
+}
+
+#[test]
+fn the_mark_of_a_pane_is_written_and_read_back_without_a_new_version() {
+    let session = side_by_side(vec![
+        Node::Terminal(Terminal {
+            mark: Some(7),
+            ..Terminal::default()
+        }),
+        agent_terminal(None, &[]),
+    ]);
+    let text = session.to_json().unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let root = &file["workspaces"][0]["tabs"][0]["root"];
+    assert_eq!(root["first"]["mark"], 7);
+    assert!(root["second"].get("mark").is_none());
+    // An older build passes the mark over.
+    assert_eq!(file["version"], 3);
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+}
+
+#[test]
+fn a_mark_that_cannot_be_read_is_none() {
+    let session = side_by_side(vec![agent_terminal(None, &[]), agent_terminal(None, &[])]);
+    let mut file: serde_json::Value = serde_json::from_str(&session.to_json().unwrap()).unwrap();
+    file["workspaces"][0]["tabs"][0]["root"]["first"]["mark"] = "seven".into();
+    let read = Session::from_json(file.to_string().as_bytes()).unwrap();
+    assert_eq!(read, session);
+}
+
+#[test]
+fn whether_the_rack_was_opened_is_kept_and_a_file_without_it_has_it_closed() {
+    let session = Session::from_json(FIRST_VERSION.as_bytes()).unwrap();
+    assert!(!session.rack_open);
+    assert!(!example().to_json().unwrap().contains("rack_open"));
+    let mut opened = example();
+    opened.rack_open = true;
+    let text = opened.to_json().unwrap();
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), opened);
+}
+
+/// A workspace with one tab of `root`, made by the pane at `parent`.
+fn child_workspace(name: &str, root: Node, parent: Option<usize>) -> Workspace {
+    Workspace {
+        task: None,
+        parent,
+        name: name.into(),
+        color: Some(0),
+        selected_tab: 0,
+        tabs: vec![Tab {
+            name: None,
+            focused_pane: 0,
+            root,
+        }],
+    }
+}
+
+#[test]
+fn a_workspace_keeps_the_place_of_the_pane_that_made_it() {
+    let mut session = one_tab(terminal(None));
+    session
+        .workspaces
+        .push(child_workspace("child", terminal(None), Some(0)));
+    let text = session.to_json().unwrap();
+    let read = Session::from_json(text.as_bytes()).unwrap();
+    assert_eq!(read.workspaces[1].parent, Some(0));
+    // A session without such a workspace says nothing of it.
+    let plain = one_tab(terminal(None)).to_json().unwrap();
+    assert!(!plain.contains("parent"), "{plain}");
+}
+
+#[test]
+fn a_workspace_whose_parent_is_no_terminal_of_another_workspace_has_none() {
+    let mut session = one_tab(Node::Browser(Browser::default()));
+    session.workspaces.extend([
+        // A browser, its own pane and a place past the last pane.
+        child_workspace("browser", terminal(None), Some(0)),
+        child_workspace("itself", terminal(None), Some(2)),
+        child_workspace("past", terminal(None), Some(9)),
+    ]);
+    let text = session.to_json().unwrap();
+    let read = Session::from_json(text.as_bytes()).unwrap();
+    let parents: Vec<_> = read.workspaces.iter().map(|w| w.parent).collect();
+    assert_eq!(parents, [None, None, None, None]);
+}
+
+#[test]
+fn dropping_a_workspace_counts_the_places_of_the_parents_of_workspaces_anew() {
+    let mut session = one_tab(terminal(None));
+    session.workspaces = vec![
+        child_workspace("gone", terminal(None), None),
+        child_workspace("parent", terminal(None), None),
+        child_workspace("of-parent", terminal(None), Some(1)),
+        child_workspace("of-gone", terminal(None), Some(0)),
+    ];
+
+    session.retain_workspaces(|workspace| workspace.name != "gone");
+
+    let parents: Vec<_> = session.workspaces.iter().map(|w| w.parent).collect();
+    assert_eq!(parents, [None, Some(0), None]);
+}
+
+fn place(x: f64, y: f64, width: f64, height: f64, state: WindowState) -> WindowPlace {
+    WindowPlace {
+        bounds: WindowRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        state,
+    }
+}
+
+#[test]
+fn the_size_and_place_of_the_window_are_kept() {
+    let mut session = example();
+    session.windows = vec![place(120.0, 80.5, 1280.0, 800.0, WindowState::Fullscreen)];
+    let text = session.to_json().unwrap();
+    assert_eq!(Session::from_json(text.as_bytes()).unwrap(), session);
+    // A build from before passes the window over.
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(file["version"], 3);
+    assert_eq!(file["windows"][0]["width"], 1280.0);
+    assert_eq!(file["windows"][0]["state"], "fullscreen");
+}
+
+#[test]
+fn a_file_without_a_window_has_none_and_none_is_written() {
+    let session = Session::from_json(FIRST_VERSION.as_bytes()).unwrap();
+    assert!(session.windows.is_empty());
+    assert!(!example().to_json().unwrap().contains("windows"));
+}
+
+#[test]
+fn a_window_that_cannot_be_read_or_has_no_size_is_none() {
+    let mut file: serde_json::Value = serde_json::from_str(&example().to_json().unwrap()).unwrap();
+    file["windows"] = "big".into();
+    let read = Session::from_json(file.to_string().as_bytes()).unwrap();
+    assert!(read.windows.is_empty());
+
+    let mut session = example();
+    session.windows = vec![
+        place(0.0, 0.0, 0.0, 600.0, WindowState::Windowed),
+        place(0.0, 0.0, 800.0, -1.0, WindowState::Windowed),
+        place(0.0, 0.0, 800.0, 600.0, WindowState::Maximized),
+    ];
+    let mut file: serde_json::Value = serde_json::from_str(&session.to_json().unwrap()).unwrap();
+    file["windows"][1]["state"] = "minimized".into();
+    file["windows"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"x": 0}));
+    let read = Session::from_json(file.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        read.windows,
+        [place(0.0, 0.0, 800.0, 600.0, WindowState::Maximized)]
+    );
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowRect {
+    WindowRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn a_window_on_a_screen_stays_where_it_was() {
+    let main = rect(0.0, 0.0, 1440.0, 900.0);
+    let outside = rect(1440.0, -200.0, 2560.0, 1440.0);
+    let window = rect(1600.0, 100.0, 1200.0, 800.0);
+    assert_eq!(window.fitted(&[main, outside], main), window);
+    // Partly past the edge of the screen it is on.
+    let past = rect(-300.0, 500.0, 1000.0, 700.0);
+    assert_eq!(past.fitted(&[main], main), past);
+}
+
+#[test]
+fn a_window_on_a_screen_that_is_gone_moves_into_the_main_screen() {
+    let main = rect(0.0, 0.0, 1440.0, 900.0);
+    let visible = rect(0.0, 25.0, 1440.0, 875.0);
+    let window = rect(1600.0, 100.0, 1200.0, 800.0);
+    let fitted = window.fitted(&[main], visible);
+    assert_eq!(fitted, rect(120.0, 62.5, 1200.0, 800.0));
+
+    // Larger than the main screen, it is made as large as the screen.
+    let large = rect(3000.0, 0.0, 2560.0, 1440.0);
+    assert_eq!(large.fitted(&[main], visible), visible);
+
+    // Only a sliver on a screen is not enough to take the window back.
+    let sliver = rect(1430.0, 100.0, 1200.0, 800.0);
+    assert_eq!(
+        sliver.fitted(&[main], visible),
+        rect(120.0, 62.5, 1200.0, 800.0)
+    );
 }

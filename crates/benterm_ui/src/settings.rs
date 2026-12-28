@@ -5,9 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use benterm_config::{
-    AttentionSettings, AutoIssueSettings, ConfigEvent, ConfigWatcher, KeySetting, Loaded,
-    PtyLogSettings, Role, Roles, RolesWatcher, StallSettings, TaskAgent, Warning, WorktreeSettings,
-    config_path, load_file, load_roles,
+    Appearance, AttentionSettings, AutoIssueSettings, BotWorkSettings, ConfigEvent, ConfigWatcher,
+    FontZoom, KeySetting, Layout, Loaded, PtyLogSettings, Role, Roles, RolesWatcher, StallSettings,
+    TaskAgent, Warning, WorktreeSettings, config_path, load_file, load_roles,
 };
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 
@@ -17,7 +17,16 @@ use crate::theme::Theme;
 /// Follows the events of the config file.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    theme: Theme,
+    /// The theme of each appearance of macOS.
+    light_theme: Theme,
+    dark_theme: Theme,
+    /// The size of the terminal's text, as the keys have changed it from
+    /// the size of the file. Both themes draw with it.
+    font_zoom: FontZoom,
+    /// Which of the two themes is drawn with.
+    appearance: benterm_config::AppearanceSetting,
+    /// The appearance of macOS, as the window last told it.
+    system: Appearance,
     /// Read when a terminal starts; a change applies to later terminals.
     pty_log: PtyLogSettings,
     /// Read at every save of the session.
@@ -25,12 +34,35 @@ pub struct Settings {
     /// Read when a task is made; a task keeps the place it was made at.
     worktrees: WorktreeSettings,
     default_task_agent: Option<TaskAgent>,
+    /// The layouts of the file, before their roles are checked.
+    layouts: Vec<Layout>,
+    /// The layout New Task opens with.
+    default_task_layout: Option<String>,
     /// The repositories listed for work on their issues, as written.
     auto_issues: AutoIssueSettings,
     /// What the last check of `auto_issues` found.
     auto_repositories: AutoRepositories,
+    /// The limits on the workers of the bots. Read before each start.
+    bot_work: BotWorkSettings,
     /// Read at every look for stalled agents.
     stall: StallSettings,
+    /// Whether each row of the session list is one line. Read at every
+    /// drawing of the list.
+    compact_session_rows: bool,
+    /// Whether the rows of the sessions and the bots have icons. Read at
+    /// every drawing of the lists.
+    session_icons: bool,
+    /// Whether the shelf under the title bar has the cards of the
+    /// sessions and bots. Read at every drawing of the window.
+    crew_shelf: bool,
+    /// Whether the rack of discs takes the place of the Workspaces part
+    /// of the sidebar. Read at every drawing of the window.
+    workspace_rack: bool,
+    /// Whether things on the screen may move (`[ui] motion`).
+    motion: bool,
+    /// Whether the line around the window tells of what waits or failed
+    /// (`[ui] window_edge`). Read at every drawing of the window.
+    window_edge: bool,
     /// Whether the app checks the reports of agents. Read when a
     /// terminal starts.
     report_check: bool,
@@ -57,19 +89,36 @@ pub struct Settings {
     key_messages: Vec<String>,
     /// The config file, when the settings come from one.
     file: Option<PathBuf>,
+    /// The settings as the settings screen shows them.
+    shown: Vec<benterm_config::ShownSection>,
 }
 
 impl Settings {
     pub fn new(loaded: Loaded) -> Self {
         Self {
-            theme: Theme::from_config(&loaded.config),
+            shown: benterm_config::shown_settings(&loaded.config),
+            font_zoom: FontZoom::new(loaded.config.terminal.font.size),
+            light_theme: Theme::from_config(&loaded.config.for_appearance(Appearance::Light)),
+            dark_theme: Theme::from_config(&loaded.config.for_appearance(Appearance::Dark)),
+            appearance: loaded.config.ui.appearance,
+            // The colors of today until the window tells its appearance.
+            system: Appearance::Dark,
             pty_log: loaded.config.pty_log,
             scrollback_lines: loaded.config.session.scrollback_lines,
             worktrees: loaded.config.worktrees,
             default_task_agent: loaded.config.tasks.default_agent,
+            layouts: loaded.config.layouts,
+            default_task_layout: loaded.config.tasks.layout,
             auto_issues: loaded.config.auto_issues,
             auto_repositories: AutoRepositories::default(),
+            bot_work: loaded.config.bot_work,
             stall: loaded.config.stall,
+            compact_session_rows: loaded.config.ui.compact_session_rows,
+            session_icons: loaded.config.ui.session_icons,
+            crew_shelf: loaded.config.ui.crew_shelf,
+            workspace_rack: loaded.config.ui.workspace_rack,
+            motion: loaded.config.ui.motion,
+            window_edge: loaded.config.ui.window_edge,
             report_check: loaded.config.report.enabled,
             ipc_restricted: loaded.config.ipc.restricted,
             attention: loaded.config.attention,
@@ -82,6 +131,11 @@ impl Settings {
             key_messages: Vec::new(),
             file: None,
         }
+    }
+
+    /// The settings in use, as the settings screen shows them.
+    pub fn shown(&self) -> &[benterm_config::ShownSection] {
+        &self.shown
     }
 
     /// The config file, when the settings come from one.
@@ -98,8 +152,23 @@ impl Settings {
         self.default_task_agent.as_ref()
     }
 
+    /// The layouts the window can open: those of the file whose roles
+    /// are all there.
+    pub fn layouts(&self) -> Vec<Layout> {
+        benterm_config::usable_layouts(&self.layouts, &self.roles).0
+    }
+
+    /// The layout New Task opens with, if it can be opened.
+    pub(crate) fn default_task_layout(&self) -> Option<&str> {
+        self.default_task_layout.as_deref()
+    }
+
     pub(crate) fn auto_issues(&self) -> &AutoIssueSettings {
         &self.auto_issues
+    }
+
+    pub(crate) fn bot_work(&self) -> &BotWorkSettings {
+        &self.bot_work
     }
 
     pub(crate) fn auto_repositories(&self) -> &AutoRepositories {
@@ -124,7 +193,55 @@ impl Settings {
     }
 
     pub fn theme(&self) -> &Theme {
-        &self.theme
+        let shown = match self.appearance {
+            benterm_config::AppearanceSetting::System => self.system,
+            benterm_config::AppearanceSetting::Light => Appearance::Light,
+            benterm_config::AppearanceSetting::Dark => Appearance::Dark,
+        };
+        match shown {
+            Appearance::Light => &self.light_theme,
+            Appearance::Dark => &self.dark_theme,
+        }
+    }
+
+    /// Changes the size of the terminal's text by `change`, for this
+    /// window only and until the app quits. Returns whether the theme
+    /// changed.
+    pub fn change_font_size(&mut self, change: impl FnOnce(&mut FontZoom) -> bool) -> bool {
+        let changed = change(&mut self.font_zoom);
+        self.set_font_size();
+        changed
+    }
+
+    fn set_font_size(&mut self) {
+        let size = self.font_zoom.size();
+        self.light_theme.terminal.font_size = size;
+        self.dark_theme.terminal.font_size = size;
+    }
+
+    /// Draws both appearances with the built-in theme `name` and the
+    /// colors of the file over it, until the file is saved. The file is
+    /// read as it is now and not changed. Returns whether the theme
+    /// changed.
+    pub fn try_theme(&mut self, name: &str) -> bool {
+        let text = self
+            .file
+            .as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let config = benterm_config::parse_with_theme(&text, name).config;
+        let before = self.theme().clone();
+        self.light_theme = Theme::from_config(&config.for_appearance(Appearance::Light));
+        self.dark_theme = Theme::from_config(&config.for_appearance(Appearance::Dark));
+        self.set_font_size();
+        self.theme() != &before
+    }
+
+    /// Takes the appearance of macOS. Returns whether the theme changed.
+    pub fn set_system_appearance(&mut self, system: Appearance) -> bool {
+        let before = self.theme().clone();
+        self.system = system;
+        self.theme() != &before
     }
 
     /// Whether and where to record the PTY log of a terminal.
@@ -144,10 +261,57 @@ impl Settings {
         self.worktrees.root(home)
     }
 
+    /// Whether the worktrees of tasks that are done are cleaned up by
+    /// themselves, and after how long as candidates.
+    pub fn worktree_cleanup(&self) -> (bool, std::time::Duration) {
+        let minutes = self.worktrees.clean_up_after_minutes as u64;
+        (
+            self.worktrees.clean_up,
+            std::time::Duration::from_secs(minutes * 60),
+        )
+    }
+
     /// How long an agent at work may go with neither its screen nor its
     /// files changing before it is marked as stalled.
     pub fn stall_threshold(&self) -> std::time::Duration {
         self.stall.threshold()
+    }
+
+    /// Whether each row of the session list is one line (`[ui]
+    /// compact_session_rows`).
+    pub fn compact_session_rows(&self) -> bool {
+        self.compact_session_rows
+    }
+
+    /// Whether the rows of the sessions have the marks of their sessions,
+    /// and the rows of the bots a disc behind their pictures (`[ui]
+    /// session_icons`). The shelf asks for them too.
+    pub fn session_icons(&self) -> bool {
+        self.session_icons || self.crew_shelf
+    }
+
+    /// Whether the shelf under the title bar has the cards of the
+    /// sessions and bots (`[ui] crew_shelf`).
+    pub fn crew_shelf(&self) -> bool {
+        self.crew_shelf
+    }
+
+    /// Whether the rack of discs takes the place of the Workspaces part
+    /// of the sidebar (`[ui] workspace_rack`).
+    pub fn workspace_rack(&self) -> bool {
+        self.workspace_rack
+    }
+
+    /// Whether things on the screen may move: `[ui] motion` is on and
+    /// macOS is not set to reduce motion.
+    pub fn motion(&self) -> bool {
+        self.motion && !crate::motion::system_reduces_motion()
+    }
+
+    /// Whether the line around the window tells of what waits for the
+    /// user or failed (`[ui] window_edge`).
+    pub fn window_edge(&self) -> bool {
+        self.window_edge
     }
 
     /// Whether the app checks the reports of agents (`[report]
@@ -173,21 +337,35 @@ impl Settings {
         match event {
             ConfigEvent::Applied(loaded) => {
                 self.rejected = None;
+                self.shown = benterm_config::shown_settings(&loaded.config);
                 self.warnings = loaded.warnings;
-                let theme = Theme::from_config(&loaded.config);
+                let before = self.theme().clone();
+                let config = &loaded.config;
+                self.light_theme = Theme::from_config(&config.for_appearance(Appearance::Light));
+                self.dark_theme = Theme::from_config(&config.for_appearance(Appearance::Dark));
+                self.font_zoom.follow(config.terminal.font.size);
+                self.set_font_size();
+                self.appearance = config.ui.appearance;
                 self.pty_log = loaded.config.pty_log;
                 self.scrollback_lines = loaded.config.session.scrollback_lines;
                 self.worktrees = loaded.config.worktrees;
                 self.default_task_agent = loaded.config.tasks.default_agent;
+                self.layouts = loaded.config.layouts;
+                self.default_task_layout = loaded.config.tasks.layout;
                 self.auto_issues = loaded.config.auto_issues;
+                self.bot_work = loaded.config.bot_work;
                 self.stall = loaded.config.stall;
+                self.compact_session_rows = loaded.config.ui.compact_session_rows;
+                self.session_icons = loaded.config.ui.session_icons;
+                self.crew_shelf = loaded.config.ui.crew_shelf;
+                self.workspace_rack = loaded.config.ui.workspace_rack;
+                self.motion = loaded.config.ui.motion;
+                self.window_edge = loaded.config.ui.window_edge;
                 self.report_check = loaded.config.report.enabled;
                 self.ipc_restricted = loaded.config.ipc.restricted;
                 self.attention = loaded.config.attention;
                 self.keys = loaded.config.keys;
-                let changed = theme != self.theme;
-                self.theme = theme;
-                changed
+                self.theme() != &before
             }
             ConfigEvent::Rejected(warning) => {
                 self.rejected = Some(warning);
@@ -223,6 +401,12 @@ impl Settings {
             .chain(self.not_watched.iter().cloned())
             .chain(self.warnings.iter().map(Warning::to_string))
             .chain(self.role_warnings.iter().map(Warning::to_string))
+            .chain(
+                benterm_config::usable_layouts(&self.layouts, &self.roles)
+                    .1
+                    .iter()
+                    .map(Warning::to_string),
+            )
             .chain(self.auto_repositories.left_out.iter().cloned())
             .chain(self.key_messages.iter().cloned())
             .collect()

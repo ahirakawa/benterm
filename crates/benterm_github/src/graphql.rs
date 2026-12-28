@@ -6,8 +6,8 @@ use serde::Deserialize;
 
 use crate::process::{apply_env, run_bounded, said};
 use crate::{
-    ClosedReason, Epic, Github, GithubError, Issue, IssueRef, IssueState, PullRequest,
-    PullRequestState, Repository, RepositoryIssues,
+    Checks, ClosedReason, Epic, Github, GithubError, Issue, IssueRef, IssueState, LinkedIssue,
+    PullRequest, PullRequestState, Repository, RepositoryIssues,
 };
 
 /// Read-only GraphQL query for an Epic issue, its direct sub-issues (paginated),
@@ -53,6 +53,36 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
           isDraft
           headRefName
           url
+          commits(last: 1) {
+            nodes {
+              commit {
+                statusCheckRollup {
+                  contexts(first: 20) {
+                    checkRunCountsByState {
+                      state
+                      count
+                    }
+                    statusContextCountsByState {
+                      state
+                      count
+                    }
+                    nodes {
+                      __typename
+                      ... on CheckRun {
+                        name
+                        status
+                        conclusion
+                      }
+                      ... on StatusContext {
+                        context
+                        state
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
       subIssues(first: 100, after: $after) {
@@ -101,6 +131,36 @@ query($owner: String!, $name: String!, $number: Int!, $after: String) {
               isDraft
               headRefName
               url
+              commits(last: 1) {
+                nodes {
+                  commit {
+                    statusCheckRollup {
+                      contexts(first: 20) {
+                        checkRunCountsByState {
+                          state
+                          count
+                        }
+                        statusContextCountsByState {
+                          state
+                          count
+                        }
+                        nodes {
+                          __typename
+                          ... on CheckRun {
+                            name
+                            status
+                            conclusion
+                          }
+                          ... on StatusContext {
+                            context
+                            state
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -161,6 +221,92 @@ query($owner: String!, $name: String!, $after: String) {
             isDraft
             headRefName
             url
+            commits(last: 1) {
+              nodes {
+                commit {
+                  statusCheckRollup {
+                    contexts(first: 20) {
+                      checkRunCountsByState {
+                        state
+                        count
+                      }
+                      statusContextCountsByState {
+                        state
+                        count
+                      }
+                      nodes {
+                        __typename
+                        ... on CheckRun {
+                          name
+                          status
+                          conclusion
+                        }
+                        ... on StatusContext {
+                          context
+                          state
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+/// Read-only GraphQL query for one issue, its body, and the pull requests
+/// that close it.
+const ISSUE_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number
+      title
+      state
+      stateReason
+      url
+      body
+      closedByPullRequestsReferences(first: 100, includeClosedPrs: true) {
+        nodes {
+          number
+          state
+          isDraft
+          headRefName
+          url
+          commits(last: 1) {
+            nodes {
+              commit {
+                statusCheckRollup {
+                  contexts(first: 20) {
+                    checkRunCountsByState {
+                      state
+                      count
+                    }
+                    statusContextCountsByState {
+                      state
+                      count
+                    }
+                    nodes {
+                      __typename
+                      ... on CheckRun {
+                        name
+                        status
+                        conclusion
+                      }
+                      ... on StatusContext {
+                        context
+                        state
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -239,6 +385,63 @@ pub(crate) fn fetch_epic(
         "subIssues pagination exceeded limit of {} pages",
         github.max_pages
     )))
+}
+
+/// Fetches the issue `number` of `repository` by itself.
+pub(crate) fn fetch_issue(
+    github: &Github,
+    repository: &Repository,
+    number: u64,
+) -> Result<LinkedIssue, GithubError> {
+    check_auth(github)?;
+    let owner_arg = format!("owner={}", repository.owner);
+    let name_arg = format!("name={}", repository.name);
+    let number_arg = format!("number={number}");
+    let query_arg = format!("query={ISSUE_QUERY}");
+    let output = run_gh(
+        github,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &owner_arg,
+            "-f",
+            &name_arg,
+            "-F",
+            &number_arg,
+            "-f",
+            &query_arg,
+        ],
+    )?;
+    let not_found = || GithubError::IssueNotFound {
+        repository: repository.clone(),
+        number,
+    };
+    let parsed = match parse_graphql_output(&output, repository, Some(number)) {
+        Err(GithubError::EpicNotFound { .. } | GithubError::RepositoryNotFound { .. }) => {
+            return Err(not_found());
+        }
+        other => other?,
+    };
+    let raw = parsed
+        .data
+        .and_then(|data| data.repository)
+        .and_then(|repository| repository.issue)
+        .ok_or_else(not_found)?;
+    Ok(LinkedIssue {
+        number: raw.number,
+        title: raw.title,
+        state: parse_issue_state(&raw.state, raw.state_reason.as_deref())?,
+        url: raw.url,
+        body: raw.body.unwrap_or_default(),
+        closing_prs: raw
+            .closed_by_prs
+            .nodes
+            .into_iter()
+            .flatten()
+            .map(convert_pr)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
 }
 
 /// Fetches all issues in a repository across GraphQL pages.
@@ -370,7 +573,7 @@ pub(crate) fn task_pull_request(
     }
 
     let repo = repository.to_string();
-    let fields = "number,state,isDraft,headRefName,url,isCrossRepository";
+    let fields = "number,state,isDraft,headRefName,url,isCrossRepository,statusCheckRollup";
     let output = match number {
         Some(number) => run_gh(
             github,
@@ -410,7 +613,48 @@ pub(crate) fn task_pull_request(
     }
 }
 
-fn run_gh(github: &Github, arguments: &[&str]) -> Result<Output, GithubError> {
+/// The head branches of the open pull requests of `repository` whose
+/// branch is in the repository itself.
+pub(crate) fn open_pull_request_branches(
+    github: &Github,
+    repository: &Repository,
+) -> Result<Vec<String>, GithubError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Open {
+        head_ref_name: String,
+        is_cross_repository: bool,
+    }
+
+    let repo = repository.to_string();
+    let output = run_gh(
+        github,
+        &[
+            "pr",
+            "list",
+            "--repo",
+            &repo,
+            "--state",
+            "open",
+            "--limit",
+            "1000",
+            "--json",
+            "headRefName,isCrossRepository",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(GithubError::CommandFailed(said("gh", &output)));
+    }
+    let open: Vec<Open> = serde_json::from_slice(&output.stdout)
+        .map_err(|error| GithubError::InvalidResponse(error.to_string()))?;
+    Ok(open
+        .into_iter()
+        .filter(|pull| !pull.is_cross_repository)
+        .map(|pull| pull.head_ref_name)
+        .collect())
+}
+
+pub(crate) fn run_gh(github: &Github, arguments: &[&str]) -> Result<Output, GithubError> {
     let mut command = Command::new("gh");
     command.args(arguments);
     apply_env(&mut command, github.path.as_deref(), &github.env);
@@ -577,6 +821,7 @@ fn convert_pr(raw: RawPullRequest) -> Result<PullRequest, GithubError> {
     Ok(PullRequest {
         number: raw.number,
         state: parse_pr_state(&raw.state, raw.is_draft)?,
+        checks: convert_checks(&raw),
         head_ref_name: raw.head_ref_name,
         url: raw.url,
     })
@@ -695,6 +940,8 @@ struct RawEpicIssue {
     closed_by_prs: NodesConnection<RawPullRequest>,
     #[serde(rename = "subIssues")]
     sub_issues: Option<SubIssuesConnection>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -743,9 +990,169 @@ struct RawPullRequest {
     head_ref_name: String,
     #[serde(default)]
     url: String,
+    /// The checks as `gh pr view --json statusCheckRollup` gives them.
+    #[serde(rename = "statusCheckRollup", default)]
+    rollup: Option<Vec<RawCheck>>,
+    /// The checks as a GraphQL query gives them.
+    #[serde(default)]
+    commits: Option<NodesConnection<RawCommitNode>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
+struct RawCommitNode {
+    commit: RawCommit,
+}
+
+#[derive(Clone, Deserialize)]
+struct RawCommit {
+    #[serde(rename = "statusCheckRollup")]
+    rollup: Option<RawRollup>,
+}
+
+#[derive(Clone, Deserialize)]
+struct RawRollup {
+    contexts: RawContexts,
+}
+
+#[derive(Clone, Deserialize)]
+struct RawContexts {
+    #[serde(rename = "checkRunCountsByState", default)]
+    check_runs: Vec<RawCount>,
+    #[serde(rename = "statusContextCountsByState", default)]
+    status_contexts: Vec<RawCount>,
+    #[serde(default)]
+    nodes: Vec<Option<RawCheck>>,
+}
+
+#[derive(Clone, Deserialize)]
+struct RawCount {
+    state: String,
+    count: usize,
+}
+
+/// A check run, which has a name, a status, and a conclusion once
+/// completed, or a commit status, which has a context and a state.
+#[derive(Clone, Deserialize)]
+pub(crate) struct RawCheck {
+    #[serde(default)]
+    name: Option<String>,
+    /// Where a check run is shown, as `gh pr view` gives it.
+    #[serde(rename = "detailsUrl", default)]
+    details_url: Option<String>,
+    /// Where a commit status is shown, as `gh pr view` gives it.
+    #[serde(rename = "targetUrl", default)]
+    target_url: Option<String>,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Passed,
+    Pending,
+    Failed,
+}
+
+/// How a check whose state, status, or conclusion is `state` came out.
+/// What is not known to have passed or to be running counts as failed.
+fn outcome(state: &str) -> Outcome {
+    match state {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Outcome::Passed,
+        "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" => {
+            Outcome::Pending
+        }
+        _ => Outcome::Failed,
+    }
+}
+
+impl RawCheck {
+    pub(crate) fn outcome(&self) -> Outcome {
+        if let Some(state) = &self.state {
+            return outcome(state);
+        }
+        match self.status.as_deref() {
+            Some("COMPLETED") | None => outcome(self.conclusion.as_deref().unwrap_or("")),
+            Some(status) => outcome(status),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.context.as_deref())
+            .unwrap_or("")
+    }
+
+    /// Where the check is shown, if `gh` said.
+    pub(crate) fn url(&self) -> Option<&str> {
+        self.details_url
+            .as_deref()
+            .or(self.target_url.as_deref())
+            .filter(|url| !url.is_empty())
+    }
+}
+
+/// `name` without the characters that would move or hide what is drawn
+/// after it: control characters, and the marks of direction and width.
+pub(crate) fn shown_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn convert_checks(raw: &RawPullRequest) -> Checks {
+    let mut checks = Checks::default();
+    let add = |checks: &mut Checks, outcome: Outcome, count: usize| match outcome {
+        Outcome::Passed => checks.passed += count,
+        Outcome::Pending => checks.pending += count,
+        Outcome::Failed => checks.failed += count,
+    };
+    let failed_names = |nodes: &mut dyn Iterator<Item = &RawCheck>| -> Vec<String> {
+        nodes
+            .filter(|check| check.outcome() == Outcome::Failed)
+            .map(|check| shown_name(check.name()))
+            .filter(|name| !name.is_empty())
+            .collect()
+    };
+    if let Some(rollup) = &raw.rollup {
+        for check in rollup {
+            add(&mut checks, check.outcome(), 1);
+        }
+        checks.failed_names = failed_names(&mut rollup.iter());
+    }
+    let contexts = raw
+        .commits
+        .as_ref()
+        .and_then(|commits| commits.nodes.iter().flatten().next_back())
+        .and_then(|node| node.commit.rollup.as_ref())
+        .map(|rollup| &rollup.contexts);
+    if let Some(contexts) = contexts {
+        for count in contexts.check_runs.iter().chain(&contexts.status_contexts) {
+            add(&mut checks, outcome(&count.state), count.count);
+        }
+        checks.failed_names = failed_names(&mut contexts.nodes.iter().flatten());
+    }
+    checks
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct NodesConnection<T> {
     #[serde(default = "Vec::new")]

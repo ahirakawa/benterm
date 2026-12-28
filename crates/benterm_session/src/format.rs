@@ -8,6 +8,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::window::WindowPlace;
+
 /// The version this build writes, and the newest one it reads.
 ///
 /// Version 2 added the key of a pane's scrollback to its leaf, and
@@ -62,6 +64,14 @@ pub struct Session {
     /// tasks file has their paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_repositories: Vec<String>,
+    /// The sections of the sidebar that are folded, by their names. A
+    /// value that is not a list of names is read as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "names_or_none"
+    )]
+    pub folded_sections: Vec<String>,
     /// How the session list orders its rows.
     ///
     /// A build from before the choice passes it over, so it does not
@@ -72,6 +82,19 @@ pub struct Session {
         deserialize_with = "order_or_panes"
     )]
     pub session_order: SessionOrder,
+    /// Whether the user opened the rack of the workspaces, which starts
+    /// closed. A build from before the rack passes it over.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rack_open: bool,
+    /// Where the windows were and how they were shown. There is one
+    /// window, the first. A build from before passes them over and
+    /// opens its window as it did, so they do not raise the version.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::window::places_or_none"
+    )]
+    pub windows: Vec<WindowPlace>,
 }
 
 /// How the session list orders its rows.
@@ -107,6 +130,17 @@ pub struct Workspace {
     /// beside the session file has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    /// The place of the pane whose program made the workspace, counted
+    /// as [`PaneAgent::parent`] is: the workspace is that pane's child.
+    /// A build from before passes it over and shows the workspace as any
+    /// other, so it does not raise the version. One that cannot be read
+    /// is read as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub parent: Option<usize>,
 }
 
 /// A tab and its panes.
@@ -248,6 +282,15 @@ pub struct Terminal {
         deserialize_with = "or_default"
     )]
     pub children_behind: Vec<String>,
+    /// The slot of the mark the session list gave the agent of the pane,
+    /// for the same mark after a restart. A build from before passes it
+    /// over. One that cannot be read is read as none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_default"
+    )]
+    pub mark: Option<u32>,
 }
 
 /// The agent a pane ran as, as the child of another pane.
@@ -363,6 +406,18 @@ impl Conversation {
         format!("{} {resume} {id}", self.agent.command())
     }
 
+    /// The command line that takes the conversation up as a new one of
+    /// its own, leaving this one as it is, to be typed into a shell in
+    /// the conversation's folder. `None` for an agent whose
+    /// conversations are not forked.
+    pub fn fork_command(&self) -> Option<String> {
+        match self.agent {
+            Agent::Claude => Some(format!("claude --resume {} --fork-session", self.id)),
+            Agent::Codex => Some(format!("codex fork {}", self.id)),
+            Agent::Antigravity => None,
+        }
+    }
+
     /// The arguments that select this conversation.
     pub fn resume_args(&self) -> [&str; 2] {
         let resume = match self.agent {
@@ -405,6 +460,14 @@ where
 /// Reads the order of the session list, and an order this build does
 /// not know as that of the panes.
 fn order_or_panes<'de, D>(reader: D) -> Result<SessionOrder, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(reader)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn names_or_none<'de, D>(reader: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -664,6 +727,11 @@ impl Session {
         }
         let mut stays = kept.into_iter();
         self.workspaces.retain(|_| stays.next().unwrap_or(false));
+        for workspace in &mut self.workspaces {
+            workspace.parent = workspace
+                .parent
+                .and_then(|parent| places.get(parent).copied().flatten());
+        }
         let tabs = self.workspaces.iter_mut().flat_map(|w| &mut w.tabs);
         for tab in tabs {
             tab.root.for_each_terminal(&mut |terminal| {
@@ -677,7 +745,8 @@ impl Session {
 
     /// Drops an agent whose name is not one or is taken by an earlier
     /// agent, in the order of the panes, and one whose parent is not
-    /// another terminal of the session.
+    /// another terminal of the session. A workspace whose parent is not a
+    /// terminal of another workspace has none.
     fn keep_agents_of_panes(&mut self) {
         fn leaves<'a>(node: &'a mut Node, out: &mut Vec<&'a mut Node>) {
             match node {
@@ -708,6 +777,16 @@ impl Session {
             terminal
                 .children_behind
                 .retain(|name| is_agent_name(name) && names.insert(name.clone()));
+        }
+        // A workspace is the child of a terminal of another workspace.
+        let mut first = 0;
+        for workspace in &mut self.workspaces {
+            let count: usize = workspace.tabs.iter().map(|tab| tab.root.panes()).sum();
+            let own = first..first + count;
+            workspace
+                .parent
+                .take_if(|parent| own.contains(parent) || terminals.get(*parent) != Some(&true));
+            first += count;
         }
     }
 }

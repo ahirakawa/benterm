@@ -5,14 +5,21 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod closed;
+pub mod crew_shelf;
+mod hints;
 mod history;
+mod sections;
 mod shape;
 mod tabs;
 pub mod titlebar;
+pub mod window_edge;
+pub mod workspace_rack;
 mod workspaces;
 
 pub use crate::closed::{ClosedList, KEEP_CLOSED, KEEP_CLOSED_FOR, PanePlace};
+pub use crate::hints::{HiddenHints, Hint};
 pub use crate::history::PaneHistory;
+pub use crate::sections::{FoldedSections, SidebarSection};
 pub use crate::shape::TreeShape;
 pub use crate::tabs::{TabError, TabId, TabList};
 pub use crate::workspaces::is_numbered_name;
@@ -175,6 +182,17 @@ impl PaneTree {
         }
     }
 
+    /// A tree whose single focused pane is `id`, a pane that already has
+    /// its id, as one moved here from the tree of another tab.
+    pub fn with_pane(id: PaneId, min_pane: Size) -> Self {
+        Self {
+            root: Node::Leaf(id),
+            focused: id,
+            zoomed: None,
+            min_pane,
+        }
+    }
+
     /// The smallest pane size the tree keeps.
     pub fn min_pane(&self) -> Size {
         self.min_pane
@@ -324,6 +342,34 @@ impl PaneTree {
         direction: SplitDirection,
         tab: Size,
     ) -> Result<PaneId, LayoutError> {
+        // A refused split leaves a gap in the ids, which is harmless.
+        let new = PaneId::next();
+        self.split_with(id, new, direction, tab)?;
+        Ok(new)
+    }
+
+    /// Splits pane `beside` as [`PaneTree::split`] does, with the pane
+    /// `id` in the new half, and focuses it. `id` is a pane of another
+    /// tree, moved here with its id, and is not in this one. Fails if
+    /// the tab would then be smaller than [`PaneTree::min_size`].
+    pub fn insert(
+        &mut self,
+        id: PaneId,
+        beside: PaneId,
+        direction: SplitDirection,
+        tab: Size,
+    ) -> Result<(), LayoutError> {
+        debug_assert!(!self.contains(id), "pane {id} is in the tree already");
+        self.split_with(beside, id, direction, tab)
+    }
+
+    fn split_with(
+        &mut self,
+        id: PaneId,
+        new: PaneId,
+        direction: SplitDirection,
+        tab: Size,
+    ) -> Result<(), LayoutError> {
         self.check_known(id)?;
         let axis = match direction {
             SplitDirection::Right => Axis::Horizontal,
@@ -332,8 +378,6 @@ impl PaneTree {
         let mut root = self.root.clone();
         root.fix_ratios(Rect::new(0, 0, tab.width, tab.height), self.min_pane);
         let leaf = root.find_mut(id).expect("the pane was checked to exist");
-        // A refused split leaves a gap in the ids, which is harmless.
-        let new = PaneId::next();
         *leaf = Node::Split {
             axis,
             ratio: 0.5,
@@ -347,7 +391,7 @@ impl PaneTree {
         self.root = root;
         self.focused = new;
         self.zoomed = None;
-        Ok(new)
+        Ok(())
     }
 
     /// Moves pane `id` to the `side` of pane `target` in a tab of size

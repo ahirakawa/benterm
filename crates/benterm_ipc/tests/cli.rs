@@ -4,10 +4,11 @@ mod common;
 
 use benterm_ipc::cli::{self, CliEnv};
 use benterm_ipc::{
-    CreateWorkspace, PaneId, ReadAgentHistory, ReadOutput, ReportHook, Request, SendText,
-    SplitDirection, SplitPane,
+    CreateWorkspace, PaneId, PermissionAsk, ReadAgentHistory, ReadOutput, ReportHook, Request,
+    SendText, SplitDirection, SplitPane,
 };
 use common::{MISSING_PANE, TestServer, private_dir, start_server};
+use serde_json::json;
 
 struct Run {
     code: u8,
@@ -536,6 +537,7 @@ fn hook_reports_the_event_of_the_callers_pane_with_what_the_agent_passed() {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         }
     );
 }
@@ -570,6 +572,7 @@ fn hook_reads_the_input_of_antigravity() {
                 agent_id: subagent.map(Into::into),
                 tool_input: None,
                 tool_response: None,
+                ask: None,
             }
         );
     }
@@ -657,6 +660,67 @@ fn hook_keeps_what_other_tools_were_given_to_itself() {
     let hook = reported(&server);
     assert_eq!(hook.tool_name.as_deref(), Some("Bash"));
     assert_eq!((hook.tool_input, hook.tool_response), (None, None));
+}
+
+#[test]
+fn hook_passes_what_a_permission_asks_for_in_a_short_line_without_the_input() {
+    for agent in ["claude", "codex"] {
+        let server = start_server();
+        let input = r#"{"session_id":"s","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"cargo test\n--all","description":"keep me here"}}"#;
+
+        let run = run_with(
+            &pane_env(&server),
+            input,
+            &["hook", "PermissionRequest", "--agent", agent],
+        );
+
+        assert_quiet(&run);
+        let hook = reported(&server);
+        assert_eq!(
+            hook.ask,
+            Some(PermissionAsk {
+                line: "Bash: cargo test --all".into(),
+                whole: true,
+            }),
+            "{agent}"
+        );
+        assert_eq!((hook.tool_input, hook.tool_response), (None, None));
+    }
+}
+
+#[test]
+fn hook_tells_that_it_cut_a_long_ask() {
+    let server = start_server();
+    let command = format!("echo {}; git push --force", "a".repeat(300));
+    let input = json!({
+        "session_id": "s",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+    })
+    .to_string();
+
+    let run = run_with(&pane_env(&server), &input, &["hook", "--agent", "claude"]);
+
+    assert_quiet(&run);
+    let ask = reported(&server).ask.expect("the ask");
+    assert!(!ask.whole);
+    assert_eq!(ask.line.chars().count(), 200);
+    assert!(!ask.line.contains("git push"));
+}
+
+#[test]
+fn hook_says_what_is_asked_only_for_a_permission_of_the_main_thread() {
+    let cases = [
+        r#"{"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+        r#"{"session_id":"s","hook_event_name":"PermissionRequest","agent_id":"a1","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+    ];
+    for input in cases {
+        let server = start_server();
+        let run = run_with(&pane_env(&server), input, &["hook", "--agent", "claude"]);
+        assert_quiet(&run);
+        assert_eq!(reported(&server).ask, None, "{input}");
+    }
 }
 
 #[test]

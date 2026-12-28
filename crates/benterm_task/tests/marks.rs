@@ -233,3 +233,50 @@ fn git_says_whether_the_issues_file_can_get_into_a_commit() {
     let outside = tempfile::tempdir().unwrap();
     assert!(Git::default().in_git(outside.path(), file).is_err());
 }
+
+#[test]
+fn marks_hold_after_the_priority_and_the_times_of_the_issue_change() {
+    use benterm_task::{LocalIssueChange, LocalIssuePriority, NewLocalIssue, change_local_issues};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let new = NewLocalIssue {
+        title: "Login".to_owned(),
+        description: Some("Body".to_owned()),
+        ..NewLocalIssue::default()
+    };
+    change_local_issues(root, LocalIssueChange::Create(new.clone())).unwrap();
+    let store = MarkStore::open(None);
+    let shown = read_local_issues(root).unwrap().issue(1).unwrap().clone();
+    store.set(root, &shown, &[Mark::Implement]).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    change_local_issues(
+        root,
+        LocalIssueChange::SetPriority {
+            number: 1,
+            priority: Some(LocalIssuePriority::High),
+        },
+    )
+    .unwrap();
+    // The form saves the issue as it was, with another priority.
+    let edited = NewLocalIssue {
+        priority: Some(LocalIssuePriority::Low),
+        ..new
+    };
+    let changed = change_local_issues(
+        root,
+        LocalIssueChange::Edit {
+            number: 1,
+            issue: edited,
+        },
+    )
+    .unwrap();
+    let now = changed.issues.issue(1).unwrap();
+    assert_eq!(now.priority, Some(LocalIssuePriority::Low));
+    assert_ne!(now.updated_at_ms, shown.updated_at_ms);
+
+    let marked = store.local_issues(root).unwrap();
+    assert_eq!(marked[0].changed(now), []);
+    assert_eq!(marked[0].marks_for(now), [Mark::Implement]);
+}

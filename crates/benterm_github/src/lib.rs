@@ -1,6 +1,7 @@
 //! Reads GitHub epics, dependencies, and pull requests through read-only GraphQL
 //! queries using the existing `gh` login.
 
+mod failures;
 mod graphql;
 mod process;
 mod remote;
@@ -82,6 +83,77 @@ pub struct PullRequest {
     pub state: PullRequestState,
     pub head_ref_name: String,
     pub url: String,
+    /// The checks of its head commit, as read with it.
+    pub checks: Checks,
+}
+
+/// How the checks of the head commit of a pull request came out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    pub passed: usize,
+    pub pending: usize,
+    pub failed: usize,
+    /// The names of the failed checks that were read, without control
+    /// characters, as anyone may name a check.
+    pub failed_names: Vec<String>,
+}
+
+/// The checks of a pull request in one word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChecksSummary {
+    /// There are none.
+    None,
+    Passing,
+    /// None failed, and some are still running.
+    Pending,
+    /// This many failed.
+    Failing(usize),
+}
+
+impl Checks {
+    pub fn summary(&self) -> ChecksSummary {
+        if self.failed > 0 {
+            ChecksSummary::Failing(self.failed)
+        } else if self.pending > 0 {
+            ChecksSummary::Pending
+        } else if self.passed > 0 {
+            ChecksSummary::Passing
+        } else {
+            ChecksSummary::None
+        }
+    }
+}
+
+/// What is read of a pull request to hand to the agent of its task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestFailures {
+    /// Its failed checks, in the order `gh` gave them.
+    pub checks: Vec<FailedCheck>,
+    /// The review comments the user logged in to `gh` wrote: those on
+    /// lines first, then the bodies of reviews. No one else's are kept.
+    pub own_comments: Vec<OwnReviewComment>,
+}
+
+/// A failed check of a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedCheck {
+    /// Without control characters, as anyone may name a check.
+    pub name: String,
+    /// Where it is shown, without control characters.
+    pub url: Option<String>,
+    /// What its failed steps printed, as anyone may have made it print:
+    /// only for a job of GitHub Actions in the repository whose log could
+    /// be read.
+    pub log: Option<String>,
+}
+
+/// A review comment the user wrote on a pull request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnReviewComment {
+    /// The file it is on; none for the body of a review.
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub body: String,
 }
 
 /// An issue with its dependencies and closing pull requests.
@@ -97,6 +169,19 @@ pub struct Issue {
     pub has_sub_issues: bool,
     pub blocked_by: Vec<IssueRef>,
     pub blocking: Vec<IssueRef>,
+    pub closing_prs: Vec<PullRequest>,
+}
+
+/// One issue read by itself: what a local issue linked to it shows, and
+/// what is copied of it into a new local issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedIssue {
+    pub number: u64,
+    pub title: String,
+    pub state: IssueState,
+    pub url: String,
+    /// As its author wrote it, which may be anyone.
+    pub body: String,
     pub closing_prs: Vec<PullRequest>,
 }
 
@@ -126,6 +211,8 @@ pub enum GithubError {
     Network(String),
     /// The requested Epic issue (or repository) was not found.
     EpicNotFound { repository: Repository, number: u64 },
+    /// The issue, or its repository, was not found or cannot be read.
+    IssueNotFound { repository: Repository, number: u64 },
     /// The requested repository was not found.
     RepositoryNotFound { repository: Repository },
     /// A subprocess exceeded its timeout and was stopped.
@@ -148,6 +235,9 @@ impl fmt::Display for GithubError {
             Self::Network(msg) => write!(f, "could not connect to GitHub: {msg}"),
             Self::EpicNotFound { repository, number } => {
                 write!(f, "epic #{number} was not found in {repository}")
+            }
+            Self::IssueNotFound { repository, number } => {
+                write!(f, "issue #{number} was not found in {repository}")
             }
             Self::RepositoryNotFound { repository } => {
                 write!(f, "repository {repository} was not found")
@@ -231,6 +321,26 @@ impl Github {
         graphql::task_pull_request(self, repository, branch, base, number)
     }
 
+    /// The head branches of the open pull requests of `repository` that
+    /// come from the repository itself, not from a fork.
+    pub fn open_pull_request_branches(
+        &self,
+        repository: &Repository,
+    ) -> Result<Vec<String>, GithubError> {
+        graphql::open_pull_request_branches(self, repository)
+    }
+
+    /// Reads the failed checks of the pull request `number`, with the
+    /// logs of those GitHub Actions ran, and the review comments of the
+    /// user `gh` is logged in as. Only reads.
+    pub fn pull_request_failures(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<PullRequestFailures, GithubError> {
+        failures::pull_request_failures(self, repository, number)
+    }
+
     /// Checks that `gh` is installed and authenticated.
     pub fn check_auth(&self) -> Result<(), GithubError> {
         graphql::check_auth(self)
@@ -244,6 +354,16 @@ impl Github {
         epic_number: u64,
     ) -> Result<Epic, GithubError> {
         graphql::fetch_epic(self, repository, epic_number)
+    }
+
+    /// Reads the issue `number` of `repository` by itself, with its body
+    /// and the pull requests that close it.
+    pub fn fetch_issue(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<LinkedIssue, GithubError> {
+        graphql::fetch_issue(self, repository, number)
     }
 
     /// Reads issues in a repository (paginated), including parent links,

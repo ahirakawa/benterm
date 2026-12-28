@@ -203,18 +203,26 @@ fn shows_a_state(status: AgentStatus) -> bool {
         && matches!(status.state, AgentState::Done | AgentState::Waiting(_))
 }
 
-/// Runs `line` in the shell, which starts the agent; the agent touches
-/// the file `ended` as the last thing before it exits two seconds after
-/// it started. Returns once the file is there.
+/// Runs `line` in the shell, which starts the agent; once its screen
+/// shows its state, the agent is let go, and it touches the file `ended`
+/// as the last thing before it exits. Returns once the file is there,
+/// with the time then on the test's clock.
 fn run_agent_until_it_ends(place: &Place, app: &mut App, line: &str) -> Instant {
-    let ended = place.path("ended");
-    place.claude(&format!("sleep 2; touch '{}'", ended.display()));
+    let (go, ended) = (place.path("go"), place.path("ended"));
+    place.claude(&format!(
+        "while [ ! -e '{}' ]; do sleep 0.05; done; touch '{}'",
+        go.display(),
+        ended.display()
+    ));
     app.type_line(line);
     app.wait_until("the agent's screen to show its state", |app| {
         shows_a_state(app.status())
     });
+    fs::write(&go, "").unwrap();
     app.wait_until("the agent to end", |_| ended.exists());
-    Instant::now()
+    // The view's timers follow this clock. A busy machine makes it fall
+    // behind the real one, never run ahead of it.
+    app.cx.executor().now()
 }
 
 #[gpui::test]
@@ -224,11 +232,8 @@ fn an_agent_that_ends_leaves_the_pane_unknown_without_a_hook(cx: &mut TestAppCon
 
     let ended = run_agent_until_it_ends(&place, &mut app, "claude");
     app.wait_until("the pane to be unknown", |app| app.status() == unknown());
-    assert!(
-        ended.elapsed() < Duration::from_secs(1),
-        "took {:?}",
-        ended.elapsed()
-    );
+    let took = app.cx.executor().now() - ended;
+    assert!(took < Duration::from_secs(1), "took {took:?}");
     // The shell's prompt looks like the agent's prompt box, and the
     // agent's banner is still on the screen.
     app.stays_unknown("the shell is in front");
@@ -243,11 +248,8 @@ fn an_agent_that_ends_with_nothing_printed_after_it_is_noticed_too(cx: &mut Test
     // terminal stays as the agent left it.
     let ended = run_agent_until_it_ends(&place, &mut app, "claude; sleep 100");
     app.wait_until("the pane to be unknown", |app| app.status() == unknown());
-    assert!(
-        ended.elapsed() < Duration::from_secs(1),
-        "took {:?}",
-        ended.elapsed()
-    );
+    let took = app.cx.executor().now() - ended;
+    assert!(took < Duration::from_secs(1), "took {took:?}");
 }
 
 #[gpui::test]
@@ -305,9 +307,13 @@ fn save_a_pane_that_showed_the_agent(place: &Place) {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![Workspace {
             task: None,
+            parent: None,
             name: "Workspace 1".into(),
             color: Some(0),
             selected_tab: 0,
@@ -348,4 +354,129 @@ fn a_restored_pane_is_unknown_until_an_agent_comes_to_the_front(cx: &mut TestApp
     place.claude("sleep 100");
     app.type_line("claude");
     app.wait_until("the agent", |app| app.status().agent == Some("claude"));
+}
+
+impl Place {
+    /// Puts an executable `name` on the shells' PATH that runs `script`.
+    fn program(&self, name: &str, script: &str) {
+        let path = self.root.join("bin").join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A made-up OpenCode or Pi under `command` tells each of `states` with
+/// OSC 7501 and goes on to the next once the test has seen it in the
+/// pane's status.
+fn each_state_told_shows(
+    cx: &mut TestAppContext,
+    command: &str,
+    agent: &'static str,
+    states: &[(&str, AgentState)],
+) {
+    let place = Place::new();
+    let mut app = open(&place, cx);
+    let mut script = String::from("printf 'made-up agent\\r\\n'\n");
+    for (step, (body, _)) in states.iter().enumerate() {
+        let next = place.path(&format!("next-{step}"));
+        script.push_str(&format!(
+            "printf '\\033]7501;{body}:app={agent}\\033\\\\'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            next.display()
+        ));
+    }
+    script.push_str("sleep 100");
+    place.program(command, &script);
+    app.type_line(command);
+    for (step, (body, state)) in states.iter().enumerate() {
+        app.wait_until(&format!("{agent} to show {body}"), |app| {
+            app.status()
+                == AgentStatus {
+                    agent: Some(agent),
+                    state: *state,
+                }
+        });
+        fs::write(place.path(&format!("next-{step}")), "").unwrap();
+    }
+}
+
+#[gpui::test]
+fn each_state_a_made_up_opencode_tells_shows_in_its_pane(cx: &mut TestAppContext) {
+    each_state_told_shows(
+        cx,
+        "opencode",
+        "opencode",
+        &[
+            ("state=working", AgentState::Working),
+            (
+                "state=blocked:kind=permission",
+                AgentState::Waiting(benterm_agent::WaitReason::Permission),
+            ),
+            (
+                "state=blocked:kind=question",
+                AgentState::Waiting(benterm_agent::WaitReason::Question),
+            ),
+            ("state=working", AgentState::Working),
+            // What it tells after a turn when it does not tell results.
+            ("state=idle", AgentState::Unknown),
+            ("state=working", AgentState::Working),
+            ("state=done", AgentState::Done),
+            ("state=working", AgentState::Working),
+            ("state=error", AgentState::Error),
+        ],
+    );
+}
+
+#[gpui::test]
+fn each_state_a_made_up_pi_tells_shows_in_its_pane(cx: &mut TestAppContext) {
+    each_state_told_shows(
+        cx,
+        "pi",
+        "pi",
+        &[
+            ("state=idle", AgentState::Done),
+            ("state=working", AgentState::Working),
+            (
+                "state=blocked:kind=permission",
+                AgentState::Waiting(benterm_agent::WaitReason::Permission),
+            ),
+            (
+                "state=blocked:kind=question",
+                AgentState::Waiting(benterm_agent::WaitReason::Question),
+            ),
+            ("state=done", AgentState::Done),
+            ("state=working", AgentState::Working),
+            ("state=error", AgentState::Error),
+        ],
+    );
+}
+
+/// Another program called `opencode` or `pi`, or one of them that does
+/// not tell its state, shows a screen like another agent's: the pane
+/// names the agent and shows no state.
+#[gpui::test]
+fn a_program_of_the_same_name_that_tells_nothing_shows_no_state(cx: &mut TestAppContext) {
+    let place = Place::new();
+    let mut app = open(&place, cx);
+    let screen = CLAUDE_SCREEN.join("\\r\\n");
+    for (step, command) in ["opencode", "pi"].into_iter().enumerate() {
+        let go = place.path(&format!("go-{step}"));
+        place.program(
+            command,
+            &format!(
+                "printf '\\033[H\\033[2J{screen}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done",
+                go.display()
+            ),
+        );
+        app.type_line(command);
+        app.wait_until(&format!("{command} in front"), |app| {
+            app.status().agent == Some(command)
+        });
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            assert_eq!(app.status().state, AgentState::Unknown, "{command}");
+            app.pass_time();
+        }
+        fs::write(&go, "").unwrap();
+        app.wait_until("the shell again", |app| app.status() == unknown());
+    }
 }

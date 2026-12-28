@@ -144,3 +144,170 @@ fn a_folder_cannot_be_shown_as_a_file() {
     let preview = read_preview(dir.path(), PREVIEW_LIMIT);
     assert_eq!(preview.content, Content::NotRegularFile);
 }
+
+#[path = "../../benterm_media/tests/common/pdf.rs"]
+mod pdf;
+
+use benterm_ui::file_preview::{Failure, Format, MEDIA_LIMITS};
+
+/// A PNG of `width` by `height` pixels.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba([9, 99, 199, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+/// A JPEG of `width` by `height` pixels.
+fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(width, height, image::Rgb([9, 99, 199]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[test]
+fn an_image_is_shown_with_its_format_and_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.png");
+    fs::write(&path, png(5, 3)).unwrap();
+    let preview = read_preview(&path, PREVIEW_LIMIT);
+    let Content::Image(image) = &preview.content else {
+        panic!("not an image: {:?}", preview.content);
+    };
+    assert_eq!(image.format, Format::Png);
+    assert_eq!((image.width, image.height), (5, 3));
+    assert!(!preview.truncated);
+}
+
+/// The whole image is read, not only the start that text is cut to.
+#[test]
+fn an_image_larger_than_the_start_of_text_is_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("photo.png");
+    let bytes = png(64, 64);
+    fs::write(&path, &bytes).unwrap();
+    let preview = read_preview(&path, 16);
+    assert!(
+        matches!(preview.content, Content::Image(_)),
+        "{:?}",
+        preview.content
+    );
+    assert!(!preview.truncated);
+    assert_eq!(preview.size, bytes.len() as u64);
+}
+
+#[test]
+fn the_format_comes_from_the_contents_and_not_the_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let jpeg_as_png = dir.path().join("photo.png");
+    fs::write(&jpeg_as_png, jpeg(4, 2)).unwrap();
+    let Content::Image(image) = read_preview(&jpeg_as_png, PREVIEW_LIMIT).content else {
+        panic!("a JPEG named .png is not shown as an image");
+    };
+    assert_eq!(image.format, Format::Jpeg);
+
+    let text_as_jpg = dir.path().join("photo.jpg");
+    fs::write(&text_as_jpg, "not a photo\n").unwrap();
+    assert_eq!(
+        read_preview(&text_as_jpg, PREVIEW_LIMIT).content,
+        Content::Text("not a photo\n".into())
+    );
+
+    let png_as_pdf = dir.path().join("paper.pdf");
+    fs::write(&png_as_pdf, png(2, 2)).unwrap();
+    assert!(matches!(
+        read_preview(&png_as_pdf, PREVIEW_LIMIT).content,
+        Content::Image(_)
+    ));
+
+    let binary_as_pdf = dir.path().join("other.pdf");
+    fs::write(&binary_as_pdf, [0u8, 1, 2, 3, 255]).unwrap();
+    assert_eq!(
+        read_preview(&binary_as_pdf, PREVIEW_LIMIT).content,
+        Content::NotText
+    );
+}
+
+#[test]
+fn a_broken_image_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.png");
+    let mut bytes = png(8, 8);
+    bytes.truncate(bytes.len() / 2);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        read_preview(&path, PREVIEW_LIMIT).content,
+        Content::NotShown(Failure::Broken {
+            format: Format::Png
+        })
+    );
+}
+
+#[test]
+fn an_image_over_the_limit_of_pixels_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide.png");
+    fs::write(&path, png(MEDIA_LIMITS.side + 1, 1)).unwrap();
+    assert_eq!(
+        read_preview(&path, PREVIEW_LIMIT).content,
+        Content::NotShown(Failure::TooManyPixels {
+            width: MEDIA_LIMITS.side + 1,
+            height: 1,
+            limit: MEDIA_LIMITS.side,
+        })
+    );
+}
+
+/// A file over the limit is not read: only its start, to tell its format.
+#[test]
+fn a_file_over_the_limit_says_why_and_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.png");
+    fs::write(&path, png(2, 2)).unwrap();
+    // A sparse file, which takes no room on the disk.
+    let size = MEDIA_LIMITS.file_bytes + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let preview = read_preview(&path, PREVIEW_LIMIT);
+    assert_eq!(
+        preview.content,
+        Content::NotShown(Failure::FileTooLarge {
+            size,
+            limit: MEDIA_LIMITS.file_bytes,
+        })
+    );
+    assert_eq!(preview.size, size);
+}
+
+#[test]
+fn a_pdf_shows_its_first_page_and_how_many_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.pdf");
+    fs::write(&path, pdf::pdf(&[(100, 100), (100, 50), (50, 100)])).unwrap();
+    let preview = read_preview(&path, PREVIEW_LIMIT);
+    let Content::Pdf { page, .. } = &preview.content else {
+        panic!("not a PDF: {:?}", preview.content);
+    };
+    assert_eq!((page.index, page.count), (0, 3));
+    assert!(!preview.truncated);
+}
+
+#[test]
+fn a_broken_pdf_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paper.pdf");
+    fs::write(&path, "%PDF-1.7\nthis is no PDF\n").unwrap();
+    assert_eq!(
+        read_preview(&path, PREVIEW_LIMIT).content,
+        Content::NotShown(Failure::Broken {
+            format: Format::Pdf
+        })
+    );
+}

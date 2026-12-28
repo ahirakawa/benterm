@@ -1,7 +1,9 @@
 //! Themes of Ghostty and color presets of iTerm2 turned into the tables
 //! of the settings.
 
-use benterm_config::{Config, Rgba, ThemeFormat, import_theme, parse};
+use benterm_config::{
+    Appearance, Config, Rgba, ThemeFormat, import_theme, import_theme_for, parse,
+};
 
 const GHOSTTY: &str = "\
 # A made-up theme.
@@ -289,4 +291,50 @@ fn the_dim_text_of_the_default_palette_can_be_read() {
         let ratio = contrast(color, palette.background);
         assert!(ratio >= READABLE, "{key} {color}: {ratio}");
     }
+}
+
+#[test]
+fn a_theme_can_be_imported_into_the_light_or_the_dark_set() {
+    let base = import_theme("made-up", GHOSTTY).unwrap();
+    for (appearance, table) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+        let theme = import_theme_for("made-up", GHOSTTY, Some(appearance)).unwrap();
+        assert!(
+            theme.toml.contains(&format!("\n[{table}.palette]\n")),
+            "{}",
+            theme.toml
+        );
+        assert!(
+            theme
+                .toml
+                .contains(&format!("\n[{table}.colors.terminal]\n")),
+            "{}",
+            theme.toml
+        );
+        assert!(!theme.toml.contains("\n[palette]\n"), "{}", theme.toml);
+        assert!(
+            !theme.toml.contains("\n[colors.terminal]\n"),
+            "{}",
+            theme.toml
+        );
+
+        let loaded = parse(&theme.toml).unwrap();
+        assert_eq!(loaded.warnings, vec![]);
+        let config = loaded.config;
+        let shown = config.for_appearance(appearance);
+        assert_eq!(shown.colors.terminal.background, hex("#202020"));
+        assert_eq!(shown.colors.terminal.red, hex("#c03030"));
+        // The other set keeps the colors of today.
+        let other = match appearance {
+            Appearance::Light => Appearance::Dark,
+            Appearance::Dark => Appearance::Light,
+        };
+        let other = config.for_appearance(other);
+        assert_eq!(other.palette, Config::default().palette);
+        assert_eq!(other.colors, Config::default().colors);
+        // The same colors as without a set, only under another table.
+        let plain = parse(&base.toml).unwrap().config;
+        assert_eq!(shown.palette, plain.palette);
+        assert_eq!(shown.colors, plain.colors);
+    }
+    assert_eq!(import_theme_for("made-up", GHOSTTY, None).unwrap(), base);
 }

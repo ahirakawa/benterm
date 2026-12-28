@@ -218,9 +218,13 @@ fn session(tabs: Vec<Tab>) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![Workspace {
             task: None,
+            parent: None,
             name: "Workspace 1".into(),
             color: Some(0),
             selected_tab: 0,
@@ -320,7 +324,7 @@ fn a_restored_agent_is_the_child_of_its_parent_s_new_pane_and_the_parent_is_told
             status: None,
         })
         .unwrap();
-    assert_eq!(accepted.parent.get(), parent);
+    assert_eq!(accepted.parent.map(ApiPaneId::get), Some(parent));
     app.wait_until("the report", |app| {
         app.received(parent).contains("done again")
     });

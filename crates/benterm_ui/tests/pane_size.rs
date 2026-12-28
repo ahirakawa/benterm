@@ -691,10 +691,14 @@ fn the_panes_behind_of_a_restored_session_are_fitted_with_the_first_frame(cx: &m
         selected_workspace: 0,
         workspaces_made: 2,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![
             Workspace {
                 task: None,
+                parent: None,
                 name: "shown".into(),
                 color: None,
                 selected_tab: 0,
@@ -702,6 +706,7 @@ fn the_panes_behind_of_a_restored_session_are_fitted_with_the_first_frame(cx: &m
             },
             Workspace {
                 task: None,
+                parent: None,
                 name: "behind".into(),
                 color: None,
                 selected_tab: 0,

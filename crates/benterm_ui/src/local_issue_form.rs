@@ -1,16 +1,16 @@
 //! The form for a local issue: its title, its description, the issue it
-//! is a part of and the issues to be done before it. It makes a new
+//! is a part of, the issues to be done before it and its priority. It makes a new
 //! issue of the local issues file of a repository, or says an issue of
 //! the file anew.
 //!
 //! Tab and Shift-Tab move between the fields, Enter saves and Escape
-//! gives up; in the description Enter starts a line and Cmd-Enter
+//! gives up; on the priority the left and right arrows choose another; in the description Enter starts a line and Cmd-Enter
 //! saves. When the issue cannot be saved the form stays and says why.
 //!
 //! What was written in a form that is closed without saving is kept by
 //! the view it is in, and is there when the same form opens again.
 
-use benterm_task::NewLocalIssue;
+use benterm_task::{LocalIssuePriority, NewLocalIssue};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
@@ -28,10 +28,15 @@ actions!(
         /// Moves the keyboard to the field before.
         PreviousIssueField,
         SubmitIssue,
+        /// Chooses the priority on the left or on the right.
+        PreviousIssuePriority,
+        NextIssuePriority,
     ]
 );
 
 const KEY_CONTEXT: &str = "LocalIssueForm";
+/// The priority field, which has the keyboard without being a text.
+const PRIORITY_CONTEXT: &str = "LocalIssuePriority";
 const WIDTH: f32 = 480.;
 /// The least height of the field for the description, with its name.
 const DESCRIPTION_MIN_HEIGHT: f32 = 84.;
@@ -43,6 +48,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PreviousIssueField, form),
         // From any field; the field of several lines takes it itself.
         KeyBinding::new("cmd-enter", SubmitIssue, form),
+        KeyBinding::new("left", PreviousIssuePriority, Some(PRIORITY_CONTEXT)),
+        KeyBinding::new("right", NextIssuePriority, Some(PRIORITY_CONTEXT)),
+        KeyBinding::new("enter", SubmitIssue, Some(PRIORITY_CONTEXT)),
     ]);
 }
 
@@ -70,13 +78,31 @@ enum Field {
     Description,
     Parent,
     BlockedBy,
+    Priority,
 }
 
-const ORDER: [Field; 4] = [
+/// The fields that are texts.
+const TEXTS: [Field; 4] = [
     Field::Title,
     Field::Description,
     Field::Parent,
     Field::BlockedBy,
+];
+
+const ORDER: [Field; 5] = [
+    Field::Title,
+    Field::Description,
+    Field::Parent,
+    Field::BlockedBy,
+    Field::Priority,
+];
+
+/// The priorities to choose from, from the left.
+const PRIORITIES: [Option<LocalIssuePriority>; 4] = [
+    Some(LocalIssuePriority::High),
+    Some(LocalIssuePriority::Normal),
+    Some(LocalIssuePriority::Low),
+    None,
 ];
 
 /// The numbers `text` names: `2, #3` and `2 3` are #2 and #3.
@@ -101,11 +127,13 @@ fn numbers_text(numbers: &[u64]) -> String {
 }
 
 /// What was written in a form that was closed, for the fields in the
-/// order of [`ORDER`]. A field that was left alone has none: the issue
+/// order of [`TEXTS`]. A field that was left alone has none: the issue
 /// may have changed by the time the form opens again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IssueDraft {
-    texts: [Option<String>; ORDER.len()],
+    texts: [Option<String>; TEXTS.len()],
+    /// The priority, when another was chosen.
+    priority: Option<Option<LocalIssuePriority>>,
     /// The field that had the keyboard.
     focused: Option<Field>,
 }
@@ -113,7 +141,7 @@ pub(crate) struct IssueDraft {
 impl IssueDraft {
     /// Whether the same was written in both.
     pub(crate) fn says_the_same(&self, other: &Self) -> bool {
-        self.texts == other.texts
+        self.texts == other.texts && self.priority == other.priority
     }
 }
 
@@ -121,8 +149,12 @@ impl IssueDraft {
 pub struct LocalIssueForm {
     kind: IssueFormKind,
     /// What the fields hold when nothing is written in them, in the
-    /// order of [`ORDER`].
-    defaults: [String; ORDER.len()],
+    /// order of [`TEXTS`].
+    defaults: [String; TEXTS.len()],
+    /// The priority the form starts with.
+    default_priority: Option<LocalIssuePriority>,
+    priority: Option<LocalIssuePriority>,
+    priority_focus: FocusHandle,
     /// The form holds a draft, which can be cleared.
     from_draft: bool,
     /// Where the keyboard goes when the form opens.
@@ -156,8 +188,9 @@ impl LocalIssueForm {
             numbers_text(&issue.blocked_by),
         ];
         let from_draft = draft.is_some();
-        let (written, focused) =
-            draft.map_or_else(Default::default, |draft| (draft.texts, draft.focused));
+        let (written, chosen, focused) = draft.map_or_else(Default::default, |draft| {
+            (draft.texts, draft.priority, draft.focused)
+        });
         // A draft is gone on with, so typing does not take the place of
         // its texts.
         let drawn = |editor: NameEditor| {
@@ -199,6 +232,9 @@ impl LocalIssueForm {
         Self {
             kind,
             defaults,
+            default_priority: issue.priority,
+            priority: chosen.unwrap_or(issue.priority),
+            priority_focus: cx.focus_handle(),
             from_draft,
             first: focused.unwrap_or(Field::Title),
             title,
@@ -236,6 +272,11 @@ impl LocalIssueForm {
         self.blocked_by.read(cx).text().to_owned()
     }
 
+    /// The priority chosen.
+    pub fn priority(&self) -> Option<LocalIssuePriority> {
+        self.priority
+    }
+
     /// Why the issue was not saved, while the form says so.
     pub fn error(&self) -> Option<String> {
         self.error.clone()
@@ -247,17 +288,35 @@ impl LocalIssueForm {
         cx.notify();
     }
 
+    /// The editor of a field of [`TEXTS`].
     fn editor(&self, field: Field) -> &Entity<NameEditor> {
         match field {
             Field::Title => &self.title,
             Field::Description => &self.description,
             Field::Parent => &self.parent,
-            Field::BlockedBy => &self.blocked_by,
+            Field::BlockedBy | Field::Priority => &self.blocked_by,
         }
     }
 
     fn focus_of(&self, field: Field, cx: &App) -> FocusHandle {
-        self.editor(field).read(cx).focus_handle().clone()
+        match field {
+            Field::Priority => self.priority_focus.clone(),
+            _ => self.editor(field).read(cx).focus_handle().clone(),
+        }
+    }
+
+    fn choose(&mut self, priority: Option<LocalIssuePriority>, cx: &mut Context<Self>) {
+        self.priority = priority;
+        cx.notify();
+    }
+
+    /// Chooses the priority `by` steps to the right, round the end.
+    fn step_priority(&mut self, by: usize, cx: &mut Context<Self>) {
+        let at = PRIORITIES
+            .iter()
+            .position(|priority| *priority == self.priority)
+            .unwrap_or(0);
+        self.choose(PRIORITIES[(at + by) % PRIORITIES.len()], cx);
     }
 
     fn focused(&self, window: &Window, cx: &App) -> Option<Field> {
@@ -274,19 +333,22 @@ impl LocalIssueForm {
     /// What is written in the form, when it is more than the form wrote
     /// itself. Without a window it is not known where the keyboard is.
     pub(crate) fn draft(&self, window: Option<&Window>, cx: &App) -> Option<IssueDraft> {
-        let mut texts = ORDER.map(|field| Some(self.editor(field).read(cx).text().to_owned()));
+        let mut texts = TEXTS.map(|field| Some(self.editor(field).read(cx).text().to_owned()));
         for (text, default) in texts.iter_mut().zip(&self.defaults) {
             text.take_if(|text| text == default);
         }
-        texts.iter().any(Option::is_some).then(|| IssueDraft {
+        let priority = (self.priority != self.default_priority).then_some(self.priority);
+        (texts.iter().any(Option::is_some) || priority.is_some()).then(|| IssueDraft {
             texts,
+            priority,
             focused: window.and_then(|window| self.focused(window, cx)),
         })
     }
 
     /// Puts the form back to what it holds when nothing is written in it.
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (field, text) in ORDER.into_iter().zip(&self.defaults) {
+        self.priority = self.default_priority;
+        for (field, text) in TEXTS.into_iter().zip(&self.defaults) {
             let editor = self.editor(field).clone();
             editor.update(cx, |editor, cx| editor.replace_all(text, cx));
         }
@@ -330,6 +392,11 @@ impl LocalIssueForm {
             description,
             parent,
             blocked_by,
+            priority: self.priority,
+            // The form says nothing of the link, and an edit keeps it.
+            github: None,
+            // The user writes it, and an edit keeps the bot's name.
+            bot: None,
         }));
         cx.notify();
     }
@@ -387,6 +454,71 @@ impl LocalIssueForm {
                     cx.notify();
                 }),
             )
+    }
+
+    /// The priority under its name: a button for each, the one chosen
+    /// filled. The row takes the keyboard as a field does.
+    fn priority_row(
+        &self,
+        focused: Option<Field>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let has_keyboard = focused == Some(Field::Priority);
+        let mut buttons = div()
+            .flex()
+            .gap(px(4.))
+            .p(px(2.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .border_1()
+            .border_color(hsla(if has_keyboard {
+                theme.accent
+            } else {
+                theme.input_border
+            }));
+        for priority in PRIORITIES {
+            let label = priority.map_or("なし", LocalIssuePriority::label);
+            let id: &'static str = match priority {
+                Some(LocalIssuePriority::High) => "issue-form-priority-High",
+                Some(LocalIssuePriority::Normal) => "issue-form-priority-Normal",
+                Some(LocalIssuePriority::Low) => "issue-form-priority-Low",
+                None => "issue-form-priority-none",
+            };
+            buttons = buttons.child(
+                self.button(id, label, self.priority == priority)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            window.focus(&this.priority_focus, cx);
+                            this.choose(priority, cx);
+                        }),
+                    ),
+            );
+        }
+        div()
+            .id("issue-field-priority")
+            .debug_selector(|| "issue-field-priority".into())
+            .key_context(PRIORITY_CONTEXT)
+            .track_focus(&self.priority_focus)
+            .on_action(cx.listener(|this, _: &PreviousIssuePriority, _, cx| {
+                this.step_priority(PRIORITIES.len() - 1, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextIssuePriority, _, cx| this.step_priority(1, cx)))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(px(crate::theme::small_text(theme.font_size)))
+                    .text_color(hsla(if has_keyboard {
+                        theme.text
+                    } else {
+                        theme.secondary_text
+                    }))
+                    .child("優先度（←→ で選ぶ）"),
+            )
+            .child(div().flex().child(buttons))
     }
 
     fn button(
@@ -455,6 +587,7 @@ impl Render for LocalIssueForm {
             )
             .flex_1()
             .min_w_0();
+        let priority = self.priority_row(focused, cx);
         let theme = &self.theme;
         let (heading, save) = match self.kind {
             IssueFormKind::NewEpic => ("Epic を作る".to_owned(), "作成  ⌘↵"),
@@ -536,6 +669,7 @@ impl Render for LocalIssueForm {
                     .child(title)
                     .child(description)
                     .child(div().flex().gap(px(10.)).child(parent).child(blocked_by))
+                    .child(priority)
                     .children(error),
             )
             .child(

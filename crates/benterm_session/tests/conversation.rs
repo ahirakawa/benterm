@@ -8,9 +8,13 @@ fn one_tab(terminal: Terminal) -> Session {
         selected_workspace: 0,
         workspaces_made: 1,
         folded_repositories: Vec::new(),
+        folded_sections: Vec::new(),
         session_order: benterm_session::SessionOrder::Panes,
+        rack_open: false,
+        windows: Vec::new(),
         workspaces: vec![Workspace {
             task: None,
+            parent: None,
             name: "Workspace 1".into(),
             color: Some(0),
             selected_tab: 0,
@@ -202,4 +206,19 @@ fn the_command_that_takes_a_conversation_up_again() {
         antigravity.resume_command(),
         format!("agy --conversation {id}")
     );
+}
+
+#[test]
+fn the_command_that_forks_a_conversation() {
+    let claude = Conversation::new(Agent::Claude, "abc").unwrap();
+    assert_eq!(
+        claude.fork_command().as_deref(),
+        Some("claude --resume abc --fork-session")
+    );
+    let id = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+    let codex = Conversation::new(Agent::Codex, id).unwrap();
+    assert_eq!(codex.fork_command(), Some(format!("codex fork {id}")));
+    // Antigravity keeps its conversations in SQLite, which is not read.
+    let antigravity = Conversation::new(Agent::Antigravity, id).unwrap();
+    assert_eq!(antigravity.fork_command(), None);
 }

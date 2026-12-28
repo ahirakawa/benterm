@@ -1,4 +1,4 @@
-use benterm_config::{Config, Loaded, Problem, Rgba, Warning, load, parse};
+use benterm_config::{ClipboardWrite, Config, Loaded, Problem, Rgba, Warning, load, parse};
 
 fn color(s: &str) -> Rgba {
     s.parse().unwrap()
@@ -69,6 +69,9 @@ fn a_partial_file_overrides_only_what_it_sets() {
     assert_eq!(loaded.warnings, vec![]);
     let mut expected = Config::default();
     expected.colors.tab.text = color("#ff0000");
+    // The light and the dark colors are those of the file, too.
+    expected.light.colors.tab.text = color("#ff0000");
+    expected.dark.colors.tab.text = color("#ff0000");
     expected.terminal.font.size = 14.0;
     assert_eq!(loaded.config, expected);
 }
@@ -299,6 +302,26 @@ fn option_as_meta_that_is_not_a_boolean_falls_back_and_warns() {
 }
 
 #[test]
+fn images_are_shown_unless_turned_off() {
+    assert!(Config::default().terminal.images);
+    let loaded = ok("[terminal]\nimages = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.terminal.images);
+
+    let loaded = ok("[terminal]\nimages = \"no\"\n");
+    assert!(loaded.config.terminal.images);
+    assert_eq!(
+        loaded.warnings,
+        vec![warning(
+            "terminal.images",
+            Problem::WrongType {
+                expected: "true or false"
+            }
+        )]
+    );
+}
+
+#[test]
 fn workspace_icon_colors_can_be_set() {
     let c =
         ok("[palette]\naccent = \"#ff0000\"\n[colors.workspace]\nicon_2 = \"#010203\"\n").config;
@@ -355,4 +378,96 @@ fn an_unfocused_pane_dim_out_of_range_falls_back_and_warns() {
             Problem::OutOfRange { min: 0.0, max: 1.0 }
         )]
     );
+}
+
+#[test]
+fn clipboard_write_asks_by_default() {
+    assert_eq!(
+        Config::default().terminal.clipboard_write,
+        ClipboardWrite::Ask
+    );
+}
+
+#[test]
+fn clipboard_write_can_be_allowed_or_denied() {
+    for (text, value) in [
+        ("ask", ClipboardWrite::Ask),
+        ("allow", ClipboardWrite::Allow),
+        ("deny", ClipboardWrite::Deny),
+    ] {
+        let loaded = ok(&format!("[terminal]\nclipboard_write = \"{text}\"\n"));
+        assert_eq!(loaded.warnings, vec![]);
+        assert_eq!(loaded.config.terminal.clipboard_write, value);
+    }
+}
+
+#[test]
+fn clipboard_write_of_another_value_asks_and_warns() {
+    for text in ["\"always\"", "true"] {
+        let loaded = ok(&format!("[terminal]\nclipboard_write = {text}\n"));
+        assert_eq!(loaded.config.terminal.clipboard_write, ClipboardWrite::Ask);
+        assert_eq!(
+            loaded.warnings,
+            vec![warning(
+                "terminal.clipboard_write",
+                Problem::WrongType {
+                    expected: "\"ask\", \"allow\" or \"deny\""
+                }
+            )]
+        );
+    }
+}
+
+#[test]
+fn the_retired_setting_of_cpu_and_memory_is_passed_over_without_a_warning() {
+    let loaded = ok("[ui]\nsession_cpu_memory = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+}
+
+#[test]
+fn the_session_rows_are_compact_only_when_asked() {
+    assert!(!Config::default().ui.compact_session_rows);
+    let loaded = ok("[ui]\ncompact_session_rows = true\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(loaded.config.ui.compact_session_rows);
+}
+
+#[test]
+fn the_sessions_and_bots_have_icons_unless_turned_off() {
+    assert!(Config::default().ui.session_icons);
+    let loaded = ok("[ui]\nsession_icons = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.ui.session_icons);
+}
+
+#[test]
+fn the_shelf_of_sessions_and_bots_is_on_unless_turned_off() {
+    assert!(Config::default().ui.crew_shelf);
+    let loaded = ok("[ui]\ncrew_shelf = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.ui.crew_shelf);
+}
+
+#[test]
+fn the_rack_of_workspaces_is_on_unless_turned_off() {
+    assert!(Config::default().ui.workspace_rack);
+    let loaded = ok("[ui]\nworkspace_rack = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.ui.workspace_rack);
+}
+
+#[test]
+fn things_stay_still_unless_motion_is_turned_on() {
+    assert!(!Config::default().ui.motion);
+    let loaded = ok("[ui]\nmotion = true\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(loaded.config.ui.motion);
+}
+
+#[test]
+fn the_edge_of_the_window_is_on_unless_turned_off() {
+    assert!(Config::default().ui.window_edge);
+    let loaded = ok("[ui]\nwindow_edge = false\n");
+    assert_eq!(loaded.warnings, vec![]);
+    assert!(!loaded.config.ui.window_edge);
 }

@@ -3,12 +3,15 @@
 //! peek, the programs in front of the panes, and the buttons that split
 //! and zoom a pane. Each is drawn in one
 //! color of the theme, so the shapes are what tells them apart; the
-//! programs alone have a mark on a square of their own color.
+//! programs alone have a mark on a square of their own color, and the
+//! marks of the sessions are in the colors the theme gives them.
 
 use gpui::{
     AnyElement, Bounds, Hsla, IntoElement, LineCap, LineJoin, PathBuilder, PathStyle, Pixels,
     StrokeOptions, Styled, Window, canvas, fill, point, px,
 };
+
+use benterm_characters::session_mark::{Piece, SessionMark};
 
 use crate::program_icon::ProgramIcon;
 use crate::session_rows::AgentIcon;
@@ -433,6 +436,77 @@ pub(crate) fn program(icon: ProgramIcon, square: Hsla, on: Hsla, side: f32) -> i
                     dot.close();
                     if let Ok(path) = dot.build() {
                         window.paint_path(path, on);
+                    }
+                }
+            }
+        },
+    )
+    .flex_none()
+    .size(px(side))
+}
+
+/// The share of the side the corners of the square of a session's mark
+/// are rounded by: rounder than a program's, and never a circle, which
+/// is a bot's.
+const SESSION_CORNER: f32 = 4. / 16.;
+
+/// The mark of a session, `side` points wide and high: its shape filled
+/// with `color` on a square of `tint` with round corners, and its
+/// pattern cut into the shape in `cut`.
+pub(crate) fn session_mark(
+    mark: SessionMark,
+    color: Hsla,
+    tint: Hsla,
+    cut: Hsla,
+    side: f32,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            window.paint_quad(fill(bounds, tint).corner_radii(px(side * SESSION_CORNER)));
+            let scale = f32::from(bounds.size.width) / 16.;
+            let at = |(x, y): (f32, f32)| bounds.origin + point(px(x * scale), px(y * scale));
+            let filled = |window: &mut Window, points: &[(f32, f32)], color: Hsla| {
+                let Some((first, rest)) = points.split_first() else {
+                    return;
+                };
+                let mut shape = PathBuilder::fill();
+                shape.move_to(at(*first));
+                for next in rest {
+                    shape.line_to(at(*next));
+                }
+                shape.close();
+                if let Ok(path) = shape.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            filled(window, &mark.shape.outline(), color);
+            for piece in mark.pattern.pieces(mark.shape) {
+                match piece {
+                    Piece::Fill(points) => filled(window, &points, cut),
+                    Piece::Line(points, closed) => {
+                        let Some((first, rest)) = points.split_first() else {
+                            continue;
+                        };
+                        let width = 1.5 * scale;
+                        let mut line = PathBuilder::stroke(px(width)).with_style(
+                            PathStyle::Stroke(StrokeOptions {
+                                line_width: width,
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Default::default()
+                            }),
+                        );
+                        line.move_to(at(*first));
+                        for next in rest {
+                            line.line_to(at(*next));
+                        }
+                        if closed {
+                            line.close();
+                        }
+                        if let Ok(path) = line.build() {
+                            window.paint_path(path, cut);
+                        }
                     }
                 }
             }

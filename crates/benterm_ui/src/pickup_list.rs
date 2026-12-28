@@ -36,6 +36,24 @@ pub struct PickupRow {
     pub mode: Option<PickupMode>,
     /// Why it is not taken up, for the user; nothing for one that is.
     pub reasons: Vec<String>,
+    /// The bot it goes to.
+    pub bot: PickupBot,
+}
+
+/// The bot a marked issue goes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PickupBot {
+    /// No bot looks after its repository, so it is only listed.
+    #[default]
+    NoBot,
+    /// The bot that looks after its repository, which it has not been
+    /// handed to.
+    Keeper(String),
+    /// The bot it was handed to.
+    Handed(String),
+    /// The bot that looks after its repository, which the user has
+    /// stopped, so it is only listed.
+    Stopped(String),
 }
 
 /// The marked issues of all the repositories.
@@ -120,6 +138,7 @@ fn read_repository(
             marked_at_ms: marked.marked_at_ms,
             mode,
             reasons,
+            bot: PickupBot::NoBot,
         };
         let Some(issue) = issues.issue(number) else {
             let gone = vec!["ファイルにこの Issue がありません".to_owned()];
@@ -256,8 +275,11 @@ impl BentermWindow {
                 }) else {
                     break;
                 };
-                let list = Some(read.await);
+                let mut list = Some(read.await);
                 let shown = this.update(cx, |this, cx| {
+                    if let Some(list) = &mut list {
+                        this.mark_pickup_bots(list);
+                    }
                     if this.pickups.list != list {
                         this.pickups.list = list;
                         this.show_pickups(cx);
@@ -269,6 +291,32 @@ impl BentermWindow {
                 cx.background_executor().timer(LOCAL_POLL_INTERVAL).await;
             }
         }));
+    }
+
+    /// Says of each row which bot it goes to.
+    fn mark_pickup_bots(&self, list: &mut PickupList) {
+        for row in &mut list.rows {
+            row.bot = match self.handed_issue_of(&row.repository, Some(row.number)) {
+                Some(handed) => PickupBot::Handed(handed.bot),
+                None => match self.keeper_of(&row.repository) {
+                    Some(bot) if bot.stopped => PickupBot::Stopped(bot.name.clone()),
+                    Some(bot) => PickupBot::Keeper(bot.name.clone()),
+                    None => PickupBot::NoBot,
+                },
+            };
+        }
+    }
+
+    /// Shows the rows again if the bots they go to have changed.
+    pub(crate) fn show_pickup_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(mut list) = self.pickups.list.clone() else {
+            return;
+        };
+        self.mark_pickup_bots(&mut list);
+        if self.pickups.list.as_ref() != Some(&list) {
+            self.pickups.list = Some(list);
+            self.show_pickups(cx);
+        }
     }
 
     fn show_pickups(&self, cx: &mut Context<Self>) {

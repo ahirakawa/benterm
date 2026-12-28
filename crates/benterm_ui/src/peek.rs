@@ -10,7 +10,8 @@
 //! leaves out until the peek closes.
 //!
 //! The peek is open for as long as its terminal has the keyboard. Cmd-.
-//! closes it, as does its ✕, and the keyboard goes back to what the pane
+//! closes it, as do the button of its bar and a second press on the card
+//! of its agent on the shelf, and the keyboard goes back to what the pane
 //! area shows. When the keyboard goes anywhere else, by a click on a
 //! pane or a key that shows another view, the peek goes away and the
 //! keyboard stays where it went. The command palette is an exception:
@@ -22,7 +23,8 @@
 //! opens beside the focused pane of the tab on view, where it is seen.
 //!
 //! The peek covers the pane area: its bar takes the place of the tabs
-//! and the terminal the place of the panes. The terminal has the whole
+//! and the terminal the place of the panes. The shelf stays in view
+//! between them, and its card of the agent in the peek is marked. The terminal has the whole
 //! of that room and is fitted to it, so the program of a pane of a split
 //! is told a larger size while it is looked at, and its own again when
 //! the peek closes. A terminal behind the window and the only pane of a
@@ -34,6 +36,7 @@
 
 use benterm_ipc::{AgentTarget, ShowAgent};
 use benterm_layout::PaneId;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
     MouseButton, ParentElement, Styled, Subscription, WeakEntity, Window, actions, div, px,
@@ -69,6 +72,8 @@ const BAR_PADDING: f32 = 14.;
 const INDICATOR: f32 = 2.;
 /// The width of the frame around the terminal of the peek.
 const FRAME: f32 = 2.;
+/// The opacity of the peek's mark color on the face of its close button.
+const CLOSE_FACE: f32 = 0.16;
 
 /// Binds Cmd-P, which works anywhere in the window, and the keys of the
 /// open peek. Escape is not among them: it is the agent's.
@@ -420,6 +425,58 @@ impl BentermWindow {
             )
     }
 
+    /// The button of the bar that closes the peek. It has a face and a
+    /// line around it in the color of the peek's mark, so that it is
+    /// seen as a button, and says where closing goes back to: the
+    /// terminal under the peek, or the other view the pane area shows.
+    fn close_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = &self.settings.theme().tabs;
+        let label = match self.main_view() {
+            MainView::Terminals => "元のターミナルに戻る",
+            _ => "元の画面に戻る",
+        };
+        div()
+            .id("peek-close")
+            .debug_selector(|| "peek-close".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(crate::theme::RADIUS_CONTROL))
+            .bg(crate::design::with_alpha(
+                theme.active_indicator,
+                CLOSE_FACE,
+            ))
+            .border_1()
+            .border_color(hsla(theme.active_indicator))
+            .text_color(hsla(theme.active_text))
+            .cursor_pointer()
+            // The press is the button's, not the window's to move.
+            .block_mouse_except_scroll()
+            .hover(|button| button.bg(hsla(theme.button_hover_background)))
+            .child(
+                div()
+                    .debug_selector(move || format!("peek-close-label:{label}"))
+                    .child(label),
+            )
+            .children(
+                crate::design::kbd_group(
+                    "⌘.",
+                    theme.active_background,
+                    theme.separator,
+                    theme.secondary_text,
+                    theme.font_size,
+                )
+                .map(|key| key.debug_selector(|| "peek-close-key".into())),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_peek(window, cx)),
+            )
+    }
+
     /// The peek over the pane area, while it is open: a bar where the
     /// tab bar is, and the terminal under it. The bar leaves
     /// `leading_inset` at its left to the traffic lights, and its empty
@@ -436,6 +493,7 @@ impl BentermWindow {
         let theme = self.settings.theme();
         let tabs = &theme.tabs;
         let has_pane = self.place_of(pane, cx).is_some();
+        let shelf_space = self.shelf_space();
         let keep = if has_pane {
             "Go to pane"
         } else {
@@ -480,7 +538,7 @@ impl BentermWindow {
                     .child(self.peek_title(pane, cx)),
             )
             .child(self.peek_button("peek-keep", keep, "⌘O", Self::open_peek_as_tab, cx))
-            .child(self.peek_button("peek-close", "Close", "⌘.", Self::close_peek, cx));
+            .child(self.close_button(cx));
         // What is under the bar is covered, the top row with the rest.
         let bar = if window.is_fullscreen() {
             bar
@@ -545,6 +603,11 @@ impl BentermWindow {
                     .child(cover(div().flex_1().min_w_0().overflow_hidden()).child(bar))
                     .child(div().flex_none().w(px(crate::main_view::VIEW_SWITCH_WIDTH))),
             )
+            // The shelf stays in view and takes presses under the bar, so
+            // that its cards show which one is open and close it again.
+            .when(shelf_space > 0., |overlay| {
+                overlay.child(div().flex_none().h(px(shelf_space)))
+            })
             .child(
                 cover(div().flex_1().min_h_0().min_w_0())
                     .relative()

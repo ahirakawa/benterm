@@ -159,6 +159,91 @@ pub struct CreateTask {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTasks {}
 
+/// `issue.add`: write a local issue down, with a title and maybe a
+/// body, and nothing else: no priority, no parent and no blocker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddIssue {
+    /// A directory of the repository, as an absolute path. The issue is
+    /// written in the main checkout of the repository, also when the
+    /// directory is in a worktree of it.
+    pub repository: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The pane whose program asks, when a program in a pane asks. The
+    /// app refuses the pane of a bot and that of a worker it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<PaneId>,
+}
+
+/// The answer to `issue.add`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueAdded {
+    /// The top directory of the main checkout the issue was written in.
+    pub repository: String,
+    pub number: u64,
+}
+
+/// `issue.list`: the open local issues, in the order the list of the
+/// Issues tab shows them: heading by heading, from Inbox to Not ready.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListIssues {
+    /// A directory of the one repository to list, as an absolute path.
+    /// Without one, the repositories of `[auto_issues]` and of the open
+    /// workspaces, as the tab lists them together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// Only the issues under Ready.
+    #[serde(default)]
+    pub ready: bool,
+    /// The pane whose program asks, when a program in a pane asks. The
+    /// app refuses the pane of a worker it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<PaneId>,
+}
+
+/// A local issue, as `issue.list` tells it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueInfo {
+    /// The top directory of the main checkout of its repository.
+    pub repository: String,
+    pub number: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The heading of the list it is under, as the tab names it.
+    pub heading: String,
+    /// `high`, `normal` or `low`; not there without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    #[serde(default)]
+    pub blocked_by: Vec<u64>,
+    /// Milliseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+    /// The issue of GitHub it is linked to; not there without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<IssueGithub>,
+}
+
+/// The issue of GitHub a local issue is linked to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueGithub {
+    /// `owner/name`.
+    pub repository: String,
+    pub number: u64,
+}
+
+/// The answer to `issue.list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueList {
+    pub issues: Vec<IssueInfo>,
+}
+
 /// `keys.list`: the keys in effect and the commands they run, after the
 /// `[keys]` of the settings, in the order the app binds them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,12 +422,32 @@ pub struct ReportHook {
     pub agent_id: Option<String>,
     /// What the tool was given, for a tool the app reads something from:
     /// one the agent keeps its plan with. `benterm hook` leaves out
-    /// the input of every other tool.
+    /// the input of every other tool; of a `PermissionRequest` it sends
+    /// only [`Self::ask`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_input: Option<serde_json::Value>,
     /// What the tool answered, for the same tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_response: Option<serde_json::Value>,
+    /// What the agent asks permission for, for a `PermissionRequest` of
+    /// the main thread. The app keeps it in memory while the agent waits,
+    /// for the notification, and tells it nowhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<PermissionAsk>,
+}
+
+/// What an agent asks permission for, in the `ask` of a
+/// [`ReportHook`]: the tool and the part of its input that says what it
+/// does, such as `Bash: cargo test`, on one line without control
+/// characters and at most 200 characters long.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionAsk {
+    pub line: String,
+    /// Whether `line` has all that was asked: `false` when it was cut
+    /// at 200 characters. It has no default, so a line is never taken
+    /// for whole when the sender did not say so. The notification of a
+    /// line that is not whole has no Allow and Deny.
+    pub whole: bool,
 }
 
 /// `pane.agent_state`: read which agent runs in a pane and what it is
@@ -572,6 +677,95 @@ pub struct ReportToParent {
     pub status: Option<ReportStatus>,
 }
 
+/// `bot.ask`: the bot in a pane puts questions in the Needs You list,
+/// each with its choices. The app takes it only from the pane of a bot,
+/// for that bot. The user answers each with a choice or in their own
+/// words, and the answers arrive later as input of the bot's program, or
+/// in its first message when it next starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskUser {
+    /// The pane of the bot that asks.
+    pub pane: PaneId,
+    pub questions: Vec<AskedQuestion>,
+}
+
+/// One question of `bot.ask`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedQuestion {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// The answer to `bot.ask`: the number of the ask in the list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskTaken {
+    pub id: u64,
+}
+
+/// `bot.work`: the bot in a pane asks the app for a worker in a
+/// repository it looks after, to do what `request` says. The app takes
+/// it only from the pane of a bot, for that bot. The work waits for the
+/// user's approval unless the repository does without one, and for its
+/// turn under the limits; then the app makes a worktree and a branch
+/// and starts the worker there, and tells the bot how it ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkForBot {
+    /// The pane of the bot that asks.
+    pub pane: PaneId,
+    /// The main checkout of the repository, as an absolute path.
+    pub repository: String,
+    /// What the worker is to do, as the bot writes it.
+    pub request: String,
+    /// The issue the work is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+}
+
+/// The answer to `bot.work`: the number of the work, and what it waits
+/// for: `approval` or `queued`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkTaken {
+    pub id: u64,
+    pub state: String,
+}
+
+/// `bot.consult`: the bot in a pane asks the bot named `bot` to look
+/// into what `request` says. The app takes it only from the pane of a
+/// bot whose form lifted that, for that bot, and only for another bot
+/// that runs. The request reaches that bot's terminal in a fence, and
+/// its answer arrives later as input of the asker's program, or in its
+/// first message when it next starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsultBot {
+    /// The pane of the bot that asks.
+    pub pane: PaneId,
+    /// The name of the bot asked.
+    pub bot: String,
+    /// What the bot asked is to look into, as the asker writes it.
+    pub request: String,
+}
+
+/// The answer to `bot.consult`: the number of the consult.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsultTaken {
+    pub id: u64,
+}
+
+/// `bot.answer`: the bot in a pane answers the consult `id` asked of it.
+/// The app takes it only from the pane of the bot asked, once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerBot {
+    /// The pane of the bot that answers.
+    pub pane: PaneId,
+    pub id: u64,
+    pub answer: String,
+}
+
+/// The answer to `bot.answer`: it was taken.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerTaken {}
+
 /// What an agent's work came to: `pass`, `issues` or `blocked`. The
 /// conclusion of a checked report ([`ReportChecked`]) uses the same
 /// words, so the type lives with the report.
@@ -685,7 +879,10 @@ pub struct AgentsWaited {
 /// The answer to `agent.report`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportAccepted {
-    pub parent: PaneId,
+    /// The pane the report goes to. Not there for a worker the app
+    /// started with no pane to report to: the app keeps the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<PaneId>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -832,6 +1029,16 @@ impl Method for ListTasks {
     type Output = TaskList;
 }
 
+impl Method for AddIssue {
+    const NAME: &'static str = "issue.add";
+    type Output = IssueAdded;
+}
+
+impl Method for ListIssues {
+    const NAME: &'static str = "issue.list";
+    type Output = IssueList;
+}
+
 impl Method for ListKeys {
     const NAME: &'static str = "keys.list";
     type Output = KeyList;
@@ -932,6 +1139,26 @@ impl Method for ReportToParent {
     type Output = ReportAccepted;
 }
 
+impl Method for AskUser {
+    const NAME: &'static str = "bot.ask";
+    type Output = AskTaken;
+}
+
+impl Method for WorkForBot {
+    const NAME: &'static str = "bot.work";
+    type Output = WorkTaken;
+}
+
+impl Method for ConsultBot {
+    const NAME: &'static str = "bot.consult";
+    type Output = ConsultTaken;
+}
+
+impl Method for AnswerBot {
+    const NAME: &'static str = "bot.answer";
+    type Output = AnswerTaken;
+}
+
 /// Every operation the server understands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -953,12 +1180,18 @@ pub enum Request {
     KillAgent(KillAgent),
     WaitForAgents(WaitForAgents),
     ReportToParent(ReportToParent),
+    AskUser(AskUser),
+    WorkForBot(WorkForBot),
+    ConsultBot(ConsultBot),
+    AnswerBot(AnswerBot),
     ReadAgentHistory(ReadAgentHistory),
     ListPanes(ListPanes),
     CreateTask(CreateTask),
     ListTasks(ListTasks),
     CloseTask(CloseTask),
     ListKeys(ListKeys),
+    AddIssue(AddIssue),
+    ListIssues(ListIssues),
 }
 
 impl Request {
@@ -983,12 +1216,18 @@ impl Request {
             Self::KillAgent(_) => KillAgent::NAME,
             Self::WaitForAgents(_) => WaitForAgents::NAME,
             Self::ReportToParent(_) => ReportToParent::NAME,
+            Self::AskUser(_) => AskUser::NAME,
+            Self::WorkForBot(_) => WorkForBot::NAME,
+            Self::ConsultBot(_) => ConsultBot::NAME,
+            Self::AnswerBot(_) => AnswerBot::NAME,
             Self::ReadAgentHistory(_) => ReadAgentHistory::NAME,
             Self::ListPanes(_) => ListPanes::NAME,
             Self::CreateTask(_) => CreateTask::NAME,
             Self::ListTasks(_) => ListTasks::NAME,
             Self::CloseTask(_) => CloseTask::NAME,
             Self::ListKeys(_) => ListKeys::NAME,
+            Self::AddIssue(_) => AddIssue::NAME,
+            Self::ListIssues(_) => ListIssues::NAME,
         }
     }
 }
@@ -1142,12 +1381,18 @@ impl RequestFrame {
             Request::KillAgent(params) => request_line(id, params, timeout, token),
             Request::WaitForAgents(params) => request_line(id, params, timeout, token),
             Request::ReportToParent(params) => request_line(id, params, timeout, token),
+            Request::AskUser(params) => request_line(id, params, timeout, token),
+            Request::WorkForBot(params) => request_line(id, params, timeout, token),
+            Request::ConsultBot(params) => request_line(id, params, timeout, token),
+            Request::AnswerBot(params) => request_line(id, params, timeout, token),
             Request::ReadAgentHistory(params) => request_line(id, params, timeout, token),
             Request::ListPanes(params) => request_line(id, params, timeout, token),
             Request::CreateTask(params) => request_line(id, params, timeout, token),
             Request::ListTasks(params) => request_line(id, params, timeout, token),
             Request::CloseTask(params) => request_line(id, params, timeout, token),
             Request::ListKeys(params) => request_line(id, params, timeout, token),
+            Request::AddIssue(params) => request_line(id, params, timeout, token),
+            Request::ListIssues(params) => request_line(id, params, timeout, token),
         }
     }
 
@@ -1204,12 +1449,18 @@ impl RequestFrame {
             KillAgent::NAME => params_of(id, params).map(Request::KillAgent),
             WaitForAgents::NAME => params_of(id, params).map(Request::WaitForAgents),
             ReportToParent::NAME => params_of(id, params).map(Request::ReportToParent),
+            AskUser::NAME => params_of(id, params).map(Request::AskUser),
+            WorkForBot::NAME => params_of(id, params).map(Request::WorkForBot),
+            ConsultBot::NAME => params_of(id, params).map(Request::ConsultBot),
+            AnswerBot::NAME => params_of(id, params).map(Request::AnswerBot),
             ReadAgentHistory::NAME => params_of(id, params).map(Request::ReadAgentHistory),
             ListPanes::NAME => params_of(id, params).map(Request::ListPanes),
             CreateTask::NAME => params_of(id, params).map(Request::CreateTask),
             ListTasks::NAME => params_of(id, params).map(Request::ListTasks),
             CloseTask::NAME => params_of(id, params).map(Request::CloseTask),
             ListKeys::NAME => params_of(id, params).map(Request::ListKeys),
+            AddIssue::NAME => params_of(id, params).map(Request::AddIssue),
+            ListIssues::NAME => params_of(id, params).map(Request::ListIssues),
             _ => Err(RequestError {
                 id: Some(id),
                 error: ApiError::new(

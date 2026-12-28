@@ -78,6 +78,7 @@ pub fn toy() -> AgentDefinition {
             HookRule::new("bye", AgentState::Unknown),
         ],
         session_start: None,
+        program_idle: AgentState::Done,
     }
 }
 

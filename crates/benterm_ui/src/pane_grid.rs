@@ -14,7 +14,7 @@ use benterm_layout::{
     Direction, LayoutError, PaneBorder, PaneId, PanePlace, PaneTree, Size as TabSize,
     SplitDirection, TreeShape,
 };
-use benterm_terminal::{Notification, WindowSize};
+use benterm_terminal::{FinishedCommand, Notification, WindowSize};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AnyView, App, AppContext, AvailableSpace, BorderStyle, Bounds, ContentMask,
@@ -304,6 +304,8 @@ pub enum PaneGridEvent {
     TitleChanged,
     /// The program of a pane asked for a notification.
     Notified(PaneId, Notification),
+    /// A command that was no agent's finished in the pane.
+    CommandFinished(PaneId, FinishedCommand),
     /// The last pane was closed, so the tab has nothing left to show. The
     /// grid still holds that pane until the grid is dropped. `keep` is
     /// whether the user closed it, so that it can be opened again.
@@ -401,7 +403,7 @@ pub(crate) fn header_text(text: &str) -> String {
 
 /// What a directory is shown by in the header of a pane: the path, with
 /// the home directory `home` as `~`.
-fn header_directory(directory: &Path, home: Option<&Path>) -> String {
+pub(crate) fn header_directory(directory: &Path, home: Option<&Path>) -> String {
     let shown = match home.and_then(|home| directory.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
@@ -424,6 +426,7 @@ fn folder_name(directory: &Path, home: Option<&Path>) -> String {
 }
 
 /// What a pane shows.
+#[derive(Clone)]
 pub(crate) enum Content {
     Terminal(Entity<TerminalView>),
     Browser(Entity<BrowserView>),
@@ -576,6 +579,124 @@ impl PaneGrid {
     /// program that ends it, and does not keep it to open again.
     pub(crate) fn end_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         self.close(id, false, window, cx);
+    }
+
+    /// A grid with the one pane `id`, which shows `content`: a pane
+    /// moved here from the grid of another tab, with its id, its view and
+    /// what runs in it.
+    pub(crate) fn holding(
+        id: PaneId,
+        content: Content,
+        spawn: SpawnTerminal,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut grid = Self {
+            tree: PaneTree::with_pane(id, MIN_PANE),
+            panes: HashMap::new(),
+            hidden: None,
+            spawn,
+            theme,
+            bounds: Bounds::default(),
+            drag: None,
+            drop: None,
+            marked: HashSet::new(),
+            closed: Vec::new(),
+        };
+        grid.hold(id, content, window, cx);
+        grid
+    }
+
+    /// What pane `id` shows, to move it to another grid.
+    pub(crate) fn content(&self, id: PaneId) -> Option<Content> {
+        self.panes.get(&id).map(|pane| pane.content.clone())
+    }
+
+    /// Takes in pane `id`, which shows `content`, from the grid of another
+    /// tab: it splits the focused pane, on the right, and becomes the
+    /// focused pane. It is marked as needing the user with `marked`.
+    /// The keyboard is left where it is. A tab too small for another
+    /// pane is left as it is.
+    pub(crate) fn take_in(
+        &mut self,
+        id: PaneId,
+        content: Content,
+        marked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), LayoutError> {
+        self.go_by(crate::pane_area::pane_area(window, cx).unwrap_or_default());
+        let tab = self.tab_size();
+        let focused = self.tree.focused();
+        self.tree.insert(id, focused, SplitDirection::Right, tab)?;
+        self.hold(id, content, window, cx);
+        if marked {
+            self.marked.insert(id);
+        }
+        self.fit_panes(cx);
+        cx.emit(PaneGridEvent::TitleChanged);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Lets go of pane `id`, which another grid has taken in, without
+    /// ending what runs in it. The pane beside it takes its space, as at
+    /// a close. The last pane is not let go: its tab closes instead.
+    pub(crate) fn let_go(&mut self, id: PaneId, cx: &mut Context<Self>) {
+        let was_focused = self.tree.focused() == id;
+        if self.tree.close(id, self.tab_size()).is_err() {
+            return;
+        }
+        self.panes.remove(&id);
+        self.marked.remove(&id);
+        if self.hidden == Some(id) {
+            self.hidden = None;
+        }
+        if self.drag.is_some_and(|(pane, _)| pane == id) {
+            self.drag = None;
+        }
+        self.fit_panes(cx);
+        if was_focused {
+            cx.emit(PaneGridEvent::TitleChanged);
+        }
+        cx.notify();
+    }
+
+    /// Whether the keyboard is in pane `id`.
+    pub(crate) fn pane_has_focus(&self, id: PaneId, window: &Window, cx: &App) -> bool {
+        self.panes
+            .get(&id)
+            .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    /// Whether pane `id` is left out of what the grid draws, because the
+    /// peek draws it.
+    pub(crate) fn is_hidden(&self, id: PaneId) -> bool {
+        self.hidden == Some(id)
+    }
+
+    /// Keeps `content` as what pane `id` shows, and follows its events.
+    fn hold(&mut self, id: PaneId, content: Content, window: &mut Window, cx: &mut Context<Self>) {
+        let events = match &content {
+            Content::Terminal(view) => {
+                cx.subscribe_in(view, window, move |this, _, event, window, cx| {
+                    this.on_terminal_event(id, event.clone(), window, cx);
+                })
+            }
+            Content::Browser(view) => {
+                cx.subscribe_in(view, window, move |this, _, event, window, cx| {
+                    this.on_browser_event(id, *event, window, cx);
+                })
+            }
+        };
+        self.panes.insert(
+            id,
+            Pane {
+                content,
+                _events: events,
+            },
+        );
     }
 
     /// A grid with the splits and the terminals of `panes`. `spawn`
@@ -759,6 +880,14 @@ impl PaneGrid {
         })
     }
 
+    /// The name and the character of the bot whose agent is in pane `id`.
+    fn bot_face(&self, id: PaneId, cx: &App) -> Option<(String, benterm_characters::Character)> {
+        match &self.panes.get(&id)?.content {
+            Content::Terminal(view) => view.read(cx).bot_face.clone(),
+            Content::Browser(_) => None,
+        }
+    }
+
     /// What the header of pane `id` says, whether or not headers are shown.
     /// A terminal whose program in front has not been read yet has none.
     pub fn header(&self, id: PaneId, cx: &App) -> Option<PaneHeader> {
@@ -894,7 +1023,13 @@ impl PaneGrid {
                 }
                 self.close(id, false, window, cx);
             }
-            TerminalEvent::CommandFinished(_) | TerminalEvent::GaveWayToShell => {}
+            // An agent's end is told by the agent's own news.
+            TerminalEvent::CommandFinished { command, agent } => {
+                if !agent {
+                    cx.emit(PaneGridEvent::CommandFinished(id, command));
+                }
+            }
+            TerminalEvent::GaveWayToShell => {}
             TerminalEvent::OpenUrl(url) => cx.emit(PaneGridEvent::OpenUrl(id, url)),
             TerminalEvent::OpenPath(path) => cx.emit(PaneGridEvent::OpenPath(id, path)),
             TerminalEvent::MenuRequested(position) => {
@@ -1682,6 +1817,25 @@ impl PaneGrid {
         });
         let (name, detail) =
             header.map_or((None, None), |header| (Some(header.name), header.detail));
+        let bot = self.bot_face(id, cx).map(|(bot, character)| {
+            let pane = id.get();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    crate::character::picture(character, crate::character::HEADER_SIDE)
+                        .debug_selector(move || {
+                            format!("pane-bot-character-{pane}-{}", character.name())
+                        }),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("pane-bot-name-{pane}"))
+                        .child(bot),
+                )
+        });
         // The name and the directory are what is grabbed to move the
         // pane, and the buttons are not, so that a press on a button
         // stays a press however the hand shakes.
@@ -1704,6 +1858,14 @@ impl PaneGrid {
             .font_family(theme.font_family.clone())
             .text_size(px(small_text(theme.font_size)))
             .text_color(hsla(theme.header_text))
+            // The header's menu is the pane's.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(PaneGridEvent::MenuRequested(id, event.position));
+                }),
+            )
             .child(
                 div()
                     .id(("pane-title", id.get()))
@@ -1715,6 +1877,7 @@ impl PaneGrid {
                     .gap(px(6.))
                     .overflow_hidden()
                     .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+                    .children(bot)
                     .children(self.program_icon(id, cx).map(|icon| {
                         div()
                             .debug_selector(move || {

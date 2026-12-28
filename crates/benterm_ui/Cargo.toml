@@ -8,12 +8,14 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 benterm_agent.workspace = true
+benterm_characters.workspace = true
 benterm_config.workspace = true
 benterm_core.workspace = true
 benterm_github.workspace = true
 benterm_ipc.workspace = true
 benterm_layout.workspace = true
 benterm_log.workspace = true
+benterm_media.workspace = true
 benterm_report.workspace = true
 benterm_session.workspace = true
 benterm_task.workspace = true
@@ -21,6 +23,8 @@ benterm_terminal.workspace = true
 block2 = "0.6"
 futures.workspace = true
 gpui.workspace = true
+# For the frames of the pictures of the characters, which GPUI draws.
+image = { version = "0.25", default-features = false }
 libc = "0.2"
 notify.workspace = true
 objc2 = "0.6"
@@ -34,6 +38,8 @@ unicode-width.workspace = true
 url = "2"
 
 [dev-dependencies]
+# To make the images the tests show.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 proptest.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 

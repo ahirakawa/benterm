@@ -5,8 +5,9 @@
 mod common;
 
 use benterm_task::{
-    AtRisk, CloseError, Git, NewTask, TaskErrorKind, TaskStore, Worktree, branch_of_name, close,
-    create, make_worktree_root_private, undo,
+    AtRisk, CloseError, Git, MAX_TASKS_AT_ONCE, NewTask, TaskErrorKind, TaskStore, Worktree,
+    batch_place, branch_for_each, branch_of_name, close, create, create_numbered,
+    make_worktree_root_private, undo,
 };
 use common::{Repo, branches, commit, git, repo, worktrees};
 
@@ -17,6 +18,7 @@ fn new(repo: &Repo, name: &str) -> NewTask {
         branch: None,
         role: None,
         issue: None,
+        batch: None,
         root: repo.root.clone(),
     }
 }
@@ -608,4 +610,85 @@ fn a_worktree_whose_git_was_replaced_is_not_looked_at() {
     );
     let error = git_.at_risk(&task).unwrap_err();
     assert!(error.to_string().contains("git is not run"), "{error}");
+}
+
+/// The tasks made at once from one request: each branch has the role or
+/// the agent after the name, and a name that is there gets a number.
+#[test]
+fn a_task_made_with_others_takes_the_next_number_when_its_branch_is_there() {
+    let repo = repo();
+    git(&repo.path, &["branch", "kanban-claude"]);
+    let store = store(&repo);
+    let branch = branch_for_each("kanban", None, "claude");
+    assert_eq!(branch, "kanban-claude");
+    let made = |branch: &str| NewTask {
+        branch: Some(branch.to_owned()),
+        batch: Some(7),
+        ..new(&repo, "kanban")
+    };
+
+    let first = create_numbered(&Git::default(), &store, made(&branch)).unwrap();
+    let second = create_numbered(&Git::default(), &store, made(&branch)).unwrap();
+
+    assert_eq!(first.branch, "kanban-claude-2");
+    assert_eq!(second.branch, "kanban-claude-3");
+    assert_eq!(first.worktree, repo.root.join("benterm/kanban-claude-2"));
+    assert_eq!(first.batch, Some(7));
+    assert_eq!(worktrees(&repo.path), 3);
+}
+
+#[test]
+fn a_task_made_with_others_stops_at_a_failure_that_no_number_puts_right() {
+    let repo = repo();
+    // git cannot make kanban-codex beside kanban-codex/x.
+    git(&repo.path, &["branch", "kanban-codex/x"]);
+    let store = store(&repo);
+    let made = NewTask {
+        branch: Some("kanban-codex".to_owned()),
+        ..new(&repo, "kanban")
+    };
+
+    assert!(create_numbered(&Git::default(), &store, made).is_err());
+    assert_eq!(worktrees(&repo.path), 1);
+    assert_eq!(store.tasks().unwrap(), []);
+}
+
+#[test]
+fn the_branch_of_a_task_made_with_others_has_the_role_after_it() {
+    assert_eq!(branch_for_each("issue 12", None, "codex"), "issue-12-codex");
+    assert_eq!(
+        branch_for_each("x", Some(" issue-12 "), "reviewer"),
+        "issue-12-reviewer"
+    );
+    assert_eq!(branch_for_each("x", Some(""), "my role"), "x-my-role");
+    assert_eq!(MAX_TASKS_AT_ONCE, 4);
+}
+
+/// Where each task of one request is among the tasks of that request.
+#[test]
+fn the_tasks_of_one_request_know_their_places_among_them() {
+    let repo = repo();
+    let store = store(&repo);
+    let make = |name: &str, batch| {
+        create(
+            &Git::default(),
+            &store,
+            NewTask {
+                batch,
+                ..new(&repo, name)
+            },
+        )
+        .unwrap()
+    };
+    let a = make("a", Some(5));
+    let alone = make("alone", None);
+    let b = make("b", Some(5));
+    let tasks = store.tasks().unwrap();
+
+    assert_eq!(batch_place(&tasks, a.id), Some((1, 2)));
+    assert_eq!(batch_place(&tasks, b.id), Some((2, 2)));
+    assert_eq!(batch_place(&tasks, alone.id), None);
+    // The batch is in the file, and read back.
+    let reopened = TaskStore::open(Some(&repo.dir.path().join("state/tasks.json")));
+    assert_eq!(reopened.tasks().unwrap()[0].batch, Some(5));
 }

@@ -5,8 +5,10 @@
 //! changing a palette color also changes the components that use it unless
 //! the file sets those components too.
 
-use crate::attention::{Alerts, AttentionSettings};
+use crate::attention::{Alerts, AttentionSettings, CommandAlerts, PermissionAlerts};
 use crate::auto_issues::AutoIssueSettings;
+use crate::bot_work::BotWorkSettings;
+use crate::builtin_themes::{BuiltinTheme, builtin_theme};
 use crate::color::Rgba;
 use crate::ipc::IpcSettings;
 use crate::pty_log::PtyLogSettings;
@@ -17,7 +19,7 @@ use crate::session::SessionSettings;
 use crate::stall::StallSettings;
 use crate::window::WindowSettings;
 use crate::worktrees::WorktreeSettings;
-use toml::Table;
+use toml::{Table, Value};
 
 const fn hex(v: u32) -> Rgba {
     Rgba::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -48,8 +50,8 @@ macro_rules! color_group {
                 }
             }
 
-            fn read(r: &mut Reader, table: Option<&Table>, path: &str, ctx: &$ctx) -> Self {
-                let d = Self::derive(ctx);
+            /// The colors of `table`, and `d` where it has none or a bad one.
+            fn read_over(r: &mut Reader, table: Option<&Table>, path: &str, d: Self) -> Self {
                 r.unknown_keys(table, path, Self::KEYS);
                 Self {
                     $( $field: r.color(table, path, stringify!($field), d.$field), )*
@@ -347,36 +349,142 @@ impl Colors {
         }
     }
 
-    fn read(r: &mut Reader, table: Option<&Table>, p: &Palette) -> Self {
-        let path = "colors";
+    /// The colors of `table`, a `[colors]` table at `path`, and `d` where
+    /// it has none or a bad one.
+    fn read_over(r: &mut Reader, table: Option<&Table>, path: &str, d: Self) -> Self {
         r.unknown_keys(
             table,
             path,
             &Self::KEYS.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
         );
         macro_rules! sub {
-            ($ty:ident, $name:literal) => {{
-                let t = r.table(table, path, $name);
-                $ty::read(r, t, concat!("colors.", $name), p)
+            ($ty:ident, $field:ident) => {{
+                let name = stringify!($field);
+                let t = r.table(table, path, name);
+                $ty::read_over(r, t, &format!("{path}.{name}"), d.$field)
             }};
         }
         Self {
-            terminal: sub!(TerminalColors, "terminal"),
-            titlebar: sub!(TitlebarColors, "titlebar"),
-            sidebar: sub!(SidebarColors, "sidebar"),
-            workspace: sub!(WorkspaceColors, "workspace"),
-            program: sub!(ProgramColors, "program"),
-            tab: sub!(TabColors, "tab"),
-            pane: sub!(PaneColors, "pane"),
-            diff: sub!(DiffColors, "diff"),
-            status: sub!(StatusColors, "status"),
-            button: sub!(ButtonColors, "button"),
-            input: sub!(InputColors, "input"),
-            statusbar: sub!(StatusbarColors, "statusbar"),
-            toast: sub!(ToastColors, "toast"),
-            menu: sub!(MenuColors, "menu"),
-            board: sub!(BoardColors, "board"),
+            terminal: sub!(TerminalColors, terminal),
+            titlebar: sub!(TitlebarColors, titlebar),
+            sidebar: sub!(SidebarColors, sidebar),
+            workspace: sub!(WorkspaceColors, workspace),
+            program: sub!(ProgramColors, program),
+            tab: sub!(TabColors, tab),
+            pane: sub!(PaneColors, pane),
+            diff: sub!(DiffColors, diff),
+            status: sub!(StatusColors, status),
+            button: sub!(ButtonColors, button),
+            input: sub!(InputColors, input),
+            statusbar: sub!(StatusbarColors, statusbar),
+            toast: sub!(ToastColors, toast),
+            menu: sub!(MenuColors, menu),
+            board: sub!(BoardColors, board),
         }
+    }
+}
+
+/// The colors the window is drawn with in one appearance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scheme {
+    pub palette: Palette,
+    pub colors: Colors,
+}
+
+impl Scheme {
+    /// The colors of `[palette]` and `[colors]` in `root`, then those of
+    /// `[light]` or `[dark]` over them. `base` is the palette of the file
+    /// over `theme`, the theme of `[ui]`; a theme of the table `key` takes
+    /// the place of both. Only the problems of the table `key` are told to
+    /// `r`: those of the tables outside it were told when they were read.
+    fn read_set(
+        r: &mut Reader,
+        root: Option<&Table>,
+        key: &str,
+        base: &Palette,
+        theme: Option<&BuiltinTheme>,
+    ) -> Self {
+        let set = r.table(root, "", key);
+        r.unknown_keys(set, key, &["theme", "palette", "colors"]);
+        let mut told = Reader {
+            warnings: Vec::new(),
+        };
+        let (base, theme) = match read_theme(r, set, key) {
+            Some(own) => {
+                let palette_table = told.table(root, "", "palette");
+                let palette = Palette::read_over(
+                    &mut told,
+                    palette_table,
+                    "palette",
+                    theme_palette(Some(own)),
+                );
+                (palette, Some(own))
+            }
+            None => (base.clone(), theme),
+        };
+        let path = format!("{key}.palette");
+        let palette_table = r.table(set, key, "palette");
+        let palette = Palette::read_over(r, palette_table, &path, base);
+        // The component colors of the file, made again from this palette.
+        let colors_table = told.table(root, "", "colors");
+        let colors = Colors::read_over(
+            &mut told,
+            colors_table,
+            "colors",
+            theme_colors(theme, &palette),
+        );
+        let path = format!("{key}.colors");
+        let colors_table = r.table(set, key, "colors");
+        let colors = Colors::read_over(r, colors_table, &path, colors);
+        Self { palette, colors }
+    }
+}
+
+/// The theme named by `theme` in `table`, at `path`. An unknown name is
+/// told and taken as none.
+fn read_theme(r: &mut Reader, table: Option<&Table>, path: &str) -> Option<&'static BuiltinTheme> {
+    let name = r.optional_string(table, path, "theme")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let theme = builtin_theme(name);
+    if theme.is_none() {
+        r.warn(
+            path,
+            "theme",
+            crate::read::Problem::NoTheme(name.to_owned()),
+        );
+    }
+    theme
+}
+
+/// The palette of `theme`, or the default one.
+fn theme_palette(theme: Option<&BuiltinTheme>) -> Palette {
+    let default = Palette::derive(&());
+    match theme {
+        Some(theme) => {
+            let mut quiet = Reader {
+                warnings: Vec::new(),
+            };
+            Palette::read_over(&mut quiet, Some(&theme.palette_table()), "palette", default)
+        }
+        None => default,
+    }
+}
+
+/// The component colors made from `palette`, with the terminal colors of
+/// `theme` over them.
+fn theme_colors(theme: Option<&BuiltinTheme>, palette: &Palette) -> Colors {
+    let derived = Colors::derive(palette);
+    match theme {
+        Some(theme) => {
+            let mut quiet = Reader {
+                warnings: Vec::new(),
+            };
+            Colors::read_over(&mut quiet, Some(&theme.colors_table()), "colors", derived)
+        }
+        None => derived,
     }
 }
 
@@ -408,6 +516,23 @@ pub struct TerminalSettings {
     /// Option with a key sends the key with an escape in front instead of
     /// typing the character the layout gives it.
     pub option_as_meta: bool,
+    /// Whether a program may write to the clipboard with OSC 52.
+    pub clipboard_write: ClipboardWrite,
+    /// Whether the images programs send with the kitty graphics protocol
+    /// are shown. Off, they are dropped as by a terminal without them.
+    pub images: bool,
+}
+
+/// Whether a program may write to the clipboard with OSC 52. A pane
+/// without the focus never writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardWrite {
+    /// The pane shows the start of the text and writes it only when the
+    /// user allows it.
+    #[default]
+    Ask,
+    Allow,
+    Deny,
 }
 
 impl TerminalSettings {
@@ -417,6 +542,8 @@ impl TerminalSettings {
         "line_height",
         "padding",
         "option_as_meta",
+        "clipboard_write",
+        "images",
     ];
 
     fn read(r: &mut Reader, table: Option<&Table>) -> Self {
@@ -431,6 +558,8 @@ impl TerminalSettings {
             line_height: r.number(table, path, "line_height", d.line_height, LINE_HEIGHT_RANGE),
             padding: r.number(table, path, "padding", d.padding, PADDING_RANGE),
             option_as_meta: r.boolean(table, path, "option_as_meta", d.option_as_meta),
+            clipboard_write: read_clipboard_write(r, table, path, d.clipboard_write),
+            images: r.boolean(table, path, "images", d.images),
         }
     }
 }
@@ -449,6 +578,65 @@ impl Default for TerminalSettings {
             // As in Ghostty and Terminal.app: option types the layout's
             // characters.
             option_as_meta: false,
+            clipboard_write: ClipboardWrite::Ask,
+            images: true,
+        }
+    }
+}
+
+fn read_clipboard_write(
+    r: &mut Reader,
+    table: Option<&Table>,
+    path: &str,
+    default: ClipboardWrite,
+) -> ClipboardWrite {
+    let key = "clipboard_write";
+    match table.and_then(|t| t.get(key)) {
+        None => default,
+        Some(Value::String(s)) if s == "ask" => ClipboardWrite::Ask,
+        Some(Value::String(s)) if s == "allow" => ClipboardWrite::Allow,
+        Some(Value::String(s)) if s == "deny" => ClipboardWrite::Deny,
+        Some(_) => {
+            let expected = "\"ask\", \"allow\" or \"deny\"";
+            r.warn(path, key, crate::read::Problem::WrongType { expected });
+            default
+        }
+    }
+}
+
+/// The appearance of macOS, light or dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+/// Which colors the window is drawn with: those of the appearance of
+/// macOS, or always those of one of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppearanceSetting {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+fn read_appearance(
+    r: &mut Reader,
+    table: Option<&Table>,
+    path: &str,
+    default: AppearanceSetting,
+) -> AppearanceSetting {
+    let key = "appearance";
+    match table.and_then(|t| t.get(key)) {
+        None => default,
+        Some(Value::String(s)) if s == "system" => AppearanceSetting::System,
+        Some(Value::String(s)) if s == "light" => AppearanceSetting::Light,
+        Some(Value::String(s)) if s == "dark" => AppearanceSetting::Dark,
+        Some(_) => {
+            let expected = "\"system\", \"light\" or \"dark\"";
+            r.warn(path, key, crate::read::Problem::WrongType { expected });
+            default
         }
     }
 }
@@ -457,6 +645,9 @@ impl Default for TerminalSettings {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiSettings {
     pub font: Font,
+    /// Whether the colors follow the appearance of macOS, or which of
+    /// `[light]` and `[dark]` they always are.
+    pub appearance: AppearanceSetting,
     /// Whether each pane has a header row with its program, its directory
     /// and buttons to split, zoom and close it.
     pub pane_header: bool,
@@ -464,25 +655,58 @@ pub struct UiSettings {
     /// several, from 0 (not at all) to 1: the opacity of the terminal
     /// background painted over them.
     pub unfocused_pane_dim: f32,
+    /// Whether each row of the session list is one line: the mark of the
+    /// state, the name and the workspace.
+    pub compact_session_rows: bool,
+    /// Whether the rows of the session list have the mark of their
+    /// session, and the rows of the bots a disc behind their picture.
+    pub session_icons: bool,
+    /// Whether a shelf under the title bar has a card for each session
+    /// and bot. It asks for the marks of `session_icons` too.
+    pub crew_shelf: bool,
+    /// Whether a rack of discs at the left takes the place of the
+    /// Workspaces part of the sidebar.
+    pub workspace_rack: bool,
+    /// Whether things on the screen move, as the discs of the rack. With
+    /// false, or when macOS is set to reduce motion, nothing turns.
+    pub motion: bool,
+    /// Whether a thin line around the window takes the color of a
+    /// session or bot that waits for the user or stopped on an error.
+    pub window_edge: bool,
 }
 
 impl UiSettings {
     pub(crate) const KEYS: &'static [&'static str] = &[
         "font_family",
         "font_size",
+        "theme",
+        "appearance",
         "pane_header",
         "unfocused_pane_dim",
+        "compact_session_rows",
+        "session_icons",
+        "crew_shelf",
+        "workspace_rack",
+        "motion",
+        "window_edge",
     ];
+
+    /// Keys that did something once and do nothing now, which a file
+    /// may still have without being warned of them: the CPU and memory
+    /// of the session list are no longer shown.
+    const RETIRED: &'static [&'static str] = &["session_cpu_memory"];
 
     fn read(r: &mut Reader, table: Option<&Table>) -> Self {
         let d = Self::default();
         let path = "ui";
-        r.unknown_keys(table, path, Self::KEYS);
+        let known: Vec<&str> = Self::KEYS.iter().chain(Self::RETIRED).copied().collect();
+        r.unknown_keys(table, path, &known);
         Self {
             font: Font {
                 family: r.families(table, path, "font_family", d.font.family),
                 size: r.number(table, path, "font_size", d.font.size, FONT_SIZE_RANGE),
             },
+            appearance: read_appearance(r, table, path, d.appearance),
             pane_header: r.boolean(table, path, "pane_header", d.pane_header),
             unfocused_pane_dim: r.number(
                 table,
@@ -491,6 +715,17 @@ impl UiSettings {
                 d.unfocused_pane_dim,
                 DIM_RANGE,
             ),
+            compact_session_rows: r.boolean(
+                table,
+                path,
+                "compact_session_rows",
+                d.compact_session_rows,
+            ),
+            session_icons: r.boolean(table, path, "session_icons", d.session_icons),
+            crew_shelf: r.boolean(table, path, "crew_shelf", d.crew_shelf),
+            workspace_rack: r.boolean(table, path, "workspace_rack", d.workspace_rack),
+            motion: r.boolean(table, path, "motion", d.motion),
+            window_edge: r.boolean(table, path, "window_edge", d.window_edge),
         }
     }
 }
@@ -503,10 +738,17 @@ impl Default for UiSettings {
                 family: vec![".SystemUIFont".into()],
                 size: 13.0,
             },
+            appearance: AppearanceSetting::System,
             pane_header: true,
             // Enough to tell the focused pane at a glance, while the text
             // of the others keeps the contrast WCAG AA asks of body text.
             unfocused_pane_dim: 0.2,
+            compact_session_rows: false,
+            session_icons: true,
+            crew_shelf: true,
+            workspace_rack: true,
+            motion: false,
+            window_edge: true,
         }
     }
 }
@@ -515,16 +757,25 @@ impl Default for UiSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskSettings {
     pub default_agent: Option<TaskAgent>,
+    /// The name of the layout New Task opens with. Empty in the file is
+    /// none.
+    pub layout: Option<String>,
 }
 
 impl TaskSettings {
+    pub(crate) const KEYS: &'static [&'static str] = &["layout"];
+
     fn read(r: &mut Reader, table: Option<&Table>) -> Self {
         let path = "tasks";
-        r.unknown_keys(table, path, &["default_agent"]);
+        r.unknown_keys(table, path, &["default_agent", "layout"]);
         Self {
             default_agent: r
                 .table(table, path, "default_agent")
                 .and_then(|table| TaskAgent::read(r, table)),
+            layout: r
+                .optional_string(table, path, "layout")
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty()),
         }
     }
 }
@@ -570,8 +821,15 @@ impl TaskAgent {
 /// All settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    /// The colors of `[palette]` and `[colors]`. The window is drawn with
+    /// those of [`Config::for_appearance`], which are these unless the
+    /// file has a `[light]` or a `[dark]` table.
     pub palette: Palette,
     pub colors: Colors,
+    /// `[palette]` and `[colors]` with `[light]` over them.
+    pub light: Scheme,
+    /// `[palette]` and `[colors]` with `[dark]` over them.
+    pub dark: Scheme,
     pub terminal: TerminalSettings,
     pub ui: UiSettings,
     pub window: WindowSettings,
@@ -580,10 +838,14 @@ pub struct Config {
     pub worktrees: WorktreeSettings,
     pub tasks: TaskSettings,
     pub auto_issues: AutoIssueSettings,
+    pub bot_work: BotWorkSettings,
     pub stall: StallSettings,
     pub report: ReportSettings,
     pub ipc: IpcSettings,
     pub attention: AttentionSettings,
+    /// The layouts of `[[layouts]]` without a mistake, in the order of
+    /// the file. Their roles are checked with [`crate::usable_layouts`].
+    pub layouts: Vec<crate::layout::Layout>,
     /// The entries of `[keys]`, in the order of their keys.
     pub keys: Vec<crate::keys::KeySetting>,
 }
@@ -592,6 +854,8 @@ impl Config {
     pub(crate) const KEYS: &'static [&'static str] = &[
         "palette",
         "colors",
+        "light",
+        "dark",
         "terminal",
         "ui",
         "window",
@@ -600,23 +864,28 @@ impl Config {
         "worktrees",
         "tasks",
         "auto_issues",
+        "bot_work",
         "stall",
         "report",
         "ipc",
         "attention",
+        "layouts",
         "keys",
     ];
 
     pub(crate) fn read(r: &mut Reader, root: &Table) -> Self {
         let root = Some(root);
         r.unknown_keys(root, "", Self::KEYS);
+        let ui_table = r.table(root, "", "ui");
+        let theme = read_theme(r, ui_table, "ui");
         let palette_table = r.table(root, "", "palette");
-        let palette = Palette::read(r, palette_table, "palette", &());
+        let palette = Palette::read_over(r, palette_table, "palette", theme_palette(theme));
         let colors_table = r.table(root, "", "colors");
-        let colors = Colors::read(r, colors_table, &palette);
+        let colors = Colors::read_over(r, colors_table, "colors", theme_colors(theme, &palette));
+        let light = Scheme::read_set(r, root, "light", &palette, theme);
+        let dark = Scheme::read_set(r, root, "dark", &palette, theme);
         let terminal_table = r.table(root, "", "terminal");
         let terminal = TerminalSettings::read(r, terminal_table);
-        let ui_table = r.table(root, "", "ui");
         let ui = UiSettings::read(r, ui_table);
         let window_table = r.table(root, "", "window");
         let window = WindowSettings::read(r, window_table);
@@ -630,6 +899,8 @@ impl Config {
         let tasks = TaskSettings::read(r, tasks_table);
         let auto_issues_table = r.table(root, "", "auto_issues");
         let auto_issues = AutoIssueSettings::read(r, auto_issues_table);
+        let bot_work_table = r.table(root, "", "bot_work");
+        let bot_work = BotWorkSettings::read(r, bot_work_table);
         let stall_table = r.table(root, "", "stall");
         let stall = StallSettings::read(r, stall_table);
         let report_table = r.table(root, "", "report");
@@ -638,11 +909,23 @@ impl Config {
         let ipc = IpcSettings::read(r, ipc_table);
         let attention_table = r.table(root, "", "attention");
         let attention = AttentionSettings::read(r, attention_table);
+        let layouts = crate::layout::read(r, root);
+        if let Some(name) = &tasks.layout
+            && !layouts.iter().any(|layout| &layout.name == name)
+        {
+            r.warn(
+                "tasks",
+                "layout",
+                crate::read::Problem::NoLayout(name.clone()),
+            );
+        }
         let keys_table = r.table(root, "", "keys");
         let keys = crate::keys::read(r, keys_table);
         Self {
             palette,
             colors,
+            light,
+            dark,
             terminal,
             ui,
             window,
@@ -651,10 +934,12 @@ impl Config {
             worktrees,
             tasks,
             auto_issues,
+            bot_work,
             stall,
             report,
             ipc,
             attention,
+            layouts,
             keys,
         }
     }
@@ -663,9 +948,16 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         let palette = Palette::derive(&());
+        let colors = Colors::derive(&palette);
+        let scheme = Scheme {
+            palette: palette.clone(),
+            colors: colors.clone(),
+        };
         Self {
-            colors: Colors::derive(&palette),
+            colors,
             palette,
+            light: scheme.clone(),
+            dark: scheme,
             terminal: TerminalSettings::default(),
             ui: UiSettings::default(),
             window: WindowSettings::default(),
@@ -674,16 +966,46 @@ impl Default for Config {
             worktrees: WorktreeSettings::default(),
             tasks: TaskSettings::default(),
             auto_issues: AutoIssueSettings::default(),
+            bot_work: BotWorkSettings::default(),
             stall: StallSettings::default(),
             report: ReportSettings::default(),
             ipc: IpcSettings::default(),
             attention: AttentionSettings::default(),
+            layouts: Vec::new(),
             keys: Vec::new(),
         }
     }
 }
 
-/// Every dotted key the file accepts, such as `colors.tab.text`.
+impl Config {
+    /// The appearance whose colors the window is drawn with while macOS
+    /// is in `system`.
+    pub fn appearance(&self, system: Appearance) -> Appearance {
+        match self.ui.appearance {
+            AppearanceSetting::System => system,
+            AppearanceSetting::Light => Appearance::Light,
+            AppearanceSetting::Dark => Appearance::Dark,
+        }
+    }
+
+    /// This config with the colors the window is drawn with while macOS
+    /// is in `system` as its `palette` and `colors`.
+    pub fn for_appearance(&self, system: Appearance) -> Self {
+        let scheme = match self.appearance(system) {
+            Appearance::Light => &self.light,
+            Appearance::Dark => &self.dark,
+        };
+        Self {
+            palette: scheme.palette.clone(),
+            colors: scheme.colors.clone(),
+            ..self.clone()
+        }
+    }
+}
+
+/// Every dotted key the file accepts, such as `colors.tab.text`. The keys
+/// of `[light]` and `[dark]`, the same as those of `[palette]` and
+/// `[colors]` with `light.` or `dark.` in front, are not listed.
 pub fn setting_keys() -> Vec<String> {
     let mut keys = Vec::new();
     let mut add = |section: &str, names: &[&str]| {
@@ -699,13 +1021,17 @@ pub fn setting_keys() -> Vec<String> {
     add("pty_log", PtyLogSettings::KEYS);
     add("session", SessionSettings::KEYS);
     add("worktrees", WorktreeSettings::KEYS);
+    add("tasks", TaskSettings::KEYS);
     add("tasks.default_agent", TaskAgent::KEYS);
     add("auto_issues", AutoIssueSettings::KEYS);
+    add("bot_work", BotWorkSettings::KEYS);
     add("stall", StallSettings::KEYS);
     add("report", ReportSettings::KEYS);
     add("ipc", IpcSettings::KEYS);
     for state in AttentionSettings::STATES {
         add(&format!("attention.{state}"), Alerts::KEYS);
     }
+    add("attention.command", CommandAlerts::KEYS);
+    add("attention.permission", PermissionAlerts::KEYS);
     keys
 }

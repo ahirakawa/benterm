@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use crate::color::Rgba;
-use crate::schema::{Palette, TerminalColors};
+use crate::schema::{Appearance, Palette, TerminalColors};
 
 /// The kind of file a theme came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,8 @@ pub enum ThemeFormat {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedTheme {
     pub format: ThemeFormat,
-    /// TOML with a `[palette]` and a `[colors.terminal]` table.
+    /// TOML with a `[palette]` and a `[colors.terminal]` table, or the same
+    /// tables under `[light]` or `[dark]`.
     pub toml: String,
     /// What the file has that was not read, and why, one line each.
     pub skipped: Vec<String>,
@@ -30,7 +31,7 @@ pub struct ImportedTheme {
 
 /// The keys of `[colors.terminal]` from `black` on, in the order of the
 /// ANSI colors 0 to 15.
-const ANSI: [&str; 16] = [
+pub(crate) const ANSI: [&str; 16] = [
     "black",
     "red",
     "green",
@@ -55,6 +56,16 @@ const NO_SUCH_COLOR: &str = "the settings have no such color";
 /// into settings. `name` is the theme's name, for a comment on top. Fails
 /// when the text holds no color either of them could have.
 pub fn import_theme(name: &str, text: &str) -> Result<ImportedTheme, String> {
+    import_theme_for(name, text, None)
+}
+
+/// Like [`import_theme`], but with the tables under `[light]` or `[dark]`
+/// when `appearance` is given, for the colors of that appearance only.
+pub fn import_theme_for(
+    name: &str,
+    text: &str,
+    appearance: Option<Appearance>,
+) -> Result<ImportedTheme, String> {
     // An editor may have saved the file with a UTF-8 byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let start = text.trim_start();
@@ -73,13 +84,13 @@ pub fn import_theme(name: &str, text: &str) -> Result<ImportedTheme, String> {
     }
     Ok(ImportedTheme {
         format,
-        toml: write_toml(name, format, &colors),
+        toml: write_toml(name, format, &colors, appearance),
         skipped,
     })
 }
 
 /// The colors read, by their key in `[colors.terminal]`.
-type Colors = HashMap<&'static str, Rgba>;
+pub(crate) type Colors = HashMap<&'static str, Rgba>;
 
 /// A Ghostty theme: lines of `key = value`, and comments that start with
 /// `#`. A later line sets a key over an earlier one, as in Ghostty.
@@ -287,7 +298,7 @@ fn percent(amount: f32) -> u32 {
 /// The palette made from the terminal colors, with a comment for each key
 /// that says how. A key whose colors the theme does not have is left out,
 /// so that the palette keeps its own.
-fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
+pub(crate) fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
     let mut made = Vec::new();
     let background = colors.get("background").copied();
     let foreground = colors.get("foreground").copied();
@@ -370,7 +381,17 @@ fn palette(colors: &Colors) -> Vec<(&'static str, Rgba, String)> {
     made
 }
 
-fn write_toml(name: &str, format: ThemeFormat, colors: &Colors) -> String {
+fn write_toml(
+    name: &str,
+    format: ThemeFormat,
+    colors: &Colors,
+    appearance: Option<Appearance>,
+) -> String {
+    let set = match appearance {
+        None => "",
+        Some(Appearance::Light) => "light.",
+        Some(Appearance::Dark) => "dark.",
+    };
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
     let kind = match format {
         ThemeFormat::Ghostty => "a Ghostty theme",
@@ -378,17 +399,19 @@ fn write_toml(name: &str, format: ThemeFormat, colors: &Colors) -> String {
     };
     let mut out = format!(
         "# The colors of {name}, converted from {kind} by benterm theme import.\n\
-         # These tables take the place of [palette] and [colors.terminal] in the\n\
-         # settings file, which cannot have either of them twice.\n"
+         # These tables take the place of [{set}palette] and [{set}colors.terminal] in\n\
+         # the settings file, which cannot have either of them twice.\n"
     );
     let palette = palette(colors);
     if !palette.is_empty() {
-        out.push_str("\n# Made from the terminal colors.\n[palette]\n");
+        out.push_str(&format!(
+            "\n# Made from the terminal colors.\n[{set}palette]\n"
+        ));
         for (key, color, how) in palette {
             out.push_str(&format!("{key} = \"{color}\"  # {how}\n"));
         }
     }
-    out.push_str("\n[colors.terminal]\n");
+    out.push_str(&format!("\n[{set}colors.terminal]\n"));
     for key in TerminalColors::KEYS {
         if let Some(color) = colors.get(key) {
             out.push_str(&format!("{key} = \"{color}\"\n"));

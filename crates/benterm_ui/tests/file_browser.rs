@@ -869,3 +869,101 @@ fn creating_a_file_in_a_closed_folder_does_not_trigger_a_reread(cx: &mut TestApp
         b.rows().iter().any(|r| r.path == marker)
     });
 }
+
+#[path = "../../benterm_media/tests/common/pdf.rs"]
+mod pdf;
+
+/// Opens the browser on `root` and shows `path` in it.
+fn open_file(
+    root: &Path,
+    path: &Path,
+    cx: &mut TestAppContext,
+) -> (Entity<FileBrowser>, VisualTestContext) {
+    let (window, mut cx) = open(root, "echo ready; sleep 100", cx);
+    wait_for_text(window, &mut cx, "ready");
+    cx.simulate_keystrokes("cmd-shift-e");
+    wait_until(window, &mut cx, "the tree shows the root", |w, cx| {
+        shown_root(w, cx).as_deref() == Some(root)
+    });
+    let browser = browser(window, &mut cx);
+    browser.update(&mut cx, |b, cx| b.open_path(path, cx));
+    let shown = path.to_owned();
+    wait_until(window, &mut cx, "the file opens", |w, cx| {
+        w.file_browser()
+            .and_then(|b| b.read(cx).opened().map(Path::to_owned))
+            == Some(shown.clone())
+    });
+    (browser, cx)
+}
+
+/// The page of the PDF the browser shows, and how many it has.
+fn shown_page(browser: &Entity<FileBrowser>, cx: &VisualTestContext) -> Option<(usize, usize)> {
+    browser.read_with(cx, |b, _| match &b.preview()?.content {
+        Content::Pdf { page, .. } => Some((page.index, page.count)),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn an_image_is_shown_on_screen_with_its_format_and_size(cx: &mut TestAppContext) {
+    let (_dir, root) = sample();
+    let path = root.join("photo.png");
+    let image = image::RgbaImage::from_pixel(30, 20, image::Rgba([200, 10, 10, 255]));
+    image
+        .save_with_format(&path, image::ImageFormat::Png)
+        .unwrap();
+    let (_browser, mut cx) = open_file(&root, &path, cx);
+
+    assert!(cx.debug_bounds("file-preview-image").is_some());
+    assert!(cx.debug_bounds("file-preview-media-info").is_some());
+    assert!(cx.debug_bounds("file-preview-not-text").is_none());
+    assert!(cx.debug_bounds("file-preview-truncated").is_none());
+}
+
+#[gpui::test]
+fn a_broken_image_says_why_on_screen(cx: &mut TestAppContext) {
+    let (_dir, root) = sample();
+    let path = root.join("broken.png");
+    fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+    let (_browser, mut cx) = open_file(&root, &path, cx);
+
+    assert!(cx.debug_bounds("file-preview-not-shown").is_some());
+    assert!(cx.debug_bounds("file-preview-image").is_none());
+}
+
+#[gpui::test]
+fn page_down_and_page_up_turn_the_pages_of_a_pdf(cx: &mut TestAppContext) {
+    let (_dir, root) = sample();
+    let path = root.join("paper.pdf");
+    fs::write(&path, pdf::pdf(&[(100, 100), (100, 50)])).unwrap();
+    let (browser, mut cx) = open_file(&root, &path, cx);
+    assert_eq!(shown_page(&browser, &cx), Some((0, 2)));
+    assert!(cx.debug_bounds("file-preview-image").is_some());
+    assert!(cx.debug_bounds("file-preview-media-info").is_some());
+
+    let wait_page = |cx: &mut VisualTestContext, index: usize| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while shown_page(&browser, cx) != Some((index, 2)) {
+            assert!(Instant::now() < deadline, "page {index} is not shown");
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    cx.simulate_keystrokes("pagedown");
+    wait_page(&mut cx, 1);
+    // There is no page after the last, nor before the first.
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(shown_page(&browser, &cx), Some((1, 2)));
+    cx.simulate_keystrokes("pageup");
+    wait_page(&mut cx, 0);
+    cx.simulate_keystrokes("pageup");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+    assert_eq!(shown_page(&browser, &cx), Some((0, 2)));
+    // The file is still the one opened.
+    assert_eq!(opened(&browser, &cx), Some(path));
+}

@@ -102,6 +102,30 @@ fn the_info_plist_lets_web_views_load_http_pages_and_nothing_else() {
     );
 }
 
+/// `benterm://` URLs from Shortcuts, `open` and links in other apps come
+/// to the app, which macOS starts first if it is not running.
+#[test]
+fn the_info_plist_gives_the_app_the_benterm_url_scheme() {
+    let dir = tempfile::tempdir().unwrap();
+    let plist = dir.path().join("Info.plist");
+    fs::write(&plist, info_plist(&info())).unwrap();
+
+    let out = Command::new("plutil")
+        .args(["-extract", "CFBundleURLTypes", "json", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!(r#"[{{"CFBundleURLName":"{BUNDLE_ID}","CFBundleURLSchemes":["benterm"]}}]"#),
+    );
+}
+
 #[test]
 fn text_in_the_info_plist_is_escaped() {
     let dir = tempfile::tempdir().unwrap();

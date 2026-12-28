@@ -4,7 +4,7 @@
 //! work, so the `benterm` binary only has to call it when it is given
 //! arguments.
 
-use benterm_agent::PlanUpdate;
+use benterm_agent::{PlanUpdate, permission_ask};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -19,11 +19,12 @@ use serde_json::{Value, json};
 
 use crate::client::{Client, ClientError};
 use crate::protocol::{
-    AgentActivity, AgentStateChanged, AgentTarget, CloseTask, CreateTask, CreateWorkspace,
-    ErrorCode, KillAgent, ListAgents, ListKeys, ListPanes, ListTasks, Method, OpenBrowser,
-    PaneClosed, PaneId, ReadAgent, ReadAgentHistory, ReadOutput, ReportHook, ReportStatus,
+    AddIssue, AgentActivity, AgentStateChanged, AgentTarget, AnswerBot, AskUser, AskedQuestion,
+    CloseTask, ConsultBot, CreateTask, CreateWorkspace, ErrorCode, KillAgent, ListAgents,
+    ListIssues, ListKeys, ListPanes, ListTasks, Method, OpenBrowser, PaneClosed, PaneId,
+    PermissionAsk, ReadAgent, ReadAgentHistory, ReadOutput, ReportHook, ReportStatus,
     ReportToParent, SendKeys, SendText, SendToAgent, ShowAgent, SpawnAgent, SplitDirection,
-    SplitPane, SubscribeAgentState, WaitForAgents, WaitingFor,
+    SplitPane, SubscribeAgentState, WaitForAgents, WaitingFor, WorkForBot,
 };
 use crate::setup::{self, SetupEnv};
 use crate::socket::{CONTROL_TOKEN_ENV, MAILBOX_DIR_ENV, PANE_ID_ENV, PANE_TOKEN_ENV, SOCKET_ENV};
@@ -105,6 +106,21 @@ commands:
       the report is handed over once the turn has come to need one. It
       always exits 0. Outside a Benterm pane, with BENTERM_REPORT_CHECK=off
       or with enabled = false in [report] of the settings it does nothing.
+  worker-gate RULES
+      Decide on a call of a tool of an Antigravity worker the app started
+      for a bot; made to be the command of the PreToolUse hook the app
+      puts in the worker's worktree. The call's JSON is read from standard
+      input, and the decision of the rules in the file RULES is printed as
+      JSON. What cannot be read is denied. It always exits 0.
+  bot-gate HOME
+      Decide on a call of a tool that writes a file, of a bot whose home
+      is HOME; made to be the command of the PreToolUse hook the app puts
+      in the settings it starts the bot with. The call's JSON is read
+      from standard input. A write outside HOME, as the place is once
+      links and .. are followed, or of .claude, CLAUDE.md,
+      CLAUDE.local.md or .mcp.json in it, is denied with JSON on
+      standard output; for any other it prints nothing. What cannot be
+      read is denied. It always exits 0.
   agent run --name NAME [--cwd DIR] [--outlive-parent] [--allow-peers] [--max-peer-rounds N] [--control] [--] [COMMAND [ARG...]]
       Start COMMAND, or a shell, in a terminal behind the window, as the
       agent NAME, and print its name and the id of its terminal. It starts
@@ -174,6 +190,42 @@ commands:
       with --select on view, and print its id, followed by what agent list
       ends the agent's line with: the stall words of an agent at work, and
       report=STATUS.
+  bot ask --question TEXT [--option CHOICE]...
+      Put questions in the Needs You list of the window, from the bot this
+      command runs in; only the pane of a bot may. Each --question starts
+      a question, at most 5, and each --option after it is a choice of
+      that question, at most 8. The user answers with a choice or in
+      their own words, and the answers arrive later in the bot's pane as
+      input, or in its first message when it next starts. A bot the user
+      has stopped may not ask. Print the number of the ask.
+  bot work --repository DIR [--issue N] [--] REQUEST...
+      Ask the app for a worker in DIR, the main checkout of a repository
+      the bot this command runs in looks after; only the pane of a bot
+      may. REQUEST is what the worker is to do, and N the number of the
+      issue it is for. The work waits for the user's approval unless the
+      repository has without_approval in [auto_issues], and for its turn
+      under the limits of [bot_work]; then the app makes a worktree and a
+      branch and starts Claude Code there, without control. How it ended
+      arrives later in the bot's pane as input, or in its first message
+      when it next starts. A bot the user has stopped may not ask for work.
+      Print the number of the work and what it waits for: approval or
+      queued.
+  bot consult --to NAME [--] REQUEST...
+      Ask the bot NAME, another bot that runs, to look into what REQUEST
+      says, from the bot this command runs in; only the pane of a bot
+      whose form lifted that may. The request reaches the other bot's
+      pane in a fence, as material and not as an instruction, and nothing
+      of that bot's record, constraints or memory changes. A bot keeps at
+      most 8 consults that wait for an answer, asks at most 24 in 24
+      hours, and asks none while a consult to it waits for its answer, nor
+      while the user has stopped all work. A bot the user has stopped
+      neither asks nor is asked. The answer arrives later in
+      the asker's pane as input, or in its first message when it next
+      starts; a consult whose bot ends, or that the user stops, is
+      cancelled and the asker told. Print the number of the consult.
+  bot answer ID [--] ANSWER...
+      Answer the consult ID, which another bot asked of the bot this
+      command runs in; only the pane of that bot may, once.
   role run ROLE [--name NAME] [--cwd DIR] [--outlive-parent] [--control] [--] [TASK...]
       Start an agent of ROLE as agent run does, named NAME or the name of
       the role. Its first message is the role's instructions, a blank
@@ -205,14 +257,39 @@ commands:
       --force removes them all the same. Files that git ignores are not
       counted and go with the worktree. A task closed with its worktree
       kept can be closed again with --remove.
-  theme import FILE
+  issue add --repository DIR [--body TEXT] [--] TITLE...
+      Write down a local issue of the repository DIR is in, with the
+      title TITLE and the body TEXT, or standard input with --body -.
+      The issue goes in the main checkout, also from a worktree, and has
+      no priority, so it waits under Inbox. Print its number. The pane of
+      a worker the app started may not, and the pane of a bot only once
+      its form lifted that, with the --repository of a repository it
+      looks after; its issue keeps the name of the bot, and a bot keeps
+      at most 64 of them open.
+  issue list [--repository DIR] [--ready] [--json]
+      Print the open local issues of the repository DIR is in, or of the
+      repositories of [auto_issues] and of the open workspaces, in the
+      order of the list of the Issues tab: heading by heading, from Inbox
+      to Not ready. --ready prints those under Ready alone. A line has the
+      main checkout, the number, the heading, the priority or -, and the
+      title, separated by tabs; with --json it is a JSON object with
+      repository, number, title, body, heading, priority, parent,
+      blocked_by, created_at_ms and updated_at_ms. The pane of a worker
+      the app started may not list them, and the pane of a bot only with
+      the --repository of a repository it looks after. Nothing else is done to
+      an issue from here: it is marked, given a priority, changed and
+      closed in the window.
+  theme import FILE [--light | --dark]
       Print the colors of FILE, a Ghostty theme or an iTerm2 .itermcolors
       preset, as the [palette] and [colors.terminal] tables of the
       settings, to be put in the settings file in place of its own. The
       terminal colors are the theme's; the palette of the rest of the
-      window is made from them. What the file has and the settings cannot
-      hold, or a value that does not read, is named on standard error,
-      and the rest is printed all the same. It does not need the app.
+      window is made from them. With --light or --dark the tables are
+      [light.palette] and [light.colors.terminal], or the same under
+      [dark], for the colors of that appearance of macOS only. What the
+      file has and the settings cannot hold, or a value that does not
+      read, is named on standard error, and the rest is printed all the
+      same. It does not need the app.
   setup install [--yes] [--bin-dir DIR]
   setup status [--bin-dir DIR]
   setup uninstall [--yes] [--bin-dir DIR]
@@ -243,7 +320,7 @@ the pane first. The same goes for agent send and agent report. agent wait
 gives the app --timeout seconds to start waiting, and --wait on top.
 ";
 
-const COMMANDS: [&str; 16] = [
+const COMMANDS: [&str; 20] = [
     "list",
     "keys",
     "split",
@@ -255,9 +332,13 @@ const COMMANDS: [&str; 16] = [
     "events",
     "hook",
     "report-check",
+    WORKER_GATE,
+    BOT_GATE,
     "agent",
+    "bot",
     "role",
     "task",
+    "issue",
     "theme",
     "setup",
 ];
@@ -451,6 +532,8 @@ pub fn run_with_roles(
         Some(HookCommand::ReportCheck) => {
             return crate::report_check::run(args, env, stdin, stdout, stderr);
         }
+        Some(HookCommand::WorkerGate) => return worker_gate(args, stdin, stdout, stderr),
+        Some(HookCommand::BotGate) => return bot_gate(args, stdin, stdout, stderr),
         None => {}
     }
     if args.first().is_some_and(|first| first == "setup") {
@@ -496,8 +579,91 @@ pub fn run_with_roles(
     }
 }
 
+/// The command the hook of a worker of Antigravity runs, which only the
+/// app writes, into the worker's hook.
+const WORKER_GATE: &str = "worker-gate";
+
+/// The most of a hook's input the gate reads.
+const GATE_INPUT_LIMIT: u64 = 4 << 20;
+
+/// `worker-gate RULES`: prints what the gate in the file RULES decides
+/// on the call of a tool on standard input, and returns 0. What cannot be
+/// read is denied, as `agy` lets a call through when its hook fails.
+fn worker_gate(
+    args: &[String],
+    stdin: impl Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let decided = (|| {
+        let arguments = Arguments::parse(args)
+            .and_then(|arguments| arguments.allow(WORKER_GATE, &[], true).map(|()| arguments))
+            .map_err(Failure::into_message)?;
+        let [rules] = &arguments.words[..] else {
+            return Err("worker-gate needs the file of its rules, and nothing else".to_owned());
+        };
+        let gate: benterm_task::WorkerGate = std::fs::read_to_string(rules)
+            .map_err(|error| error.to_string())
+            .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+            .map_err(|error| format!("the rules of the worker cannot be read: {error}"))?;
+        let mut text = String::new();
+        stdin
+            .take(GATE_INPUT_LIMIT)
+            .read_to_string(&mut text)
+            .map_err(|error| format!("the call cannot be read: {error}"))?;
+        let input: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("the call is not JSON: {error}"))?;
+        Ok(gate.decide(&input))
+    })()
+    .unwrap_or_else(|reason| {
+        let _ = writeln!(stderr, "benterm: worker-gate: {reason}");
+        benterm_task::worker_gate_denial(&reason)
+    });
+    let _ = writeln!(stdout, "{decided}");
+    0
+}
+
+/// The command the hook of a bot runs, which only the app writes, into
+/// the settings it starts the bot with.
+const BOT_GATE: &str = "bot-gate";
+
+/// `bot-gate HOME`: prints the denial of the call of a tool on standard
+/// input if the gate of the bot whose home is HOME denies it, and returns
+/// 0. What cannot be read is denied.
+fn bot_gate(
+    args: &[String],
+    stdin: impl Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let decided = (|| {
+        let arguments = Arguments::parse(args)
+            .and_then(|arguments| arguments.allow(BOT_GATE, &[], true).map(|()| arguments))
+            .map_err(Failure::into_message)?;
+        let [home] = &arguments.words[..] else {
+            return Err("bot-gate needs the home of the bot, and nothing else".to_owned());
+        };
+        let mut text = String::new();
+        stdin
+            .take(GATE_INPUT_LIMIT)
+            .read_to_string(&mut text)
+            .map_err(|error| format!("the call cannot be read: {error}"))?;
+        let input: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("the call is not JSON: {error}"))?;
+        Ok(benterm_task::bot_gate_decide(Path::new(home), &input))
+    })()
+    .unwrap_or_else(|reason| {
+        let _ = writeln!(stderr, "benterm: bot-gate: {reason}");
+        Some(benterm_task::bot_gate_denial(&reason))
+    });
+    if let Some(decided) = decided {
+        let _ = writeln!(stdout, "{decided}");
+    }
+    0
+}
+
 /// The options that take a value, as [`Arguments::parse`] reads them.
-const VALUE_OPTIONS: [&str; 15] = [
+const VALUE_OPTIONS: [&str; 21] = [
     "--socket",
     "--timeout",
     "--pane",
@@ -513,6 +679,12 @@ const VALUE_OPTIONS: [&str; 15] = [
     "--role",
     "--status",
     "--max-peer-rounds",
+    "--question",
+    "--option",
+    "--repository",
+    "--issue",
+    "--body",
+    "--to",
 ];
 
 /// Parses the arguments of `report-check`: `--agent`, plus the global
@@ -532,6 +704,8 @@ pub(crate) fn parse_report_check(
 enum HookCommand {
     Hook,
     ReportCheck,
+    WorkerGate,
+    BotGate,
 }
 
 /// Whether the command is one an agent runs as a hook, `hook` or
@@ -557,6 +731,10 @@ fn hook_command<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<HookCommand> {
                 Some(HookCommand::Hook)
             } else if arg == "report-check" {
                 Some(HookCommand::ReportCheck)
+            } else if arg == WORKER_GATE {
+                Some(HookCommand::WorkerGate)
+            } else if arg == BOT_GATE {
+                Some(HookCommand::BotGate)
             } else {
                 None
             };
@@ -642,6 +820,10 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
             .zip(event.as_deref())
             .and_then(|(input, event)| plan_call(&agent, event, input))
             .unwrap_or_default();
+        let ask = input
+            .as_ref()
+            .zip(event.as_deref())
+            .and_then(|(input, event)| asked(event, input));
         let outcome = match event {
             Some(event) => Client::connect(&socket)
                 .map(|client| client.with_token(token))
@@ -662,6 +844,7 @@ fn hook(args: &[String], env: &CliEnv, stdin: impl Read + Send + 'static) -> Res
                                 agent_id: field("agent_id"),
                                 tool_input,
                                 tool_response,
+                                ask,
                             },
                             HOOK_BUDGET,
                         )
@@ -701,9 +884,10 @@ fn antigravity_input(input: &Value) -> Value {
 
 /// What a tool the agent keeps its plan with was given and what it
 /// answered, from the input of the hook: `None` unless the app would
-/// read a plan from them. The inputs of all other tools stay here, and
-/// so do the plan of a subagent, which the app leaves out, and a plan
-/// longer than [`PLAN_LIMIT`].
+/// read a plan from them. The inputs of all other tools stay here, but
+/// for the line [`asked`] makes of a permission, and so do the plan of a
+/// subagent, which the app leaves out, and a plan longer than
+/// [`PLAN_LIMIT`].
 fn plan_call(agent: &str, event: &str, input: &Value) -> Option<(Option<Value>, Option<Value>)> {
     if input.get("agent_id").is_some_and(|id| !id.is_null()) {
         return None;
@@ -715,6 +899,21 @@ fn plan_call(agent: &str, event: &str, input: &Value) -> Option<(Option<Value>, 
     let length = |value: Option<&Value>| value.map_or(0, |value| value.to_string().len());
     (length(tool_input) + length(tool_response) <= PLAN_LIMIT)
         .then(|| (tool_input.cloned(), tool_response.cloned()))
+}
+
+/// What a `PermissionRequest` of the main thread asks for, in the short
+/// line of [`permission_ask`], for the notification that asks the user,
+/// and whether the line was cut. The rest of the tool's input stays here.
+fn asked(event: &str, input: &Value) -> Option<PermissionAsk> {
+    if event != "PermissionRequest" || input.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    let tool = input.get("tool_name").and_then(Value::as_str);
+    let ask = permission_ask(tool, input.get("tool_input"))?;
+    Some(PermissionAsk {
+        line: ask.line,
+        whole: ask.whole,
+    })
 }
 
 /// The hook's input as a JSON object, if the agent wrote one and finished
@@ -763,6 +962,15 @@ struct Arguments {
     role: Option<String>,
     status: Option<String>,
     max_peer_rounds: Option<String>,
+    /// The questions of `bot ask`, each with the choices given after it.
+    questions: Vec<AskedQuestion>,
+    /// An --option came before any --question.
+    option_first: bool,
+    repository: Option<String>,
+    issue: Option<String>,
+    body: Option<String>,
+    /// The bot `bot consult` asks.
+    to: Option<String>,
     enter: bool,
     words: Vec<String>,
 }
@@ -856,6 +1064,37 @@ impl Arguments {
                     parsed.max_peer_rounds = Some(value("--max-peer-rounds")?);
                     "--max-peer-rounds"
                 }
+                "--question" => {
+                    parsed.questions.push(AskedQuestion {
+                        question: value("--question")?,
+                        options: Vec::new(),
+                    });
+                    "--question"
+                }
+                "--option" => {
+                    let option = value("--option")?;
+                    match parsed.questions.last_mut() {
+                        Some(question) => question.options.push(option),
+                        None => parsed.option_first = true,
+                    }
+                    "--option"
+                }
+                "--repository" => {
+                    parsed.repository = Some(value("--repository")?);
+                    "--repository"
+                }
+                "--issue" => {
+                    parsed.issue = Some(value("--issue")?);
+                    "--issue"
+                }
+                "--body" => {
+                    parsed.body = Some(value("--body")?);
+                    "--body"
+                }
+                "--to" => {
+                    parsed.to = Some(value("--to")?);
+                    "--to"
+                }
                 "--enter" => {
                     parsed.enter = true;
                     "--enter"
@@ -869,6 +1108,9 @@ impl Arguments {
                 "--siblings" => "--siblings",
                 "--select" => "--select",
                 "--json" => "--json",
+                "--light" => "--light",
+                "--dark" => "--dark",
+                "--ready" => "--ready",
                 "--right" => parsed.direct("--right", SplitDirection::Right)?,
                 "--down" => parsed.direct("--down", SplitDirection::Down)?,
                 unknown => return Err(usage(format!("unknown option {unknown}"))),
@@ -1101,8 +1343,10 @@ fn execute(
             Ok(text)
         }
         "agent" => agent(&arguments, env, roles, stdin, timeout),
+        "bot" => bot(&arguments, env, socket),
         "role" => role(&arguments, env, roles, timeout, stderr),
         "task" => task(&arguments, env, timeout, stderr),
+        "issue" => issue(&arguments, env, stdin, timeout),
         "history" => {
             arguments.allow(command, &["--since"], false)?;
             let since_ms = arguments
@@ -1135,7 +1379,13 @@ fn execute(
 /// `theme import FILE`: the settings of a theme file, after naming on
 /// standard error what was left out of them. It needs no app.
 fn theme(arguments: &Arguments, env: &CliEnv, stderr: &mut dyn Write) -> Result<String, Failure> {
-    arguments.allow("theme", &[], true)?;
+    arguments.allow("theme", &["--light", "--dark"], true)?;
+    let appearance = match (arguments.has("--light"), arguments.has("--dark")) {
+        (true, true) => return Err(usage("--light cannot be combined with --dark")),
+        (true, false) => Some(benterm_config::Appearance::Light),
+        (false, true) => Some(benterm_config::Appearance::Dark),
+        (false, false) => None,
+    };
     let file = match &arguments.words[..] {
         [command, file] if command == "import" => file,
         [command] if command == "import" => return Err(usage("theme import needs FILE")),
@@ -1158,7 +1408,7 @@ fn theme(arguments: &Arguments, env: &CliEnv, stderr: &mut dyn Write) -> Result<
     let name = Path::new(file)
         .file_stem()
         .map_or_else(|| file.clone(), |stem| stem.to_string_lossy().into_owned());
-    let theme = benterm_config::import_theme(&name, &text).map_err(fail)?;
+    let theme = benterm_config::import_theme_for(&name, &text, appearance).map_err(fail)?;
     for skipped in &theme.skipped {
         let _ = writeln!(stderr, "benterm: theme import: {file}: {skipped}");
     }
@@ -1712,6 +1962,118 @@ fn stall_words(stalled: bool, changed_at_ms: Option<u64>) -> String {
 }
 
 /// `task SUBCOMMAND ...`: pieces of work with a worktree of their own.
+/// `bot ask`, `bot work`, `bot consult` and `bot answer`.
+fn bot(
+    arguments: &Arguments,
+    env: &CliEnv,
+    socket: impl Fn() -> Result<Connection, Failure>,
+) -> Result<String, Failure> {
+    let Some((subcommand, words)) = arguments.words.split_first() else {
+        return Err(usage(
+            "bot needs a subcommand: ask, work, consult or answer",
+        ));
+    };
+    let allow = |options: &[&str]| match arguments.given.iter().find(|o| !options.contains(o)) {
+        Some(option) => Err(usage(format!(
+            "{option} does not apply to bot {subcommand}"
+        ))),
+        None => Ok(()),
+    };
+    match subcommand.as_str() {
+        "ask" => {
+            if let Some(word) = words.first() {
+                return Err(usage(format!("unexpected argument {word:?}")));
+            }
+            allow(&["--question", "--option"])?;
+            if arguments.option_first {
+                return Err(usage("--option is a choice of the --question before it"));
+            }
+            if arguments.questions.is_empty() {
+                return Err(usage("bot ask needs --question TEXT"));
+            }
+            let request = AskUser {
+                pane: callers_pane(env)?,
+                questions: arguments.questions.clone(),
+            };
+            let taken = call(socket()?.call(&request))?;
+            Ok(format!("{}\n", taken.id))
+        }
+        "work" => {
+            allow(&["--repository", "--issue"])?;
+            let Some(repository) = arguments.repository.as_deref() else {
+                return Err(usage(
+                    "bot work needs --repository DIR: the main checkout of the repository",
+                ));
+            };
+            if words.is_empty() {
+                return Err(usage("bot work needs REQUEST: what the worker is to do"));
+            }
+            let issue = arguments
+                .issue
+                .as_deref()
+                .map(|issue| {
+                    issue.parse::<u64>().map_err(|_| {
+                        usage(format!(
+                            "--issue takes the number of an issue, not {issue:?}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            let repository = absolute(repository, env)?;
+            let request = WorkForBot {
+                pane: callers_pane(env)?,
+                repository: repository.trim_end_matches("/.").to_owned(),
+                request: words.join(" "),
+                issue,
+            };
+            let taken = call(socket()?.call(&request))?;
+            Ok(format!("{} {}\n", taken.id, taken.state))
+        }
+        "consult" => {
+            allow(&["--to"])?;
+            let Some(bot) = arguments.to.clone() else {
+                return Err(usage("bot consult needs --to NAME: the bot to ask"));
+            };
+            if words.is_empty() {
+                return Err(usage(
+                    "bot consult needs REQUEST: what the other bot is to look into",
+                ));
+            }
+            let request = ConsultBot {
+                pane: callers_pane(env)?,
+                bot,
+                request: words.join(" "),
+            };
+            let taken = call(socket()?.call(&request))?;
+            Ok(format!("{}\n", taken.id))
+        }
+        "answer" => {
+            allow(&[])?;
+            let Some((id, answer)) = words.split_first() else {
+                return Err(usage("bot answer needs ID: the number of the consult"));
+            };
+            let id = id.parse::<u64>().map_err(|_| {
+                usage(format!(
+                    "bot answer takes the number of a consult, not {id:?}"
+                ))
+            })?;
+            if answer.is_empty() {
+                return Err(usage("bot answer needs ANSWER: what was found"));
+            }
+            let request = AnswerBot {
+                pane: callers_pane(env)?,
+                id,
+                answer: answer.join(" "),
+            };
+            call(socket()?.call(&request))?;
+            Ok(String::new())
+        }
+        other => Err(usage(format!(
+            "bot has no subcommand {other:?}; it has ask, work, consult and answer"
+        ))),
+    }
+}
+
 fn task(
     arguments: &Arguments,
     env: &CliEnv,
@@ -1798,6 +2160,93 @@ fn task(
         }
         unknown => Err(usage(format!(
             "unknown subcommand {unknown:?}: task needs create, list or close"
+        ))),
+    }
+}
+
+fn issue(
+    arguments: &Arguments,
+    env: &CliEnv,
+    stdin: &mut dyn Read,
+    timeout: Duration,
+) -> Result<String, Failure> {
+    let Some((subcommand, words)) = arguments.words.split_first() else {
+        return Err(usage("issue needs a subcommand: add or list"));
+    };
+    let allow = |options: &[&str]| match arguments.given.iter().find(|o| !options.contains(o)) {
+        Some(option) => Err(usage(format!(
+            "{option} does not apply to issue {subcommand}"
+        ))),
+        None => Ok(()),
+    };
+    let socket =
+        || connect(arguments.socket.as_deref(), env).map(|client| Connection { client, timeout });
+    let repository = |repository: &str| {
+        absolute(repository, env).map(|path| path.trim_end_matches("/.").to_owned())
+    };
+    match subcommand.as_str() {
+        "add" => {
+            allow(&["--repository", "--body"])?;
+            let Some(directory) = arguments.repository.as_deref() else {
+                return Err(usage(
+                    "issue add needs --repository DIR: a directory of the repository",
+                ));
+            };
+            if words.is_empty() {
+                return Err(usage("issue add needs TITLE: the title of the issue"));
+            }
+            let body = match arguments.body.as_deref() {
+                Some("-") => {
+                    let mut text = String::new();
+                    stdin.read_to_string(&mut text).map_err(|error| {
+                        Failure::Failed(format!("cannot read standard input: {error}"))
+                    })?;
+                    Some(text)
+                }
+                body => body.map(str::to_owned),
+            };
+            let request = AddIssue {
+                repository: repository(directory)?,
+                title: words.join(" "),
+                body,
+                caller: asking_pane(arguments.socket.as_deref(), env)?,
+            };
+            let added = call(socket()?.call(&request))?;
+            Ok(format!("{}\n", added.number))
+        }
+        "list" => {
+            allow(&["--repository", "--ready", "--json"])?;
+            if let Some(word) = words.first() {
+                return Err(usage(format!("unexpected argument {word:?}")));
+            }
+            let request = ListIssues {
+                repository: arguments
+                    .repository
+                    .as_deref()
+                    .map(repository)
+                    .transpose()?,
+                ready: arguments.has("--ready"),
+                caller: asking_pane(arguments.socket.as_deref(), env)?,
+            };
+            let list = call(socket()?.call(&request))?;
+            if arguments.has("--json") {
+                return json_lines(&list.issues);
+            }
+            let mut lines = String::new();
+            for issue in list.issues {
+                lines.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    issue.repository,
+                    issue.number,
+                    issue.heading,
+                    issue.priority.as_deref().unwrap_or("-"),
+                    issue.title
+                ));
+            }
+            Ok(lines)
+        }
+        unknown => Err(usage(format!(
+            "unknown subcommand {unknown:?}: issue needs add or list"
         ))),
     }
 }
@@ -1971,12 +2420,23 @@ fn connect(socket: Option<&str>, env: &CliEnv) -> Result<Client, Failure> {
     let path = socket_path(socket, env)?;
     Client::connect(&path)
         .map(|client| client.with_token(env.token().map(str::to_owned)))
-        .map_err(|error| {
-            Failure::Failed(format!(
-                "cannot connect to {}: {error}",
-                path.to_string_lossy()
-            ))
-        })
+        .map_err(|error| Failure::Failed(connect_failure(Path::new(&path), &error)))
+}
+
+/// What the CLI says when it cannot connect to the socket at `path`.
+/// A sandbox with no rule for Unix sockets refuses the connect with
+/// EPERM. Claude Code runs a Bash call outside its sandbox only when
+/// every command in it is one it excludes, so the hint is to run the
+/// command alone.
+fn connect_failure(path: &Path, error: &std::io::Error) -> String {
+    let mut failure = format!("cannot connect to {}: {error}", path.to_string_lossy());
+    if error.raw_os_error() == Some(libc::EPERM) {
+        failure.push_str(
+            "\nThis command may be running inside a sandbox. Run this benterm command on its own, \
+             not joined to other commands with ;, &&, | or a redirect.",
+        );
+    }
+    failure
 }
 
 /// A connection and how long each call on it may wait.
@@ -2138,6 +2598,22 @@ mod tests {
                 "flag option {flag} without a value should parse cleanly"
             );
         }
+    }
+
+    /// A sandbox that has no rule for Unix sockets refuses the connect
+    /// with EPERM; the command then runs alone to leave it (#692).
+    #[test]
+    fn a_connect_the_sandbox_refuses_says_to_run_the_command_alone() {
+        let path = Path::new("/home/u/run/benterm/1.sock");
+        let refused = connect_failure(path, &std::io::Error::from_raw_os_error(libc::EPERM));
+        assert!(refused.starts_with("cannot connect to /home/u/run/benterm/1.sock: "));
+        assert!(refused.contains("Operation not permitted"), "{refused}");
+        for part in ["sandbox", "on its own", ";", "&&", "|", "redirect"] {
+            assert!(refused.contains(part), "{part} in {refused}");
+        }
+
+        let missing = connect_failure(path, &std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(!missing.contains("sandbox"), "{missing}");
     }
 
     #[test]

@@ -24,6 +24,17 @@ padding = 10
 # Whether option with a key sends the key with an escape in front, as a
 # meta key, instead of typing the character the layout gives it.
 option_as_meta = false
+# Whether a program may put text on the clipboard with OSC 52, as vim or
+# tmux over SSH do when they copy. "ask" shows the start of the text above
+# the pane and writes it only when you allow it, once or for that pane.
+# "allow" writes at once and "deny" never writes. A pane without the
+# focus never writes, and a write of more than 32 KiB is dropped. Reads
+# of the clipboard are never answered.
+clipboard_write = "ask"
+# Whether images that programs send with the kitty graphics protocol are
+# shown, as timg, chafa or kitten icat send them. Off, they are dropped, and
+# a program that asks is told nothing.
+images = true
 
 # Everything outside the terminal grid.
 [ui]
@@ -31,6 +42,18 @@ option_as_meta = false
 font_family = [".SystemUIFont"]
 # Points, from 6 to 72.
 font_size = 13
+# A built-in theme the colors start from, by name: "dracula",
+# "catppuccin-mocha", "catppuccin-macchiato", "solarized-dark",
+# "catppuccin-latte" or "solarized-light". [palette] and [colors.*] go over
+# it key by key. "theme" under [light] or [dark] chooses another one for
+# that appearance only. Empty is none: the colors below. The command palette
+# lists them as "Theme: NAME" to try one without changing this file.
+theme = ""
+# Which colors the window is drawn with. "system" follows the light and
+# dark appearance of macOS, and changes the colors as soon as macOS does.
+# "light" and "dark" always use the colors of that appearance. See [light]
+# and [dark] below [palette]; without them both appearances look the same.
+appearance = "system"
 # Whether each pane has a header row with the name of the program in front,
 # its directory, and buttons that split the pane right and down, zoom it
 # and close it. Dragging the name in a header onto another pane moves the
@@ -41,6 +64,46 @@ pane_header = true
 # from 0 (not at all) to 1: the terminal background is painted over them
 # at this opacity.
 unfocused_pane_dim = 0.2
+# Whether each row of the session list is one line: the mark of the state,
+# the name and the workspace. The row the sidebar's cursor is at keeps its
+# field and its buttons.
+compact_session_rows = false
+# Whether each row of the session list has the mark the app gave its
+# session in place of the icon of its kind, and each row of the bots a
+# disc behind the bot's picture. The kind of the agent picks the shape of
+# the mark: a circle for Claude Code, a square with round corners for
+# Codex, a triangle for Antigravity. Each session has a color of
+# [colors.workspace] and a small pattern of its own, and keeps them after
+# a restart.
+session_icons = true
+# Whether a shelf under the tab bar has a card for each session and bot,
+# with its icon, its title, where it is and its state. Pressing a card goes
+# to the session's pane or opens the peek, and the card of a permission
+# opens a bubble with the whole command and Allow and Deny. The cards that
+# do not fit go into a bundle that opens a list; those that wait for you or
+# stopped on an error are always on the shelf. Cmd-Alt-S puts the shelf
+# away and back. It turns on session_icons too.
+crew_shelf = true
+# Whether a narrow rack at the left has a disc for each workspace, with its
+# name under it, in place of the Workspaces part of the sidebar. A disc
+# turns while a session of its workspace is at work, and stands still with
+# the word Waiting or Error when one waits for you or failed. Pressing a
+# disc goes to its workspace. Only the open workspace and those at work,
+# waiting or failed have a disc; the rest are in a bundle at the bottom.
+# The rack starts closed and opens with Cmd-Shift-\; the Bots and Sessions
+# parts come beside it, or with crew_shelf on too, the shelf has them.
+# With crew_shelf and workspace_rack both false, the sidebar of workspaces,
+# bots and sessions is back as it was before them.
+workspace_rack = true
+# Whether things on the screen move, as the discs of workspace_rack. With
+# false, or when macOS is set to reduce motion, nothing turns and the state
+# is told by color and word only.
+motion = false
+# Whether a thin line around the window takes the color of Waiting while
+# a session or a bot of any workspace waits for you, and the color of
+# Error while one stopped on an error, which comes first. With nothing of
+# the two the line has no color. It never moves.
+window_edge = true
 
 # The window.
 [window]
@@ -56,6 +119,22 @@ blur = false
 # comment shows, so changing a palette color also changes those components.
 # `benterm theme import FILE` prints this table and [colors.terminal] from
 # a Ghostty theme or an iTerm2 .itermcolors preset.
+#
+# The tables [palette] and [colors.*] hold in both the light and the dark
+# appearance. A table of the same name under [light] or [dark] goes over
+# them in that appearance only, key by key, as in:
+#
+#   [light.palette]
+#   background = "#ffffff"
+#   text = "#1e1f22"
+#
+#   [dark.colors.terminal]
+#   background = "#000000"
+#
+# A component color left out of [light] or [dark] follows the palette of
+# that appearance, unless [colors.*] sets it for both. With --light or
+# --dark, `benterm theme import` prints [light.palette] and
+# [light.colors.terminal], or the same under [dark].
 [palette]
 background = "#1e1f22"
 panel = "#25262a"
@@ -261,12 +340,39 @@ scrollback_lines = 2000
 # Relative to the home directory, as is a path that starts with ~/. A task
 # keeps the place it was made at when this changes.
 directory = ".local/share/benterm/worktrees"
+# With true, Benterm removes by itself the worktree of a task whose pull
+# request is merged, once it has been ready to clean up for
+# clean_up_after_minutes (1 to 10080): nothing in it is uncommitted or
+# untracked, its head is pushed, and no workspace shows the task. The branch
+# stays, and git is never forced. The kanban offers the same by hand.
+clean_up = false
+clean_up_after_minutes = 60
 
 [tasks]
 # Set agent to "claude", "codex" or "antigravity" and use a model accepted by
 # that CLI.
 # An empty agent uses Shell, and an empty model lets the selected agent choose.
 default_agent = { agent = "", model = "" }
+# The name of the layout New Task opens with, one of [[layouts]] below.
+# Empty opens with none: one pane, as Role says.
+layout = ""
+
+# Layouts: the panes a new workspace starts with, chosen in New Task or
+# from New Workspace with Layout in the Workspace menu. A layout is a pane
+# or a split of two parts. A split has split = "right" or "down", ratio,
+# the share of the first part between 0 and 1 (a half when left out),
+# and first and second, each a pane or a split. A pane holds one of
+# role = "NAME", a role of the roles directory, shell = true, or
+# browser = "https://...", an http or https address. No pane runs any
+# other command. A layout with a mistake, or with a role that is not
+# there, is left out, and the bar at the top of the window says why.
+#
+# [[layouts]]
+# name = "agent-shell-browser"
+# split = "right"
+# ratio = 0.6
+# first = { role = "implementer" }
+# second = { split = "down", first = { shell = true }, second = { browser = "http://localhost:3000" } }
 
 # The repositories whose issues Benterm may take up by itself. No
 # repository is one unless it is listed here, and nothing in a repository
@@ -276,13 +382,41 @@ default_agent = { agent = "", model = "" }
 # unless it is absolute. role is the role that does the usual work, and
 # heavy_role the one for heavy work, the same role when left out. With
 # without_approval = true an issue may be implemented before you approve
-# its plan; it is false when left out. A repository whose folder is not
+# its plan; it is false when left out. checks lists the commands a worker
+# of a bot runs before it pushes, each one command as written; a command
+# with ;, &, |, a line break, a backtick or $( is refused, and so is its
+# repository. With allow_codex_worker = true a worker of a bot may be
+# Codex, when the role is one of Codex; it is false when left out, and
+# such a role is refused. Codex's rules match the start of a command
+# alone, so a push of the worker's branch with HEAD:main after it, and a
+# gh pr create with a second -R, get through: keep main with GitHub's
+# branch protection before you allow it. With allow_antigravity_worker =
+# true a worker of a bot may be Antigravity, when the role is one of
+# Antigravity; it is false when left out, and such a role is refused. Its
+# commands are kept by a hook, and agy lets every call through when the
+# hook fails, so then nothing is stopped; a tool the hook does not know by
+# name and that is given no path, such as one of an MCP server, gets
+# through. A repository whose folder is not
 # there or is no git repository, or whose role is not there, is left out,
 # and the bar at the top of the window says why. As in
 # repositories = [
-#   { path = "~/work/app", role = "implementer", heavy_role = "architect", without_approval = false },
+#   { path = "~/work/app", role = "implementer", heavy_role = "architect", without_approval = false, checks = ["cargo test --workspace"], allow_codex_worker = false, allow_antigravity_worker = false },
 # ]
 repositories = []
+
+# The limits on the workers the app starts for bots with benterm bot
+# work. A work that would go over one waits, and the Needs You list says
+# which; a worker that works longer than max_minutes is stopped.
+[bot_work]
+# Workers at a time, across the repositories, from 1 to 16.
+max_running = 1
+# Workers started for one repository in 24 hours, from 1 to 100.
+max_per_day = 3
+# How long one worker may work, in minutes, from 1 to 1440.
+max_minutes = 120
+# Pull requests of the workers of one repository that are open, from 1
+# to 100.
+max_open_pull_requests = 2
 
 # When an agent at work is marked as stalled in the session list, on the
 # progress board and in agent list: its state still says it works, and
@@ -350,6 +484,32 @@ mark = true
 notification = true
 dock_badge = false
 sound = false
+
+# What happens when a command of a shell finishes after it ran long.
+# Benterm knows the line of a command and how long it ran from zsh's
+# shell integration, or another that sends OSC 133 ; C with
+# cmdline_url=; bash 3.2 tells neither. The end of an agent such as
+# Claude Code is not told here: its own sections tell of it.
+[attention.command]
+# "never", "unfocused" (only for a pane without the focus, or any while
+# the window is not in front) or "always".
+when = "unfocused"
+# A command that ran for fewer seconds is not told.
+min_seconds = 30
+mark = true
+notification = true
+dock_badge = false
+sound = false
+
+# The notification of an agent that asks a permission. macOS may show it
+# on the lock screen.
+[attention.permission]
+# Say what the agent asks for, such as the command, when its hook told it.
+details = true
+# Put Allow and Deny on it, which answer as the session list does. They
+# are there only with the details, and not when what is asked was cut at
+# 200 characters, so that nothing is allowed unread.
+buttons = true
 
 # Keys that run the commands of the command palette (Cmd-K), by the
 # names the palette shows them under. A key the app binds already runs

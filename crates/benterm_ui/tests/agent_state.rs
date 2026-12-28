@@ -189,6 +189,7 @@ impl App {
             agent_id: None,
             tool_input: None,
             tool_response: None,
+            ask: None,
         }
     }
 
@@ -397,6 +398,7 @@ fn a_hook_passes_its_tool_and_ignores_subagents_and_other_sessions(cx: &mut Test
         agent_id: Some("a1".into()),
         tool_input: None,
         tool_response: None,
+        ask: None,
         ..app.hook_of("claude", "s1", "Stop")
     };
     app.call(subagent).unwrap();

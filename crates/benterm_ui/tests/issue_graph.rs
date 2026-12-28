@@ -100,6 +100,7 @@ fn sample_epic() -> Epic {
                     state: PullRequestState::Merged,
                     head_ref_name: "issue-122".into(),
                     url: "https://github.com/example/api/pull/134".into(),
+                    checks: Default::default(),
                 }],
             },
         ],

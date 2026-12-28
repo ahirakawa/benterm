@@ -17,7 +17,7 @@ use alacritty_terminal::vte::{Params, Parser, Perform};
 
 use crate::event::TerminalEvent;
 use crate::program_status::{self, Message};
-use crate::{command_mark, notification};
+use crate::{command_mark, notification, osc_progress};
 
 /// Pushes beyond this many on one screen are cancelled. alacritty panics
 /// at 4096; the protocol lets a terminal keep fewer.
@@ -307,7 +307,8 @@ impl Perform for Watch {
             self.stop = Some(Stop::LongTitle(title));
             return;
         }
-        self.stop = notification::parse(params)
+        self.stop = osc_progress::parse(params)
+            .or_else(|| notification::parse(params))
             .or_else(|| command_mark::parse(params))
             .map(Stop::Event);
     }

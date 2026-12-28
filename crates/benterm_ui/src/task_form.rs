@@ -3,21 +3,26 @@
 //!
 //! Tab and Shift-Tab move between the fields, Left and Right choose the
 //! role while the roles have the keyboard, Enter makes the task and
-//! Escape gives up. When the task cannot be made the form stays and says
+//! Escape gives up. Space, or a click with Shift, keeps a role chosen
+//! while another is chosen: the form then makes a task for each, up to
+//! [`MAX_TASKS_AT_ONCE`], all with the same work. When the task cannot be made the form stays and says
 //! why, so that the name can be put right. A shell takes no work, so the
 //! form makes no task that would drop what was written.
 //!
 //! What was written in a form that is closed without making its task is
 //! kept as long as the window, and is there when the form opens again.
 
-use benterm_config::{Agent, Role, TaskAgent};
+use benterm_config::{Agent, Layout, Role, TaskAgent};
 use std::path::PathBuf;
 
-use benterm_task::{Git, IssueOrigin, TaskError, TaskErrorKind, branch_of_name};
+use benterm_task::{
+    Git, IssueOrigin, MAX_TASKS_AT_ONCE, TaskError, TaskErrorKind, branch_for_each, branch_of_name,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, ParentElement, Render, Styled, Subscription, Window, actions, div, px,
+    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Render, Styled, Subscription, Window,
+    actions, div, px,
 };
 
 use crate::BentermWindow;
@@ -38,6 +43,11 @@ actions!(
         NextRole,
         /// Chooses the role before.
         PreviousRole,
+        /// Keeps the role chosen while another is chosen, or no more.
+        AddRole,
+        NextLayout,
+        /// Chooses the layout before.
+        PreviousLayout,
         SubmitTask,
         /// Closes the form without making a task.
         CancelTask,
@@ -47,6 +57,8 @@ actions!(
 const KEY_CONTEXT: &str = "TaskForm";
 /// The key context of the row of roles, which has no text to type.
 const ROLES_CONTEXT: &str = "TaskFormRoles";
+/// The key context of the row of layouts.
+const LAYOUTS_CONTEXT: &str = "TaskFormLayouts";
 
 const WIDTH: f32 = 560.;
 /// How far below the top of the window the form floats.
@@ -57,6 +69,7 @@ const WORK_MIN_HEIGHT: f32 = 96.;
 
 pub fn bind_keys(cx: &mut App) {
     let (form, roles) = (Some(KEY_CONTEXT), Some(ROLES_CONTEXT));
+    let layouts = Some(LAYOUTS_CONTEXT);
     cx.bind_keys([
         // Beside Cmd-N, which makes a workspace without a task.
         KeyBinding::new("cmd-shift-n", NewTask, Some(sidebar::KEY_CONTEXT)),
@@ -66,9 +79,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-enter", SubmitTask, form),
         KeyBinding::new("right", NextRole, roles),
         KeyBinding::new("left", PreviousRole, roles),
+        KeyBinding::new("space", AddRole, roles),
         KeyBinding::new("enter", SubmitTask, roles),
         KeyBinding::new("cmd-enter", SubmitTask, roles),
         KeyBinding::new("escape", CancelTask, roles),
+        KeyBinding::new("right", NextLayout, layouts),
+        KeyBinding::new("left", PreviousLayout, layouts),
+        KeyBinding::new("enter", SubmitTask, layouts),
+        KeyBinding::new("cmd-enter", SubmitTask, layouts),
+        KeyBinding::new("escape", CancelTask, layouts),
     ]);
 }
 
@@ -79,6 +98,8 @@ pub struct TaskFormValues {
     pub name: String,
     pub branch: String,
     pub role: Option<String>,
+    /// The layout the task's workspace opens with, in place of the role.
+    pub layout: Option<String>,
     /// The issue the form was opened for.
     pub issue: Option<IssueOrigin>,
     pub work: String,
@@ -138,7 +159,18 @@ const NOT_A_REPOSITORY: &str =
 /// What the form tells the window.
 pub enum TaskFormEvent {
     Submitted(TaskFormValues, Option<TaskAgent>),
+    /// A task for each of two or more roles or agents.
+    SubmittedMany(TaskFormValues, Vec<TaskChoice>),
     Cancelled,
+}
+
+/// One of the roles or agents a task is made for, when there are more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskChoice {
+    pub role: Option<String>,
+    pub agent: Option<TaskAgent>,
+    /// The name of the role or the agent, which goes after the branch.
+    pub name: String,
 }
 
 /// A place the keyboard can be in, in the order Tab goes through them.
@@ -146,14 +178,16 @@ pub enum TaskFormEvent {
 enum Field {
     Name,
     Work,
+    Layout,
     Role,
     Branch,
     Repository,
 }
 
-const ORDER: [Field; 5] = [
+const ORDER: [Field; 6] = [
     Field::Name,
     Field::Work,
+    Field::Layout,
     Field::Role,
     Field::Branch,
     Field::Repository,
@@ -171,6 +205,8 @@ pub(crate) struct TaskDraft {
     /// The repository the form chose before the user wrote another.
     own_repository: String,
     role: DraftRole,
+    /// The name of the layout that was chosen.
+    layout: Option<String>,
     /// The field that had the keyboard.
     focused: Option<Field>,
 }
@@ -215,7 +251,15 @@ pub struct TaskForm {
     first: Field,
     /// Index of a role or the direct agent after the roles. None selects the shell.
     role: Option<usize>,
+    /// The places kept chosen while another is chosen, in the order
+    /// they were kept.
+    kept: Vec<usize>,
     role_focus: FocusHandle,
+    /// The layouts of the settings whose roles are there.
+    layouts: Vec<Layout>,
+    /// Index of the chosen layout; none opens one pane, as the role says.
+    layout: Option<usize>,
+    layout_focus: FocusHandle,
     /// The issue the form was opened for, with the repository it is of.
     issue: Option<(IssueOrigin, String)>,
     /// Why the task was not made.
@@ -246,6 +290,7 @@ impl TaskForm {
     fn new(
         defaults: TaskFormValues,
         roles: Vec<Role>,
+        layouts: Vec<Layout>,
         default_agent: Option<TaskAgent>,
         draft: Option<TaskDraft>,
         git: Git,
@@ -292,6 +337,11 @@ impl TaskForm {
                 place_of_agent(&roles, &agents, *agent).or(default_role)
             }
         };
+        let layout_name = match written {
+            Some(draft) => draft.layout.as_ref(),
+            None => defaults.layout.as_ref(),
+        };
+        let layout = layout_name.and_then(|name| layouts.iter().position(|l| &l.name == name));
         let first = written
             .and_then(|draft| draft.focused)
             .unwrap_or(Field::Name);
@@ -313,7 +363,11 @@ impl TaskForm {
             default_agent,
             agents,
             role,
+            kept: Vec::new(),
             role_focus: cx.focus_handle(),
+            layouts,
+            layout,
+            layout_focus: cx.focus_handle(),
             issue: defaults.opened_for(),
             defaults,
             own_repository,
@@ -399,6 +453,50 @@ impl TaskForm {
             .map(|role| role.name.clone())
     }
 
+    /// The name of the chosen layout, if one is.
+    pub fn layout(&self) -> Option<String> {
+        self.chosen_layout().map(|layout| layout.name.clone())
+    }
+
+    /// The names of the layouts the form offers.
+    pub fn layouts(&self) -> Vec<String> {
+        self.layouts
+            .iter()
+            .map(|layout| layout.name.clone())
+            .collect()
+    }
+
+    fn chosen_layout(&self) -> Option<&Layout> {
+        self.layout.and_then(|index| self.layouts.get(index))
+    }
+
+    /// Whether the keyboard goes to `field`: the layouts are there only
+    /// when the settings have one, and the roles only without a layout.
+    fn has_field(&self, field: Field) -> bool {
+        match field {
+            Field::Layout => !self.layouts.is_empty(),
+            Field::Role => self.layout.is_none(),
+            _ => true,
+        }
+    }
+
+    /// The fields Tab goes through, in order.
+    fn order(&self) -> Vec<Field> {
+        ORDER
+            .into_iter()
+            .filter(|field| self.has_field(*field))
+            .collect()
+    }
+
+    /// Chooses the layout `by` places on, with none between the last and
+    /// the first.
+    fn turn_layout(&mut self, by: usize, cx: &mut Context<Self>) {
+        let places = self.layouts.len() + 1;
+        let at = self.layout.map_or(0, |layout| layout + 1);
+        self.layout = ((at + by) % places).checked_sub(1);
+        cx.notify();
+    }
+
     /// The agent started without a role, when one is chosen.
     pub fn agent(&self) -> Option<Agent> {
         self.chosen_agent().map(|agent| agent.agent)
@@ -412,6 +510,68 @@ impl TaskForm {
     /// How many things can be chosen among the roles, the shell with them.
     fn places(&self) -> usize {
         self.roles.len() + self.agents.len() + 1
+    }
+
+    /// The places a task is made for, in the order of the roles: the
+    /// ones kept and the one chosen now, while that is within the limit.
+    fn choices(&self) -> Vec<usize> {
+        let mut places = self.kept.clone();
+        if let Some(role) = self.role
+            && !places.contains(&role)
+            && places.len() < MAX_TASKS_AT_ONCE
+        {
+            places.push(role);
+        }
+        places.sort_unstable();
+        places
+    }
+
+    /// The role and the agent of the place `at`, and its name.
+    fn choice_at(&self, at: usize) -> Option<TaskChoice> {
+        if let Some(role) = self.roles.get(at) {
+            return Some(TaskChoice {
+                role: Some(role.name.clone()),
+                agent: None,
+                name: role.name.clone(),
+            });
+        }
+        let agent = self.agents.get(at.checked_sub(self.roles.len())?)?;
+        Some(TaskChoice {
+            role: None,
+            agent: Some(agent.clone()),
+            name: agent.agent.name().to_owned(),
+        })
+    }
+
+    /// The names of the roles and the agents a task is made for.
+    pub fn chosen(&self) -> Vec<String> {
+        let choices = self.choices().into_iter();
+        choices
+            .filter_map(|at| self.choice_at(at))
+            .map(|choice| choice.name)
+            .collect()
+    }
+
+    /// Keeps the role chosen now while another is chosen, or keeps it no
+    /// more.
+    fn add_role(&mut self, cx: &mut Context<Self>) {
+        let Some(role) = self.role else {
+            return;
+        };
+        match self.kept.iter().position(|kept| *kept == role) {
+            Some(at) => {
+                self.kept.remove(at);
+            }
+            None if self.kept.len() < MAX_TASKS_AT_ONCE => self.kept.push(role),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Whether the role chosen now would be one more than the limit.
+    fn over_limit(&self) -> bool {
+        self.role
+            .is_some_and(|role| !self.kept.contains(&role) && self.kept.len() >= MAX_TASKS_AT_ONCE)
     }
 
     /// Why the task was not made, while the form says so.
@@ -429,8 +589,15 @@ impl TaskForm {
     /// said once the form was sent, until a role is chosen or the work is
     /// empty.
     pub fn role_error(&self, cx: &App) -> Option<String> {
+        if self.over_limit() {
+            return Some(format!(
+                "一度に作れるタスクは{MAX_TASKS_AT_ONCE}つまでです。✓ の付いた{MAX_TASKS_AT_ONCE}つを作ります。"
+            ));
+        }
         (self.work_for_shell && self.has_work_for_shell(cx)).then(|| {
-            if self.roles.is_empty() {
+            if self.layout.is_some() {
+                "この配置にはロールのペインがないので、Work の文を渡せません。ロールのある配置を選ぶか、Work を空にしてください。"
+            } else if self.roles.is_empty() {
                 "シェルには Work の文を渡せません。Role で Claude Code、Codex、Antigravity のどれかを選ぶか、Work を空にしてください。"
             } else {
                 "シェルには Work の文を渡せません。Role を選ぶか、Work を空にしてください。"
@@ -439,9 +606,14 @@ impl TaskForm {
         })
     }
 
-    /// Whether there is work and a shell is chosen, which would drop it.
+    /// Whether there is work and a shell is chosen, or a layout without
+    /// a role, which would drop it.
     fn has_work_for_shell(&self, cx: &App) -> bool {
-        self.role.is_none() && !self.work.read(cx).text().trim().is_empty()
+        let no_agent = match self.chosen_layout() {
+            Some(layout) => layout.first_role().is_none(),
+            None => self.choices().is_empty(),
+        };
+        no_agent && !self.work.read(cx).text().trim().is_empty()
     }
 
     pub(crate) fn failed(&mut self, error: TaskError, cx: &mut Context<Self>) {
@@ -492,13 +664,14 @@ impl TaskForm {
             Field::Work => &self.work,
             Field::Repository => &self.repository,
             Field::Role => return self.role_focus.clone(),
+            Field::Layout => return self.layout_focus.clone(),
         };
         editor.read(cx).focus_handle().clone()
     }
 
     /// The field that has the keyboard.
     fn focused(&self, window: &Window, cx: &App) -> Option<Field> {
-        ORDER
+        self.order()
             .into_iter()
             .find(|field| self.focus_of(*field, cx).is_focused(window))
     }
@@ -528,6 +701,7 @@ impl TaskForm {
                 (None, Some(agent)) => DraftRole::Agent(agent),
                 (None, None) => DraftRole::Shell,
             },
+            layout: self.layout(),
             focused: self.focused(window, cx),
         })
     }
@@ -548,6 +722,12 @@ impl TaskForm {
             &self.agents,
             self.default_agent.as_ref(),
         );
+        self.kept.clear();
+        self.layout = self
+            .defaults
+            .layout
+            .as_ref()
+            .and_then(|name| self.layouts.iter().position(|layout| &layout.name == name));
         self.own_repository = self.defaults.repository.clone();
         self.from_draft = false;
         self.error = None;
@@ -557,11 +737,12 @@ impl TaskForm {
     }
 
     fn step(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.order();
         let at = self
             .focused(window, cx)
-            .and_then(|field| ORDER.iter().position(|other| *other == field));
-        let next = at.map_or(0, |at| (at + by) % ORDER.len());
-        window.focus(&self.focus_of(ORDER[next], cx), cx);
+            .and_then(|field| order.iter().position(|other| *other == field));
+        let next = at.map_or(0, |at| (at + by) % order.len());
+        window.focus(&self.focus_of(order[next], cx), cx);
         cx.notify();
     }
 
@@ -599,11 +780,32 @@ impl TaskForm {
             repository,
             name: text(&self.name),
             branch: text(&self.branch),
-            role: self.role(),
+            // A layout starts the roles of its panes.
+            role: self.role().filter(|_| self.layout.is_none()),
+            layout: self.layout(),
             work: text(&self.work),
         };
-        let agent = self.chosen_agent().cloned();
-        cx.emit(TaskFormEvent::Submitted(values, agent));
+        if self.layout.is_some() {
+            cx.emit(TaskFormEvent::Submitted(values, None));
+            cx.notify();
+            return;
+        }
+        let mut choices: Vec<TaskChoice> = self
+            .choices()
+            .into_iter()
+            .filter_map(|at| self.choice_at(at))
+            .collect();
+        if choices.len() > 1 {
+            cx.emit(TaskFormEvent::SubmittedMany(values, choices));
+        } else {
+            // The one kept may be another than the one chosen now.
+            let one = choices.pop();
+            let (role, agent) = one.map_or((None, None), |one| (one.role, one.agent));
+            cx.emit(TaskFormEvent::Submitted(
+                TaskFormValues { role, ..values },
+                agent,
+            ));
+        }
         cx.notify();
     }
 
@@ -621,7 +823,7 @@ impl TaskForm {
         let theme = &self.theme;
         let has_keyboard = focused == Some(field);
         // The roles are chips, which have their own edges.
-        let boxed = field != Field::Role;
+        let boxed = field != Field::Role && field != Field::Layout;
         div()
             .id(label)
             .debug_selector(move || format!("task-field-{label}"))
@@ -702,9 +904,23 @@ impl TaskForm {
 
     fn role_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = &self.theme;
+        let choices = self.choices();
+        // With more than one, each that is chosen has a mark beside its
+        // color.
+        let many = choices.len() > 1;
         let chip =
             |index: Option<usize>, label: String, agent: Option<Agent>, cx: &mut Context<Self>| {
-                let chosen = self.role == index;
+                let chosen = match index {
+                    Some(index) => choices.contains(&index),
+                    None => choices.is_empty(),
+                };
+                // Where Left and Right are, when that is not chosen.
+                let at = many && !chosen && self.role == index;
+                let label = if many && chosen {
+                    format!("✓ {label}")
+                } else {
+                    label
+                };
                 // Antigravity has the icon and the color it has in the panes.
                 let (tag, icon) = match agent {
                     None => (None, None),
@@ -714,6 +930,8 @@ impl TaskForm {
                         Some(("Antigravity", self.antigravity)),
                         Some(ProgramIcon::Antigravity),
                     ),
+                    Some(Agent::OpenCode) => (Some(("OpenCode", theme.secondary_text)), None),
+                    Some(Agent::Pi) => (Some(("Pi", theme.secondary_text)), None),
                 };
                 div()
                     .id(("task-role", index.map_or(0, |index| index + 1)))
@@ -732,6 +950,7 @@ impl TaskForm {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                     })
                     .when(!chosen, |chip| chip.text_color(hsla(theme.secondary_text)))
+                    .when(at, |chip| chip.border_color(hsla(theme.text)))
                     .when_some(icon, |chip, icon| {
                         let square = self.antigravity;
                         chip.child(
@@ -758,8 +977,11 @@ impl TaskForm {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.role = index;
+                            if event.modifiers.shift {
+                                this.add_role(cx);
+                            }
                             cx.notify();
                         }),
                     )
@@ -773,6 +995,8 @@ impl TaskForm {
                 Agent::Claude => "Claude Code",
                 Agent::Codex => "Codex",
                 Agent::Antigravity => "Antigravity",
+                Agent::OpenCode => "OpenCode",
+                Agent::Pi => "Pi",
             };
             let label = agent
                 .model
@@ -793,6 +1017,7 @@ impl TaskForm {
             .on_action(
                 cx.listener(|this, _: &PreviousRole, _, cx| this.turn_role(this.places() - 1, cx)),
             )
+            .on_action(cx.listener(|this, _: &AddRole, _, cx| this.add_role(cx)))
             .on_action(cx.listener(|this, _: &SubmitTask, _, cx| this.submit(cx)))
             .on_action(cx.listener(|_, _: &CancelTask, _, cx| cx.emit(TaskFormEvent::Cancelled)))
             .flex()
@@ -801,6 +1026,87 @@ impl TaskForm {
             .min_w_0()
             .gap_1()
             .children(chips)
+    }
+}
+
+impl TaskForm {
+    /// The row of layouts, none first, and under it what the chosen one
+    /// starts, so that it is seen before anything runs.
+    fn layout_chips(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = &self.theme;
+        let chip = |index: Option<usize>, label: String, cx: &mut Context<Self>| {
+            let chosen = self.layout == index;
+            div()
+                .id(("task-layout", index.map_or(0, |index| index + 1)))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded(px(crate::theme::RADIUS_CONTROL))
+                .border_1()
+                .border_color(hsla(theme.input_border))
+                .cursor_pointer()
+                .when(chosen, |chip| {
+                    chip.bg(crate::design::with_alpha(theme.accent, 0.14))
+                        .border_color(hsla(theme.accent))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .when(!chosen, |chip| chip.text_color(hsla(theme.secondary_text)))
+                .child(label)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.layout = index;
+                        cx.notify();
+                    }),
+                )
+        };
+        let mut chips = vec![chip(None, "none".to_owned(), cx)];
+        for (index, layout) in self.layouts.iter().enumerate() {
+            chips.push(chip(Some(index), layout.name.clone(), cx));
+        }
+        let panes = self.chosen_layout().map(|layout| {
+            let panes: Vec<String> = layout
+                .panes()
+                .into_iter()
+                .map(|pane| crate::layouts::pane_label(pane, &self.roles))
+                .collect();
+            let work = match layout.first_role() {
+                Some(role) => format!("Work は {role} のエージェントに渡します。"),
+                None => String::new(),
+            };
+            div()
+                .debug_selector(|| "task-layout-panes".into())
+                .text_size(px(crate::theme::small_text(theme.font_size)))
+                .text_color(hsla(theme.secondary_text))
+                .child(format!(
+                    "このタスクでは {} のペインを開きます。{work}",
+                    panes.join("、")
+                ))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("task-layouts")
+                    .track_focus(&self.layout_focus)
+                    .key_context(LAYOUTS_CONTEXT)
+                    .on_action(cx.listener(|this, _: &NextLayout, _, cx| this.turn_layout(1, cx)))
+                    .on_action(cx.listener(|this, _: &PreviousLayout, _, cx| {
+                        this.turn_layout(this.layouts.len(), cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &SubmitTask, _, cx| this.submit(cx)))
+                    .on_action(
+                        cx.listener(|_, _: &CancelTask, _, cx| cx.emit(TaskFormEvent::Cancelled)),
+                    )
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(chips),
+            )
+            .children(panes)
     }
 }
 
@@ -836,9 +1142,25 @@ impl Render for TaskForm {
                 .text_color(hsla(self.theme.error))
                 .child(error)
         });
-        let role = self
-            .row(Field::Role, "Role", focused, chips, cx)
-            .children(role_error);
+        // What is made when more than one is chosen.
+        let chosen = self.choices().len();
+        let role_note = (chosen > 1 && role_error.is_none()).then(|| {
+            div()
+                .debug_selector(|| "task-role-note".into())
+                .text_size(px(crate::theme::small_text(self.theme.font_size)))
+                .text_color(hsla(self.theme.secondary_text))
+                .child(format!(
+                    "タスクを{chosen}つ作ります。どれにも同じ Work を渡し、ブランチの名前の後ろに Role の名前を付けます。"
+                ))
+        });
+        let role = self.has_field(Field::Role).then(|| {
+            self.row(Field::Role, "Role", focused, chips, cx)
+                .children(role_note)
+        });
+        let layout = self.has_field(Field::Layout).then(|| {
+            let layouts = self.layout_chips(cx);
+            self.row(Field::Layout, "Layout", focused, layouts, cx)
+        });
         // What is seldom changed, side by side under the rest.
         let branch = self
             .row(Field::Branch, "Branch", focused, self.branch.clone(), cx)
@@ -895,6 +1217,7 @@ impl Render for TaskForm {
                 .text_color(hsla(theme.secondary_text))
                 .child(hint_item("Tab", "Next"))
                 .child(hint_item("← →", "Role"))
+                .child(hint_item("Space", "Add"))
                 .child(hint_item("Esc", "Close"))
         };
         let error = self.error.clone().map(|error| {
@@ -938,7 +1261,7 @@ impl Render for TaskForm {
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &NextField, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousField, window, cx| {
-                this.step(ORDER.len() - 1, window, cx)
+                this.step(this.order().len() - 1, window, cx)
             }))
             .on_action(cx.listener(|this, _: &SubmitTask, _, cx| this.submit(cx)))
             .occlude()
@@ -978,7 +1301,9 @@ impl Render for TaskForm {
                     )
                     .child(name)
                     .child(work)
-                    .child(role)
+                    .children(layout)
+                    .children(role)
+                    .children(role_error)
                     .child(div().flex().gap(px(10.)).child(branch).child(repository))
                     .children(error),
             )
@@ -1025,6 +1350,7 @@ impl BentermWindow {
                 name: String::new(),
                 branch: String::new(),
                 role: None,
+                layout: None,
                 issue: None,
                 work: String::new(),
             },
@@ -1047,7 +1373,7 @@ impl BentermWindow {
 
     fn open_task_form_with(
         &mut self,
-        defaults: TaskFormValues,
+        mut defaults: TaskFormValues,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1057,6 +1383,10 @@ impl BentermWindow {
             return;
         }
         let roles = self.settings.roles().to_vec();
+        let layouts = self.settings.layouts();
+        if defaults.layout.is_none() {
+            defaults.layout = self.settings.default_task_layout().map(str::to_owned);
+        }
         let theme = self.settings.theme().command_palette.clone();
         let antigravity = self.settings.theme().panes.program_colors.antigravity;
         let agent = self.settings.default_task_agent().cloned();
@@ -1067,11 +1397,25 @@ impl BentermWindow {
             .position(|draft| draft.issue == opened_for)
             .map(|at| drafts.remove(at));
         let git = self.git(self.shells.as_ref());
-        let view =
-            cx.new(|cx| TaskForm::new(defaults, roles, agent, draft, git, theme, antigravity, cx));
+        let view = cx.new(|cx| {
+            TaskForm::new(
+                defaults,
+                roles,
+                layouts,
+                agent,
+                draft,
+                git,
+                theme,
+                antigravity,
+                cx,
+            )
+        });
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             TaskFormEvent::Submitted(values, agent) => {
                 this.submit_task_form(values.clone(), agent.clone(), window, cx)
+            }
+            TaskFormEvent::SubmittedMany(values, choices) => {
+                this.submit_task_form_for_each(values.clone(), choices.clone(), window, cx)
             }
             TaskFormEvent::Cancelled => this.close_task_form(window, cx),
         });
@@ -1122,6 +1466,21 @@ impl BentermWindow {
             .detach();
             return;
         }
+        let layout = match &values.layout {
+            Some(name) => match self
+                .settings
+                .layouts()
+                .into_iter()
+                .find(|layout| &layout.name == name)
+            {
+                Some(layout) => Some(layout),
+                None => {
+                    let error = format!("there is no layout {name:?}");
+                    return self.task_form_failed(TaskError::new(error), cx);
+                }
+            },
+            None => None,
+        };
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let sent = values.clone();
         let request = TaskRequest {
@@ -1132,7 +1491,11 @@ impl BentermWindow {
             issue: values.issue,
             agent,
             work: values.work,
+            layout,
             select: true,
+            worker: None,
+            numbered: false,
+            batch: None,
         };
         // The form may be closed, and another opened, before the task
         // is made: only the form that asked is told.
@@ -1161,6 +1524,110 @@ impl BentermWindow {
             },
         );
         self.create_task(request, &shells, window, cx, done);
+    }
+
+    /// Makes a task for each of `choices`, one after another, all with the
+    /// same work. A task that cannot be made leaves the others as they
+    /// are made, and the window says why it was not.
+    fn submit_task_form_for_each(
+        &mut self,
+        values: TaskFormValues,
+        choices: Vec<TaskChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shells) = self.shells.clone() else {
+            return self.task_form_failed(TaskError::new("this window cannot start tasks"), cx);
+        };
+        if shells.login_env.is_pending() {
+            let taken = shells.login_env.taken();
+            cx.spawn_in(window, async move |this, cx| {
+                taken.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.submit_task_form_for_each(values, choices, window, cx)
+                });
+            })
+            .detach();
+            return;
+        }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let directory = typed_directory(&values.repository, home.as_deref());
+        // Milliseconds are enough to tell the requests of one user apart.
+        let batch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let requests = choices
+            .into_iter()
+            .take(MAX_TASKS_AT_ONCE)
+            .enumerate()
+            .map(|(at, choice)| {
+                let branch = branch_for_each(&values.name, Some(&values.branch), &choice.name);
+                let request = TaskRequest {
+                    directory: directory.clone(),
+                    name: values.name.clone(),
+                    branch: Some(branch),
+                    role: choice.role,
+                    issue: values.issue,
+                    agent: choice.agent,
+                    work: values.work.clone(),
+                    layout: None,
+                    // The first is on view, as a task made alone is.
+                    select: at == 0,
+                    worker: None,
+                    numbered: true,
+                    batch: Some(batch),
+                };
+                (choice.name, request)
+            })
+            .collect();
+        let asked = self.task_form().map(|form| form.entity_id());
+        let sent = values;
+        let done = Box::new(
+            move |this: &mut Self,
+                  results: Vec<(String, Result<TaskStarted, TaskError>)>,
+                  window: &mut Window,
+                  cx: &mut Context<Self>| {
+                let same = asked.is_some() && this.task_form().map(|f| f.entity_id()) == asked;
+                let made = results
+                    .iter()
+                    .filter(|(_, started)| started.is_ok())
+                    .count();
+                let total = results.len();
+                let mut failed = results
+                    .into_iter()
+                    .filter_map(|(name, started)| Some((name, started.err()?)))
+                    .peekable();
+                if made == 0 {
+                    // Nothing was made: the form stays, as for one task.
+                    let Some((_, error)) = failed.next() else {
+                        return;
+                    };
+                    return if same {
+                        this.task_form_failed(error, cx)
+                    } else {
+                        this.task_failed(format!("The task was not made: {error}."), cx)
+                    };
+                }
+                this.tasks.drafts.retain(|draft| !draft.is_of(&sent));
+                if same {
+                    this.tasks.form = None;
+                    this.focus_selected(window, cx);
+                }
+                if failed.peek().is_some() {
+                    let why: Vec<String> = failed
+                        .map(|(name, error)| {
+                            format!("{name} のタスクは作れませんでした（{error}）。")
+                        })
+                        .collect();
+                    let said = format!(
+                        "タスクを{total}つのうち{made}つ作りました。{}",
+                        why.concat()
+                    );
+                    this.task_failed(said, cx);
+                }
+            },
+        );
+        self.create_tasks(requests, Vec::new(), &shells, window, cx, done);
     }
 
     fn task_form_failed(&mut self, error: TaskError, cx: &mut Context<Self>) {

@@ -59,6 +59,7 @@ fn stop_hook() -> ReportHook {
         agent_id: None,
         tool_input: None,
         tool_response: None,
+        ask: None,
     }
 }
 
@@ -93,6 +94,7 @@ fn every_request_survives_a_round_trip() {
             agent_id: Some("a1".into()),
             tool_input: None,
             tool_response: None,
+            ask: None,
             ..stop_hook()
         }),
         Request::ReadAgentState(ReadAgentState {
@@ -390,6 +392,7 @@ fn a_hook_report_carries_what_a_tool_was_given_and_answered() {
         tool_name: Some("TodoWrite".into()),
         tool_input: Some(json!({"todos": [{"content": "Read", "status": "pending"}]})),
         tool_response: Some(json!("done")),
+        ask: None,
         ..stop_hook()
     };
 
@@ -572,5 +575,74 @@ fn a_browser_is_opened_with_the_address_alone() {
     assert_eq!(
         value(&written)["params"],
         json!({"url": "https://example.com/", "direction": "right"})
+    );
+}
+
+/// Only the user makes, changes and deletes a bot, in the window: the
+/// socket API has no method for it, nor for turning its looking around
+/// on or off, nor for stopping it and resuming it.
+#[test]
+fn no_method_makes_changes_or_deletes_a_bot() {
+    for method in [
+        "bot.create",
+        "bot.new",
+        "bot.rename",
+        "bot.update",
+        "bot.change",
+        "bot.set_purpose",
+        "bot.set_repositories",
+        "bot.delete",
+        "bot.remove",
+        "bot.list",
+        "bots.create",
+        "bots.delete",
+        "bot.look_around",
+        "bot.set_look_around",
+        "bot.look_around_on",
+        "bot.look_around_off",
+        "bot.schedule",
+        "bot.set_schedule",
+        "bot.schedule_on",
+        "bot.schedule_off",
+        "bot.schedule_history",
+        "bot.pause",
+        "bot.stop",
+        "bot.resume",
+        "bot.start",
+        "bot.restart",
+        "bot.set_stopped",
+        "bots.stop",
+    ] {
+        let line = format!(
+            r#"{{"id":5,"method":"{method}","params":{{"name":"keeper","purpose":"x","repositories":["/home/u/src/benterm"]}}}}"#
+        );
+        let error = RequestFrame::parse(&line).unwrap_err();
+        assert_eq!(error.error.code, ErrorCode::UnknownMethod, "{method}");
+    }
+}
+
+#[test]
+fn the_issue_methods_have_fixed_names_and_survive_a_round_trip() {
+    let add = Request::AddIssue(benterm_ipc::AddIssue {
+        repository: "/home/u/benterm".into(),
+        title: "Fix".into(),
+        body: Some("It jumps.".into()),
+        caller: Some(PaneId::new(4)),
+    });
+    let list = Request::ListIssues(benterm_ipc::ListIssues {
+        repository: Some("/home/u/benterm".into()),
+        ready: true,
+        caller: None,
+    });
+    for (request, method) in [(add, "issue.add"), (list, "issue.list")] {
+        let frame = RequestFrame::new(3, request);
+        assert_eq!(value(&frame.to_line())["method"], method);
+        assert_eq!(RequestFrame::parse(&frame.to_line()).unwrap(), frame);
+    }
+
+    let frame = RequestFrame::parse(r#"{"id":1,"method":"issue.list"}"#).unwrap();
+    assert_eq!(
+        frame.request,
+        Request::ListIssues(benterm_ipc::ListIssues::default())
     );
 }

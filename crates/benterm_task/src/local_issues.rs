@@ -18,6 +18,15 @@
 //! stranger wrote: no more than [`LOCAL_ISSUES_LIMIT`] bytes of it, and
 //! never through a symbolic link.
 //!
+//! An issue may say its `priority`, `high`, `normal` or `low`, and the
+//! times it was made and last changed, `created_at_ms` and
+//! `updated_at_ms` in milliseconds since 1970, which
+//! [`crate::change_local_issues`] writes. A priority of another word is
+//! read as none, and is kept until the priority is set.
+//!
+//! An issue may point at one issue of GitHub, `"github": {"repository":
+//! "owner/name", "number": 12}`; see [`crate::GithubLink`].
+//!
 //! The file may also say `next_number`, the number of the next issue
 //! that [`crate::change_local_issues`] makes. A field this build does
 //! not know is kept as it is when the file is written again, unless it
@@ -32,6 +41,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::github_link::GithubLink;
 
 pub const LOCAL_ISSUES_DIRECTORY: &str = ".benterm";
 pub const LOCAL_ISSUES_FILE: &str = "issues.json";
@@ -53,8 +64,50 @@ pub enum LocalIssueState {
 }
 
 impl LocalIssueState {
-    fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         *self == Self::Open
+    }
+}
+
+/// How soon a local issue is to be done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocalIssuePriority {
+    High,
+    Normal,
+    Low,
+}
+
+impl LocalIssuePriority {
+    pub const ALL: [LocalIssuePriority; 3] = [Self::High, Self::Normal, Self::Low];
+
+    /// The name the screens and the help use.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::High => "High",
+            Self::Normal => "Normal",
+            Self::Low => "Low",
+        }
+    }
+
+    /// The word of the file.
+    fn word(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+
+    /// The priority a value of the file says, if it says one this build
+    /// knows.
+    pub(crate) fn of(value: &Value) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|priority| value.as_str() == Some(priority.word()))
+    }
+
+    pub(crate) fn value(priority: Option<Self>) -> Option<Value> {
+        priority.map(|priority| Value::String(priority.word().to_owned()))
     }
 }
 
@@ -68,6 +121,18 @@ pub struct LocalIssue {
     /// The numbers of the issues to be done before this one, each once.
     pub blocked_by: Vec<u64>,
     pub description: Option<String>,
+    /// None also when the file says a priority this build does not know.
+    pub priority: Option<LocalIssuePriority>,
+    /// When the issue was made, in milliseconds since 1970. An issue
+    /// made by an older build or by hand may have none.
+    pub created_at_ms: Option<u64>,
+    /// When the issue was last changed, in milliseconds since 1970.
+    pub updated_at_ms: Option<u64>,
+    /// The issue of GitHub it points at.
+    pub github: Option<GithubLink>,
+    /// The name of the bot that wrote it down. None for an issue the
+    /// user wrote.
+    pub bot: Option<String>,
 }
 
 /// The issues of a file, in the order the file has them. Every number is
@@ -169,12 +234,24 @@ pub(crate) struct WrittenIssue {
     pub(crate) blocked_by: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
+    /// As the file says it, so that a word this build does not know is
+    /// written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) priority: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) created_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) updated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) github: Option<GithubLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bot: Option<String>,
     #[serde(flatten)]
     pub(crate) other: Map<String, Value>,
 }
 
 /// The fields of the format, as [`spelt_alike`] compares them.
-const FIELDS: [&str; 9] = [
+const FIELDS: [&str; 14] = [
     "version",
     "nextnumber",
     "issues",
@@ -184,6 +261,11 @@ const FIELDS: [&str; 9] = [
     "parent",
     "blockedby",
     "description",
+    "priority",
+    "createdatms",
+    "updatedatms",
+    "github",
+    "bot",
 ];
 
 /// A field the format does not have is kept, but one that is a field of
@@ -281,6 +363,11 @@ pub(crate) fn check(written: &Written) -> Result<LocalIssues, LocalIssuesError> 
                 .description
                 .clone()
                 .filter(|text| !text.trim().is_empty()),
+            priority: issue.priority.as_ref().and_then(LocalIssuePriority::of),
+            created_at_ms: issue.created_at_ms,
+            updated_at_ms: issue.updated_at_ms,
+            github: issue.github.clone(),
+            bot: issue.bot.clone(),
         });
     }
     Ok(LocalIssues { issues })

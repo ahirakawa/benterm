@@ -152,6 +152,9 @@ struct Agent {
     /// Private file-based mailbox directory, when
     /// created for this agent.
     mailbox_dir: Option<PathBuf>,
+    /// The number of the agent in the app's records of workers, when the
+    /// app started it as one: the app keeps its reports and its end.
+    worker: Option<u64>,
 }
 
 enum Place {
@@ -405,6 +408,13 @@ impl Agents {
 }
 
 impl BentermWindow {
+    /// The name of the agent in `pane`, while it runs.
+    pub(crate) fn agent_name_in(&self, pane: PaneId) -> Option<String> {
+        self.agents
+            .with_pane(pane.get())
+            .map(|agent| agent.name.clone())
+    }
+
     /// The agents the window runs, oldest first.
     pub fn agents(&self, _: &App) -> Vec<AgentRow> {
         self.agents
@@ -456,6 +466,62 @@ impl BentermWindow {
     pub fn inbox_is_held(&self, pane: u64) -> bool {
         let inbox = self.agents.inboxes.get(&pane);
         inbox.is_some_and(|inbox| inbox.held)
+    }
+
+    /// Makes the agent `name` a worker the app started for `request`: from
+    /// now on the app keeps its reports in its records, also with no pane
+    /// to report to, and when it ends, whether it made none. Only the app
+    /// does this, for the agents it starts; no request of the socket API
+    /// does. Returns the worker's number in the records.
+    pub fn record_worker(&mut self, name: &str, request: &str) -> Result<u64, String> {
+        let Some(agent) = self.agents.named(name) else {
+            return Err(format!("no agent named {name:?} runs"));
+        };
+        if let Some(id) = agent.worker {
+            return Ok(id);
+        }
+        let id = self
+            .worker_reports
+            .start(name, request)
+            .map_err(|error| error.to_string())?;
+        if let Some(agent) = self.agents.list.iter_mut().find(|agent| agent.name == name) {
+            agent.worker = Some(id);
+        }
+        Ok(id)
+    }
+
+    /// Writes down that the worker in `pane` has ended, if the agent there
+    /// is one. A work of a bot it was doing fails, and the bots and the
+    /// works that wait are looked at once this update is done.
+    fn record_worker_end(&self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let worker = self.agents.with_pane(pane.get()).and_then(|a| a.worker);
+        let Some(id) = worker else {
+            return;
+        };
+        if let Err(error) = self.worker_reports.end(id) {
+            eprintln!("benterm: could not record the end of the worker {id}: {error}");
+        }
+        if let Err(error) = self.bot_work.store().worker_ended(id) {
+            eprintln!("benterm: could not record the end of the work of the worker {id}: {error}");
+        }
+        cx.defer_in(window, |this, window, cx| this.check_bot_work(window, cx));
+    }
+
+    /// Whether `pane` is the pane of a worker the app started.
+    pub(crate) fn is_worker_pane(&self, pane: u64) -> bool {
+        self.agents
+            .with_pane(pane)
+            .is_some_and(|agent| agent.worker.is_some())
+    }
+
+    /// The pane of the worker with the number `worker` in the records,
+    /// while it runs.
+    pub(crate) fn worker_pane(&self, worker: u64) -> Option<PaneId> {
+        self.agents
+            .list
+            .iter()
+            .find(|agent| agent.worker == Some(worker))
+            .map(|agent| agent.pane)
     }
 
     /// Takes what the agent `name` writes to the mailbox `dir` from now
@@ -742,6 +808,7 @@ impl BentermWindow {
             first_message_line: request.first_message_line,
             report_status: None,
             mailbox_dir,
+            worker: None,
         });
         if let Some(parent_id) = parent_id {
             self.sync_mailbox_peers(parent_id);
@@ -783,6 +850,7 @@ impl BentermWindow {
             first_message_line: None,
             report_status: None,
             mailbox_dir: None,
+            worker: None,
         });
         self.sync_graph(cx);
     }
@@ -824,6 +892,7 @@ impl BentermWindow {
                 first_message_line: None,
                 report_status: None,
                 mailbox_dir: None,
+                worker: None,
             });
             self.tell_restarted(agent.parent, agent.name, agent.pane.get(), RESTORED, cx);
         }
@@ -897,6 +966,11 @@ impl BentermWindow {
         if self.agents.followed.remove(&pane.get()).is_none() {
             return;
         }
+        let exit_code = self
+            .terminal_with_id(pane, cx)
+            .and_then(|view| view.read(cx).exit_code());
+        self.look_around_closed(pane, exit_code);
+        self.consults_of_closed(pane, cx);
         self.keep_closed_node(pane, cx);
         self.agents.owing.remove(&pane.get());
         self.agents.peer_rounds.remove(&pane.get());
@@ -918,6 +992,7 @@ impl BentermWindow {
         if let Some((_, Some(dir))) = &closed_info {
             crate::mailbox::cleanup_mailbox(dir);
         }
+        self.record_worker_end(pane, window, cx);
         // Behind the window the agent is what keeps the terminal, so
         // this closes it. A pane is closed by its grid.
         self.agents.list.retain(|agent| agent.pane != pane);
@@ -947,6 +1022,7 @@ impl BentermWindow {
                 .update(cx, |grid, cx| grid.end_pane(place.pane, window, cx));
         }
         self.keep_closed_node(pane, cx);
+        self.record_worker_end(pane, window, cx);
         // Behind the window the agent is all that keeps the terminal.
         self.agents
             .list
@@ -1380,30 +1456,58 @@ impl BentermWindow {
     ) -> Result<ReportAccepted, ApiError> {
         let (from, _) = self.find_terminal(request.from, cx)?;
         let agent = self.agents.with_pane(from.get());
-        let Some((name, parent)) = agent.and_then(|a| Some((a.name.clone(), a.parent?))) else {
-            return Err(failed(format!(
-                "pane {from} was not started by another pane, so it has nobody to report to"
-            )));
+        let worker = agent.and_then(|agent| agent.worker);
+        let Some((name, parent)) = agent.map(|a| (a.name.clone(), a.parent)) else {
+            return Err(nobody_to_report_to(from));
         };
-        let parent_runs = self
-            .find_terminal(api_id(parent), cx)
-            .is_ok_and(|(_, view)| !view.read(cx).has_exited());
-        if !parent_runs {
-            return Err(failed(format!(
-                "pane {parent}, which started the agent {name:?}, has closed"
-            )));
-        }
+        let parent_runs = |parent: PaneId| {
+            self.find_terminal(api_id(parent), cx)
+                .is_ok_and(|(_, view)| !view.read(cx).has_exited())
+        };
+        // A worker the app started reports to the app, and to its parent
+        // too while the parent runs.
+        let parent = match (parent, worker) {
+            (Some(parent), _) if parent_runs(parent) => Some(parent),
+            (_, Some(_)) => None,
+            (None, None) => return Err(nobody_to_report_to(from)),
+            (Some(parent), None) => {
+                return Err(failed(format!(
+                    "pane {parent}, which started the agent {name:?}, has closed"
+                )));
+            }
+        };
         if request.text.len() > REPORT_LIMIT {
             return Err(invalid(format!(
                 "a report is at most {REPORT_LIMIT} bytes; write the rest to a file and name it"
             )));
         }
-        let inbox = self.agents.inboxes.entry(parent.get()).or_default();
-        if inbox.items.len() >= INBOX_CAPACITY {
+        if let Some(parent) = parent
+            && self
+                .agents
+                .inboxes
+                .get(&parent.get())
+                .is_some_and(|inbox| inbox.items.len() >= INBOX_CAPACITY)
+        {
             return Err(failed(format!(
                 "{INBOX_CAPACITY} reports are waiting for pane {parent} already"
             )));
         }
+        if let Some(id) = worker {
+            self.worker_reports
+                .report(id, request.status, &request.text)
+                .map_err(|error| failed(error.to_string()))?;
+            self.bot_work_reported(id, request.status, &request.text, cx);
+        }
+        if let Some(status) = request.status
+            && let Some(agent) = self.agents.with_pane_mut(from.get())
+        {
+            agent.report_status = Some(status);
+            cx.notify();
+        }
+        let Some(parent) = parent else {
+            return Ok(ReportAccepted { parent: None });
+        };
+        let inbox = self.agents.inboxes.entry(parent.get()).or_default();
         // The report is in the inbox before the answer says it
         // was taken, so a report that was taken is never lost on the way.
         // Kept for the graph once, here where it is taken, however long
@@ -1418,17 +1522,11 @@ impl BentermWindow {
                 status: request.status,
             },
         });
-        if let Some(status) = request.status
-            && let Some(agent) = self.agents.with_pane_mut(from.get())
-        {
-            agent.report_status = Some(status);
-            cx.notify();
-        }
         self.keep_message(MessageKind::Report, from, parent, &line, cx);
         self.check_waits(cx);
         self.deliver_inbox(parent, cx);
         Ok(ReportAccepted {
-            parent: api_id(parent),
+            parent: Some(api_id(parent)),
         })
     }
 
@@ -2028,10 +2126,22 @@ fn invalid(message: String) -> ApiError {
     ApiError::new(ErrorCode::InvalidParams, message)
 }
 
+fn nobody_to_report_to(pane: PaneId) -> ApiError {
+    failed(format!(
+        "pane {pane} was not started by another pane, so it has nobody to report to"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use benterm_ipc::PaneId as ApiPaneId;
+
+    #[test]
+    fn the_records_of_workers_have_the_limits_of_an_inbox() {
+        assert_eq!(benterm_task::WORKER_REPORTS_LIMIT, INBOX_CAPACITY);
+        assert_eq!(benterm_task::WORKER_REPORT_LIMIT, REPORT_LIMIT);
+    }
 
     #[test]
     fn program_injects_agent_name_and_parent_pane_id_env() {

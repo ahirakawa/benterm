@@ -15,8 +15,9 @@ use gpui::{
 use crate::diff_view::{DiffEvent, DiffSource, DiffView};
 use crate::issue_graph_view::{
     EpicPrompt, EpicPromptEvent, EpicReader, EpicTarget, GithubEpicReader, IssueGraphEvent,
-    IssueGraphView, IssueTaskDetails, NewLocalChildIssue, NewLocalEpic, OpenEpic, OpenEpicPrompt,
-    OpenLocalEpic, OpenLocalIssues, OpenRepositoryIssues, prompt_overlay,
+    IssueGraphView, IssueTaskDetails, IssueTaskStates, NewLocalChildIssue, NewLocalEpic,
+    OpenAllLocalIssues, OpenEpic, OpenEpicPrompt, OpenLocalEpic, OpenLocalIssues,
+    OpenRepositoryIssues, prompt_overlay,
 };
 use crate::progress_board::{BoardEvent, ProgressBoard};
 use crate::review::{self, Readiness, ReviewSent};
@@ -25,6 +26,8 @@ use crate::{BentermWindow, TerminalView, sidebar};
 use benterm_layout::{PaneId, WorkspaceId};
 use benterm_task::IssueSource;
 use benterm_terminal::WriteError;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 actions!(
@@ -41,7 +44,7 @@ actions!(
 );
 
 /// The height of the bar, as the tab bar's.
-const BAR_HEIGHT: f32 = 32.;
+pub(crate) const BAR_HEIGHT: f32 = 32.;
 /// The room at the right end of the bar for the switch of the views,
 /// which the tab bar leaves free.
 pub(crate) const VIEW_SWITCH_WIDTH: f32 = 330.;
@@ -286,6 +289,28 @@ impl BentermWindow {
         }
     }
 
+    /// Replaces the reader of the issues of GitHub that local issues are
+    /// linked to (for tests).
+    pub fn set_github_issue_reader(
+        &mut self,
+        reader: std::sync::Arc<dyn crate::github_links::LinkedIssueReader>,
+        cx: &mut Context<Self>,
+    ) {
+        self.linked_reader = Some(reader.clone());
+        if let Some(open) = &self.issues {
+            open.view
+                .update(cx, |view, _| view.set_linked_reader(reader));
+        }
+    }
+
+    /// The reader of the linked issues of GitHub: the one a test has
+    /// set, or `gh` on the panes' `PATH`.
+    fn linked_reader(&self) -> std::sync::Arc<dyn crate::github_links::LinkedIssueReader> {
+        self.linked_reader
+            .clone()
+            .unwrap_or_else(|| std::sync::Arc::new(self.github(self.shells.as_ref())))
+    }
+
     fn focused_working_directory(&self, cx: &App) -> std::path::PathBuf {
         self.focused_terminal(cx)
             .and_then(|t| t.read(cx).working_directory())
@@ -355,6 +380,56 @@ impl BentermWindow {
         );
     }
 
+    /// Opens the local issues of the repositories of `[auto_issues]` and
+    /// of the open workspaces together on the Issues tab.
+    pub fn open_all_local_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (listed, workspaces) = self.local_issue_folders(cx);
+        self.open_issues_target(
+            EpicTarget::LocalRepositories { listed, workspaces },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// The folders the local issues of several repositories are read
+    /// from: those of `[auto_issues]`, and where each workspace is.
+    pub(crate) fn local_issue_folders(
+        &self,
+        cx: &App,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let listed = self.settings.auto_issues().repositories.iter();
+        let listed = listed
+            .filter_map(|repository| repository.folder(home.as_deref()))
+            .collect();
+        (listed, self.workspace_directories(cx))
+    }
+
+    /// Where each workspace is: the repository of its task, or the
+    /// directory of the focused pane of its selected tab.
+    fn workspace_directories(&self, cx: &App) -> Vec<std::path::PathBuf> {
+        self.workspaces
+            .iter()
+            .filter_map(|workspace| self.workspace_directory(workspace.id(), cx))
+            .collect()
+    }
+
+    /// Where the workspace `id` is: the repository of its task, or the
+    /// directory of the focused pane of its selected tab.
+    pub(crate) fn workspace_directory(
+        &self,
+        id: WorkspaceId,
+        cx: &App,
+    ) -> Option<std::path::PathBuf> {
+        if let Some(task) = self.task_of_workspace(id) {
+            return Some(task.repository.clone());
+        }
+        let workspace = self.workspaces.get(id)?;
+        let grid = workspace.content().tabs.read(cx).selected_grid().read(cx);
+        grid.terminal(grid.focused())?.read(cx).working_directory()
+    }
+
     /// Points the Issues tab at `target`, read from the local issues
     /// file when `local` and from GitHub otherwise, and shows the tab.
     fn open_issues_target(
@@ -366,7 +441,9 @@ impl BentermWindow {
     ) {
         let view = self.issues_view_made(window, cx);
         let github = self.github_reader();
+        let linked = self.linked_reader();
         view.update(cx, |view, cx| {
+            view.set_linked_reader(linked);
             // The file's reader is kept, with what it has read. The one
             // of GitHub is made again, for the `PATH` the panes have now.
             if local {
@@ -638,6 +715,12 @@ impl BentermWindow {
             IssueGraphEvent::NewTask(values) => {
                 this.open_issue_task_form(values.clone(), window, cx)
             }
+            IssueGraphEvent::HandFailures(workspace, repository, number) => {
+                if let Some(task) = this.task_of_workspace(*workspace).map(|task| task.id) {
+                    let pull_request = Some((repository.clone(), *number));
+                    this.hand_failures(task, pull_request, window, cx);
+                }
+            }
             IssueGraphEvent::ShowTask(workspace, diff) => {
                 this.select_workspace(*workspace, window, cx);
                 let view = if *diff {
@@ -669,27 +752,45 @@ impl BentermWindow {
             IssueSource::Github
         };
         let tasks = self.tasks().into_iter().map(|row| row.task).collect();
-        let states = self.issue_agent_states(source, |path| matching.contains(path), cx);
         let repositories = self.open_task_repositories();
-        let details = self
-            .tasks()
-            .into_iter()
-            .filter_map(|row| {
-                let workspace = row.workspace?;
-                if row.task.closed.is_some() || !matching.contains(&row.task.repository) {
-                    return None;
-                }
-                let issue = benterm_task::issue_of_task(&row.task, source)?;
-                Some((
-                    issue,
-                    IssueTaskDetails {
-                        workspace,
-                        branch: row.task.branch,
-                        agents: self.workspace_agent_statuses(workspace, cx),
-                    },
-                ))
-            })
-            .collect();
+        let details = |matching: &BTreeSet<PathBuf>| {
+            self.tasks()
+                .into_iter()
+                .filter_map(|row| {
+                    let workspace = row.workspace?;
+                    if row.task.closed.is_some() || !matching.contains(&row.task.repository) {
+                        return None;
+                    }
+                    let issue = benterm_task::issue_of_task(&row.task, source)?;
+                    Some((
+                        issue,
+                        IssueTaskDetails {
+                            workspace,
+                            branch: row.task.branch,
+                            agents: self.workspace_agent_statuses(workspace, cx),
+                        },
+                    ))
+                })
+                .collect()
+        };
+        if let Some(together) = open.view.read(cx).matching_together() {
+            let states = together
+                .iter()
+                .map(|(root, matching)| {
+                    let agents = self.issue_agent_states(source, |p| matching.contains(p), cx);
+                    let details = details(matching);
+                    (root.clone(), IssueTaskStates { agents, details })
+                })
+                .collect();
+            open.view.update(cx, |issues, cx| {
+                issues.set_task_repositories(repositories, cx);
+                issues.set_task_states_together(states, cx);
+                issues.set_tasks(tasks, cx);
+            });
+            return;
+        }
+        let states = self.issue_agent_states(source, |path| matching.contains(path), cx);
+        let details = details(matching);
         open.view.update(cx, |issues, cx| {
             issues.set_task_repositories(repositories, cx);
             issues.set_agent_states(states, cx);
@@ -851,6 +952,8 @@ impl BentermWindow {
                 }
             }
             BoardEvent::RemoveWorktree(task) => this.ask_to_remove_worktree(*task, window, cx),
+            BoardEvent::CleanUpWorktrees => this.clean_up_all_worktrees(cx),
+            BoardEvent::HandFailures(task) => this.hand_failures(*task, None, window, cx),
             BoardEvent::Refresh => this.sync_graph(cx),
             BoardEvent::OpenIssue(repository, number) => {
                 this.open_local_issue_in(repository.clone(), *number, window, cx)
@@ -896,6 +999,9 @@ impl BentermWindow {
             }))
             .on_action(cx.listener(|this, _: &OpenLocalIssues, window, cx| {
                 this.open_local_issues(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenAllLocalIssues, window, cx| {
+                this.open_all_local_issues(window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenRepositoryIssues, window, cx| {
                 this.open_repository_issues(window, cx)
@@ -1093,11 +1199,28 @@ impl BentermWindow {
                 self.tabs().clone().into_any_element()
             }
         };
+        let shelf_space = self.shelf_space();
         if shown_is_tabs {
-            self.tabs()
-                .clone()
-                .update(cx, |tabs, cx| tabs.set_leading_inset(leading_inset, cx));
+            self.tabs().clone().update(cx, |tabs, cx| {
+                tabs.set_leading_inset(leading_inset, cx);
+                tabs.set_shelf_space(shelf_space, cx);
+            });
         }
+        // Over the space the tabs, or the bar of another view, leave
+        // under their bar.
+        let (shelf, floating) = match self.crew_shelf(window, cx) {
+            Some((shelf, floating)) => (Some(shelf), floating),
+            None => (None, None),
+        };
+        let shelf = shelf.map(|shelf| {
+            div()
+                .absolute()
+                .top(px(BAR_HEIGHT))
+                .left_0()
+                .right_0()
+                .h(px(shelf_space))
+                .child(shelf)
+        });
         // The terminals have their tabs in the bar; another view has its
         // name there.
         let tabs_shown = shown_is_tabs;
@@ -1138,6 +1261,9 @@ impl BentermWindow {
                     .overflow_hidden()
                     .when(!tabs_shown, |area| {
                         area.child(self.view_bar(leading_inset, cx))
+                            .when(shelf_space > 0., |area| {
+                                area.child(div().flex_none().h(px(shelf_space)))
+                            })
                     })
                     // Before what is shown, as the bar of the views was: GPUI
                     // looks the keys of the commands up in the contexts of what
@@ -1145,8 +1271,11 @@ impl BentermWindow {
                     // is drawn over the end of the bar the switch is at.
                     .child(self.view_switch(tabs_shown, cx))
                     .child(div().relative().flex_1().min_h_0().child(shown))
+                    .children(shelf)
                     // The peek covers the bar too: its own bar takes its place.
-                    .children(self.peek_overlay(leading_inset, window, cx)),
+                    .children(self.peek_overlay(leading_inset, window, cx))
+                    // The bubble and the list of the shelf open over the peek.
+                    .children(floating),
             )
             // Below the pane area, where it leaves the top row to the
             // traffic lights and the tabs.

@@ -35,8 +35,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use benterm_agent::{AgentState, PlanStatus, WaitReason};
+use benterm_characters::session_mark::{SessionMark, SessionMarks, Shape};
 use benterm_ipc::ReportStatus;
-use benterm_layout::PaneId;
+use benterm_layout::{PaneId, SidebarSection};
 use benterm_terminal::WriteError;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -117,8 +118,17 @@ const ALLOW_HINT: &str = "中身はターミナルで確かめてください";
 pub(crate) const STATE_MARK: f32 = 12.;
 /// The side of the icon that says the kind of an agent.
 const ICON: f32 = 16.;
+/// The side of the mark of a session, which is in the place of the
+/// icon of its kind when the settings ask for it.
+const SESSION_MARK: f32 = 18.;
+/// How strong the color of a session's mark is on the square behind
+/// its shape.
+const SESSION_MARK_TINT: f32 = 0.24;
 /// The side of the button that opens a peek.
 const PEEK_BUTTON: f32 = 20.;
+/// The height of a compact row, which is never less than a press
+/// needs.
+const COMPACT_ROW: f32 = 26.;
 /// The space between the parts of a row's top line, and between its
 /// buttons.
 const GAP: f32 = 6.;
@@ -155,6 +165,9 @@ pub(crate) struct Sessions {
     /// user is at the list. Read in a frame, which cannot change the
     /// window, hence the cell.
     shown: RefCell<Vec<PaneId>>,
+    /// The slots of the marks of the agents, by their terminals, which
+    /// the session file keeps.
+    pub(crate) marks: SessionMarks<PaneId>,
 }
 
 struct Reply {
@@ -455,6 +468,8 @@ impl BentermWindow {
         cx: &mut Context<Self>,
     ) {
         self.sessions.answered.remove(&pane);
+        // A bubble of the shelf asked of a question that may be over.
+        self.shelf.forget(pane);
         if self.sessions.opened == Some(pane) {
             self.sessions.opened = None;
         }
@@ -523,6 +538,8 @@ impl BentermWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The field is in the list, which opens for it.
+        self.sidebar.sections.set(SidebarSection::Sessions, false);
         if self.sessions.replies.contains_key(&pane) {
             self.sessions.opened = Some(pane);
         }
@@ -796,6 +813,34 @@ impl BentermWindow {
         }
     }
 
+    /// The marks of the sessions of `rows`. A session takes a mark the
+    /// first time it is drawn, in the order the terminals were made, and
+    /// keeps it while its terminal runs.
+    pub(crate) fn session_marks(
+        &mut self,
+        rows: &[SessionRow],
+        cx: &App,
+    ) -> HashMap<PaneId, SessionMark> {
+        let live: HashSet<PaneId> = self
+            .panes(cx)
+            .into_iter()
+            .map(|(pane, _)| pane)
+            .chain(self.agents.terminals_behind().iter().map(|(pane, _)| *pane))
+            .collect();
+        self.sessions.marks.retain(|pane| live.contains(pane));
+        let mut sessions: Vec<(PaneId, Shape)> = rows
+            .iter()
+            .map(|row| (row.pane, Shape::of_agent(row.agent)))
+            .collect();
+        sessions.sort_by_key(|(pane, _)| *pane);
+        let marks = self.sessions.marks.assign(&sessions);
+        sessions
+            .into_iter()
+            .map(|(pane, _)| pane)
+            .zip(marks)
+            .collect()
+    }
+
     /// The lower part of the sidebar: a heading with the number of
     /// agents, and a row for each. Also returns whether there is a row,
     /// which decides how the sidebar shares its height.
@@ -806,7 +851,17 @@ impl BentermWindow {
     ) -> (AnyElement, bool) {
         let rows = self.session_rows(cx);
         self.sync_replies(&rows, window, cx);
+        let folded = self.section_folded(SidebarSection::Sessions);
+        let count = rows.len();
+        // A folded list is its heading, and the workspaces have the rest.
+        let rows = if folded { Vec::new() } else { rows };
+        let marks = if self.settings.session_icons() {
+            self.session_marks(&rows, cx)
+        } else {
+            HashMap::new()
+        };
         let any = !rows.is_empty();
+        let title = self.section_title(SidebarSection::Sessions, "SESSIONS", cx);
         let theme = &self.settings.theme().sidebar;
         let header = div()
             .flex()
@@ -818,30 +873,37 @@ impl BentermWindow {
             .px(px(PADDING))
             .text_size(px(crate::theme::small_text(theme.font_size)))
             .text_color(hsla(theme.section_header_text))
-            .child("SESSIONS")
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(GAP))
-                    .child(
-                        div()
-                            .id("session-order")
-                            .debug_selector(|| "session-order".into())
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(hsla(theme.item_text)))
-                            .child(match self.sessions.order {
-                                SessionOrder::Panes => "By pane",
-                                SessionOrder::Attention => "By attention",
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_session_order(cx))),
-                    )
-                    .child(rows.len().to_string()),
-            );
+            .child(title)
+            .when(!folded, |header| {
+                header.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(GAP))
+                        .child(
+                            div()
+                                .id("session-order")
+                                .debug_selector(|| "session-order".into())
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(hsla(theme.item_text)))
+                                .child(match self.sessions.order {
+                                    SessionOrder::Panes => "By pane",
+                                    SessionOrder::Attention => "By attention",
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_session_order(cx)),
+                                ),
+                        )
+                        .child(count.to_string()),
+                )
+            });
         let rows = rows
             .iter()
             .enumerate()
-            .map(|(position, row)| self.session_row(position, row, cx))
+            .map(|(position, row)| {
+                self.session_row(position, row, marks.get(&row.pane).copied(), cx)
+            })
             .collect::<Vec<_>>();
         let list = div()
             .flex()
@@ -858,7 +920,7 @@ impl BentermWindow {
                 theme.background_alpha,
             ))
             .child(header)
-            .when(!any, |list| {
+            .when(!any && !folded, |list| {
                 list.child(
                     div()
                         .debug_selector(|| "session-list-empty".into())
@@ -869,24 +931,26 @@ impl BentermWindow {
                         .child("エージェントを起動すると、その状態がここに並びます。"),
                 )
             })
-            .child(
-                div()
-                    .id("session-list")
-                    .debug_selector(|| "session-list".into())
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.sessions.hovered = *hovered;
-                        cx.notify();
-                    }))
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(6.))
-                    .pb(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .when(!folded, |list| {
+                list.child(
+                    div()
+                        .id("session-list")
+                        .debug_selector(|| "session-list".into())
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.sessions.hovered = *hovered;
+                            cx.notify();
+                        }))
+                        .flex_1()
+                        .min_h_0()
+                        .px(px(6.))
+                        .pb(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+            })
             .into_any_element();
         (list, any)
     }
@@ -895,7 +959,13 @@ impl BentermWindow {
     /// of the agent and where it is on the top line, the state and the
     /// agent's name or directory under it, and under that the field and
     /// the buttons the row has.
-    fn session_row(&self, position: usize, row: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
+    fn session_row(
+        &self,
+        position: usize,
+        row: &SessionRow,
+        mark: Option<SessionMark>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.settings.theme().sidebar;
         let tooltip_theme = self.settings.theme().menu.clone();
         let pane = row.pane;
@@ -907,20 +977,47 @@ impl BentermWindow {
             .flex_none()
             .child(crate::icons::state(work, hsla(state_color), STATE_MARK));
         // The kind is an icon, which leaves the line to what tells the
-        // agent from the others of its kind.
-        let kind = div()
-            .id(("session-icon", pane.get()))
-            .debug_selector(move || format!("session-icon-{position}"))
-            .flex_none()
-            .tooltip(crate::tooltip::Tooltip::text(
-                row.kind(),
-                tooltip_theme.clone(),
-            ))
-            .child(crate::icons::agent(
-                row.icon(),
-                hsla(theme.section_header_text),
-                ICON,
-            ));
+        // agent from the others of its kind. The mark of the session
+        // tells the kind by its shape, and the session by its color and
+        // its pattern.
+        let kind = match mark {
+            Some(mark) => {
+                let color = theme.workspace_colors[mark.color % theme.workspace_colors.len()];
+                let name = mark.name();
+                div()
+                    .id(("session-mark", pane.get()))
+                    .debug_selector(move || format!("session-mark-frame-{position}"))
+                    .flex_none()
+                    .tooltip(crate::tooltip::Tooltip::text(
+                        row.kind(),
+                        tooltip_theme.clone(),
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("session-mark-{position}:{name}"))
+                            .child(crate::icons::session_mark(
+                                mark,
+                                hsla(color),
+                                crate::design::with_alpha(color, SESSION_MARK_TINT),
+                                hsla(theme.background),
+                                SESSION_MARK,
+                            )),
+                    )
+            }
+            None => div()
+                .id(("session-icon", pane.get()))
+                .debug_selector(move || format!("session-icon-{position}"))
+                .flex_none()
+                .tooltip(crate::tooltip::Tooltip::text(
+                    row.kind(),
+                    tooltip_theme.clone(),
+                ))
+                .child(crate::icons::agent(
+                    row.icon(),
+                    hsla(theme.section_header_text),
+                    ICON,
+                )),
+        };
         let title = div()
             .debug_selector(move || format!("session-title-{position}"))
             .min_w_0()
@@ -930,9 +1027,10 @@ impl BentermWindow {
             .child(row.title());
         // Where the agent is: its workspace, or behind the window.
         let place = match row.place {
-            SessionPlace::Pane { workspace, .. } => {
-                div().truncate().child(self.drawn_label(workspace, cx))
-            }
+            SessionPlace::Pane { workspace, .. } => div()
+                .debug_selector(move || format!("session-place-{position}"))
+                .truncate()
+                .child(self.drawn_label(workspace, cx)),
             SessionPlace::Background => div()
                 .debug_selector(move || format!("session-background-{position}"))
                 .flex_none()
@@ -953,6 +1051,31 @@ impl BentermWindow {
                 .rounded_full()
                 .bg(hsla(theme.attention))
         });
+        let is_error = matches!(row.state, SessionState::Error);
+        // A compact row is one line: the state, the name and where the
+        // agent is. The row the cursor is at, or whose field was chosen,
+        // has all of a row, for its field and its buttons.
+        if self.settings.compact_session_rows()
+            && !self.sidebar.at_session(pane)
+            && !self.reply_chosen(pane)
+        {
+            let top = div()
+                .flex()
+                .items_center()
+                .gap(px(GAP))
+                .min_h(px(COMPACT_ROW - 8.))
+                .child(state)
+                .when(mark.is_some(), |top| top.child(kind))
+                .child(title)
+                .children(mark)
+                .child(div().flex_1())
+                .child(place);
+            return self
+                .session_card(position, row, is_waiting, is_error, cx)
+                .py(px(4.))
+                .child(top)
+                .into_any_element();
+        }
         // An agent at work whose screen and files have not changed for
         // longer than the threshold. Its state stays what it is.
         let stalled = row.stalled.then(|| {
@@ -1011,6 +1134,7 @@ impl BentermWindow {
         // the agent is at the end of the line. The status is here and not
         // by the name, which would leave the name little room.
         let says = div()
+            .debug_selector(move || format!("session-says-{position}"))
             .flex()
             .items_center()
             .gap(px(GAP))
@@ -1110,8 +1234,35 @@ impl BentermWindow {
             .progress
             .map(|percent| self.session_progress(position, percent));
         let parts = self.session_parts(position, row);
+        self.session_card(position, row, is_waiting, is_error, cx)
+            .py(px(8.))
+            .child(top)
+            .child(says)
+            .children(progress)
+            .children(msg)
+            .children(allow_hint)
+            .children(report_line)
+            .children(reply)
+            .children(buttons)
+            .children(plan)
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// The box of a row, full or compact: its frame and its colors, by
+    /// the state, which a compact row keeps so that an agent that waits
+    /// or failed is seen, and what a press on it does.
+    fn session_card(
+        &self,
+        position: usize,
+        row: &SessionRow,
+        is_waiting: bool,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.settings.theme().sidebar;
+        let pane = row.pane;
         let indent = INDENT * row.depth.min(MAX_INDENT_STEPS) as f32;
-        let is_error = matches!(row.state, SessionState::Error);
         let is_idle = matches!(row.state, SessionState::Idle);
         let card_border = if is_waiting {
             crate::design::with_alpha(theme.session_waiting, 0.35)
@@ -1135,7 +1286,6 @@ impl BentermWindow {
             .flex()
             .flex_col()
             .ml(px(indent))
-            .py(px(8.))
             .px(px(PADDING - 3.))
             .rounded(px(crate::theme::RADIUS_CARD))
             .border_1()
@@ -1155,16 +1305,6 @@ impl BentermWindow {
             .when(self.sidebar.at_session(pane), |row| {
                 row.bg(hsla(theme.item_hover_background))
             })
-            .child(top)
-            .child(says)
-            .children(progress)
-            .children(msg)
-            .children(allow_hint)
-            .children(report_line)
-            .children(reply)
-            .children(buttons)
-            .children(plan)
-            .children(parts)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.select_session(pane, window, cx)),
@@ -1176,7 +1316,6 @@ impl BentermWindow {
                     this.open_context_menu(target, event.position, window, cx);
                 }),
             )
-            .into_any_element()
     }
 
     /// The line under a row that asks the first question of the

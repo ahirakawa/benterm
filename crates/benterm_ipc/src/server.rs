@@ -29,13 +29,14 @@ use serde::Serialize;
 
 use crate::auth::PermissionTable;
 use crate::protocol::{
-    AgentHistory, AgentList, AgentShown, AgentSpawned, AgentsWaited, ApiError, CloseTask,
-    CreateTask, CreateWorkspace, ErrorCode, Event, KeyList, KillAgent, ListAgents, ListKeys,
-    ListPanes, ListTasks, OpenBrowser, PaneAgentState, PaneCreated, PaneId, PaneList, PaneOutput,
-    ReadAgent, ReadAgentHistory, ReadAgentState, ReadOutput, ReportAccepted, ReportChecked,
-    ReportHook, ReportToParent, Request, RequestFrame, SendKeys, SendText, SendToAgent,
-    ServerMessage, ShowAgent, SpawnAgent, SplitPane, SubscribeAgentState, TaskClosed, TaskCreated,
-    TaskList, WaitForAgents, WorkspaceCreated,
+    AgentHistory, AgentList, AgentShown, AgentSpawned, AgentsWaited, AnswerBot, AnswerTaken,
+    ApiError, AskTaken, AskUser, CloseTask, ConsultBot, ConsultTaken, CreateTask, CreateWorkspace,
+    ErrorCode, Event, KeyList, KillAgent, ListAgents, ListKeys, ListPanes, ListTasks, OpenBrowser,
+    PaneAgentState, PaneCreated, PaneId, PaneList, PaneOutput, ReadAgent, ReadAgentHistory,
+    ReadAgentState, ReadOutput, ReportAccepted, ReportChecked, ReportHook, ReportToParent, Request,
+    RequestFrame, SendKeys, SendText, SendToAgent, ServerMessage, ShowAgent, SpawnAgent, SplitPane,
+    SubscribeAgentState, TaskClosed, TaskCreated, TaskList, WaitForAgents, WorkForBot, WorkTaken,
+    WorkspaceCreated,
 };
 
 /// Default maximum number of queued responses, events and outstanding replies
@@ -98,6 +99,8 @@ pub trait App: Send + Sync + 'static {
     fn list_tasks(&self, request: ListTasks, reply: Reply<TaskList>);
     fn close_task(&self, request: CloseTask, reply: Reply<TaskClosed>);
     fn list_keys(&self, request: ListKeys, reply: Reply<KeyList>);
+    fn add_issue(&self, request: crate::AddIssue, reply: Reply<crate::IssueAdded>);
+    fn list_issues(&self, request: crate::ListIssues, reply: Reply<crate::IssueList>);
     fn read_agent_state(&self, request: ReadAgentState, reply: Reply<PaneAgentState>);
     fn read_agent_history(&self, request: ReadAgentHistory, reply: Reply<AgentHistory>);
     /// `events` sends to the connection that asked. To keep the events
@@ -127,6 +130,10 @@ pub trait App: Send + Sync + 'static {
         connection: ConnectionId,
     ) -> bool;
     fn report_to_parent(&self, request: ReportToParent, reply: Reply<ReportAccepted>);
+    fn ask_user(&self, request: AskUser, reply: Reply<AskTaken>);
+    fn work_for_bot(&self, request: WorkForBot, reply: Reply<WorkTaken>);
+    fn consult_bot(&self, request: ConsultBot, reply: Reply<ConsultTaken>);
+    fn answer_bot(&self, request: AnswerBot, reply: Reply<AnswerTaken>);
     /// A connection the app kept a wait of has stopped sending: its client
     /// is gone, or was disconnected. Called once, on the connection's
     /// reader thread, after every wait of the connection was handed over,
@@ -1041,6 +1048,18 @@ fn handle_line(
                 Request::ReportToParent(request) => {
                     app.report_to_parent(request, connection.open_reply(id, deadline));
                 }
+                Request::AskUser(request) => {
+                    app.ask_user(request, connection.open_reply(id, deadline));
+                }
+                Request::WorkForBot(request) => {
+                    app.work_for_bot(request, connection.open_reply(id, deadline));
+                }
+                Request::ConsultBot(request) => {
+                    app.consult_bot(request, connection.open_reply(id, deadline));
+                }
+                Request::AnswerBot(request) => {
+                    app.answer_bot(request, connection.open_reply(id, deadline));
+                }
                 Request::ListPanes(request) => {
                     app.list_panes(request, connection.open_reply(id, deadline));
                 }
@@ -1055,6 +1074,12 @@ fn handle_line(
                 }
                 Request::ListKeys(request) => {
                     app.list_keys(request, connection.open_reply(id, deadline));
+                }
+                Request::AddIssue(request) => {
+                    app.add_issue(request, connection.open_reply(id, deadline));
+                }
+                Request::ListIssues(request) => {
+                    app.list_issues(request, connection.open_reply(id, deadline));
                 }
             }
         }
@@ -1190,6 +1215,14 @@ mod tests {
             self.record("keys.list");
             reply.ok(KeyList::default());
         }
+        fn add_issue(&self, _: crate::AddIssue, reply: Reply<crate::IssueAdded>) {
+            self.record("issue.add");
+            reply.err(ApiError::new(ErrorCode::Failed, "unused"));
+        }
+        fn list_issues(&self, _: crate::ListIssues, reply: Reply<crate::IssueList>) {
+            self.record("issue.list");
+            reply.ok(crate::IssueList::default());
+        }
         fn read_agent_state(&self, req: ReadAgentState, reply: Reply<PaneAgentState>) {
             self.record("pane.agent_state");
             reply.ok(PaneAgentState {
@@ -1256,8 +1289,27 @@ mod tests {
         fn report_to_parent(&self, _: ReportToParent, reply: Reply<ReportAccepted>) {
             self.record("agent.report");
             reply.ok(ReportAccepted {
-                parent: PaneId::new(1),
+                parent: Some(PaneId::new(1)),
             });
+        }
+        fn ask_user(&self, _: AskUser, reply: Reply<AskTaken>) {
+            self.record("bot.ask");
+            reply.ok(AskTaken { id: 1 });
+        }
+        fn work_for_bot(&self, _: WorkForBot, reply: Reply<WorkTaken>) {
+            self.record("bot.work");
+            reply.ok(WorkTaken {
+                id: 1,
+                state: "approval".into(),
+            });
+        }
+        fn consult_bot(&self, _: ConsultBot, reply: Reply<ConsultTaken>) {
+            self.record("bot.consult");
+            reply.ok(ConsultTaken { id: 1 });
+        }
+        fn answer_bot(&self, _: AnswerBot, reply: Reply<AnswerTaken>) {
+            self.record("bot.answer");
+            reply.ok(AnswerTaken {});
         }
         fn hung_up(&self, _: ConnectionId) {}
     }

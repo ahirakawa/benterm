@@ -7,12 +7,13 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use benterm_core::ProgressKind;
 use benterm_layout::titlebar::nearest_tab;
 use benterm_layout::{PaneId, PanePlace, TabError, TabId, TabList};
-use benterm_terminal::Notification;
+use benterm_terminal::{FinishedCommand, Notification};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, App, AppContext, Context, Entity, EntityId, EventEmitter, InteractiveElement,
@@ -22,7 +23,9 @@ use gpui::{
 
 use crate::APP_NAME;
 use crate::name_editor::{NameEditor, NameEditorEvent};
-use crate::pane_grid::{FirstPane, PaneGrid, PaneGridEvent, RestoredPanes, SpawnTerminal};
+use crate::pane_grid::{
+    FirstPane, PaneGrid, PaneGridEvent, RestoredPanes, SpawnTerminal, spawn_in,
+};
 use crate::tab_panes::PaneListHover;
 use crate::terminal_view::hsla;
 use crate::theme::{ProgramColors, TabTheme, Theme};
@@ -53,6 +56,21 @@ actions!(
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = tab, no_json)]
 pub struct GotoTab(pub usize);
+
+actions!(
+    pane,
+    [
+        /// Moves the focused pane to a new tab of its own, right of the
+        /// selected one.
+        MoveToTabOfItsOwn,
+    ]
+);
+
+/// Moves the focused pane to the tab with this id, of the same workspace,
+/// beside the focused pane there.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = pane, no_json)]
+pub struct MoveToTab(pub TabId);
 
 /// The key context of the group, which its bindings are limited to.
 const KEY_CONTEXT: &str = "TabGroup";
@@ -117,6 +135,7 @@ pub enum TabGroupEvent {
     TitleChanged,
     /// The program of a pane asked for a notification.
     Notified(PaneId, Notification),
+    CommandFinished(PaneId, FinishedCommand),
     Emptied,
     /// A right click on a pane asked for its menu at this point in the
     /// window.
@@ -171,6 +190,9 @@ pub struct TabGroup {
     scroll: ScrollHandle,
     /// The space at the left of the bar for the traffic lights over it.
     leading_inset: f32,
+    /// The height left between the bar and the panes for the shelf of
+    /// the window, which draws it there.
+    shelf_space: f32,
     /// The panes of the tabs the user closed, until the window takes them.
     closed: Vec<(TabId, Entity<PaneGrid>)>,
     /// Where the mouse is over the tabs, and which tab shows the list of
@@ -249,6 +271,7 @@ impl TabGroup {
             theme,
             scroll: ScrollHandle::new(),
             leading_inset: 0.,
+            shelf_space: 0.,
             closed: Vec::new(),
             pane_hover: PaneListHover::default(),
             hidden: Rc::default(),
@@ -305,6 +328,7 @@ impl TabGroup {
             theme,
             scroll: ScrollHandle::new(),
             leading_inset: 0.,
+            shelf_space: 0.,
             closed: Vec::new(),
             pane_hover: PaneListHover::default(),
             hidden: Rc::default(),
@@ -514,6 +538,34 @@ impl TabGroup {
         self.show_selected(true, window, cx);
     }
 
+    /// Opens a tab right of the selected one with a new shell in
+    /// `directory`, which `command` is typed into first, and selects it.
+    pub(crate) fn new_tab_typing(
+        &mut self,
+        directory: &Path,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let size = crate::pane_area::terminal_size(window, &self.theme, cx).unwrap_or_default();
+        let (spawn, theme) = (&self.spawn, &self.theme.terminal);
+        let first = FirstPane::start_with(|pane| {
+            let mut started = spawn_in(spawn, pane, theme, Some(directory), size)?;
+            started.type_first(command);
+            Ok(started)
+        });
+        let first = match first {
+            Ok(first) => first,
+            Err(error) => {
+                eprintln!("benterm: could not start a terminal for the new tab: {error}");
+                return;
+            }
+        };
+        let tab = Self::new_tab_with(first, self.spawn.clone(), self.theme.clone(), window, cx);
+        self.tabs.open(tab);
+        self.show_selected(true, window, cx);
+    }
+
     /// Opens a tab right of the selected one for a terminal that has been
     /// running behind the window. With `select` the tab is shown and gets
     /// the keyboard; without, the selection and the keyboard stay where
@@ -554,6 +606,105 @@ impl TabGroup {
         self.tabs = TabList::new(Self::tab_with(grid, window, cx));
         self.renaming = None;
         self.show_selected(true, window, cx);
+    }
+
+    /// The focused pane of the selected tab, if it may be moved to
+    /// another tab: while it has the keyboard, and is not drawn by the
+    /// peek, and unless a bot runs in it.
+    pub(crate) fn movable_pane(&self, window: &Window, cx: &App) -> Option<PaneId> {
+        let grid = self.selected_grid().read(cx);
+        let pane = grid.focused();
+        let bot = grid.terminal(pane).is_some_and(|view| view.read(cx).bot);
+        (grid.pane_has_focus(pane, window, cx) && !grid.is_hidden(pane) && !bot).then_some(pane)
+    }
+
+    /// The commands that move the focused pane, with their names, if it
+    /// may be moved: to a new tab, unless the pane is alone in its tab,
+    /// and to each other tab.
+    pub(crate) fn move_commands(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<(String, Box<dyn Action>)> {
+        if self.movable_pane(window, cx).is_none() {
+            return Vec::new();
+        }
+        let selected = self.tabs.selected();
+        let mut commands: Vec<(String, Box<dyn Action>)> = Vec::new();
+        if self.selected_grid().read(cx).panes().len() > 1 {
+            let name = crate::command_match::command_name(MoveToTabOfItsOwn.name());
+            commands.push((name, Box::new(MoveToTabOfItsOwn)));
+        }
+        for id in self.tabs.ids().into_iter().filter(|id| *id != selected) {
+            let name = format!("Pane: Move To Tab: {}", self.label(id, cx));
+            commands.push((name, Box::new(MoveToTab(id))));
+        }
+        commands
+    }
+
+    /// Moves the focused pane of the selected tab to the tab `to`, or to a
+    /// new tab right of the selected one without it, and selects that tab
+    /// with the keyboard in the pane. The pane keeps its id and what runs
+    /// in it, and splits the focused pane of the tab it goes to. A tab
+    /// left without panes closes. A pane alone in its tab stays where it
+    /// is rather than going to a new tab, and a tab too small for another
+    /// pane does not take it.
+    pub(crate) fn move_focused_pane(
+        &mut self,
+        to: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.movable_pane(window, cx) else {
+            return;
+        };
+        let from = self.tabs.selected();
+        let source = self.selected_grid().clone();
+        let (content, marked, alone) = {
+            let grid = source.read(cx);
+            (
+                grid.content(pane),
+                grid.needs_attention(pane),
+                grid.panes().len() == 1,
+            )
+        };
+        let Some(content) = content else {
+            return;
+        };
+        let to = match to {
+            Some(to) if to == from => return,
+            Some(to) => {
+                let Some(grid) = self.grid(to).cloned() else {
+                    return;
+                };
+                let taken = grid.update(cx, |grid, cx| {
+                    grid.take_in(pane, content, marked, window, cx)
+                });
+                if taken.is_err() {
+                    return;
+                }
+                to
+            }
+            None if alone => return,
+            None => {
+                let (spawn, theme) = (self.spawn.clone(), self.theme.clone());
+                let grid = cx.new(|cx| PaneGrid::holding(pane, content, spawn, theme, window, cx));
+                if marked {
+                    let marks = HashSet::from([pane]);
+                    grid.update(cx, |grid, cx| grid.set_attention(&marks, cx));
+                }
+                self.tabs.open(Self::tab_with(grid, window, cx))
+            }
+        };
+        if alone {
+            let _ = self.close_and_tell(from, false, cx);
+            self.end_renaming_of_closed_tab();
+        } else {
+            source.update(cx, |grid, cx| grid.let_go(pane, cx));
+        }
+        if self.tabs.select(to).is_ok() {
+            self.show_selected(true, window, cx);
+        }
     }
 
     /// Closes the focused pane of the selected tab. With its last pane the
@@ -747,6 +898,14 @@ impl TabGroup {
     }
 
     /// Leaves `inset` at the left of the bar, under the traffic lights.
+    /// Leaves `space` between the bar and the panes, for the shelf.
+    pub(crate) fn set_shelf_space(&mut self, space: f32, cx: &mut Context<Self>) {
+        if self.shelf_space != space {
+            self.shelf_space = space;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn set_leading_inset(&mut self, inset: f32, cx: &mut Context<Self>) {
         if self.leading_inset != inset {
             self.leading_inset = inset;
@@ -791,6 +950,9 @@ impl TabGroup {
             PaneGridEvent::Notified(pane, notification) => {
                 cx.emit(TabGroupEvent::Notified(pane, notification));
             }
+            PaneGridEvent::CommandFinished(pane, command) => {
+                cx.emit(TabGroupEvent::CommandFinished(pane, command));
+            }
             PaneGridEvent::Emptied { keep } => self.close_tab_with(id, keep, window, cx),
             PaneGridEvent::PaneClosed(pane, place) => {
                 cx.emit(TabGroupEvent::PaneClosed {
@@ -829,13 +991,13 @@ impl TabGroup {
             let grid = tab.grid.read(cx);
             let panes = grid.panes();
             // How far the work of the tab is, as the programs in its panes
-            // told with OSC 7501: the least of the values of those at work
-            // that told one, as the tab's work is over when the last of
-            // them is.
-            let progress = panes
-                .iter()
-                .filter_map(|pane| grid.terminal(*pane)?.read(cx).agent_progress())
-                .min();
+            // told with OSC 7501 or OSC 9;4: an error first, then the
+            // least of the values, as the tab's work is over when the last
+            // of them is.
+            let progress = benterm_core::tab_progress(panes.iter().map(|pane| {
+                grid.terminal(*pane)
+                    .and_then(|terminal| terminal.read(cx).tab_progress())
+            }));
             let panes = panes.len();
             let attention = tab.grid.read(cx).has_attention();
             // The icon of the pane the tab's keys go to.
@@ -926,17 +1088,33 @@ impl TabGroup {
                             .child(label),
                     ),
                 })
-                .when_some(progress, |tab, percent| {
+                .when_some(progress, |tab, progress| {
+                    let error = progress.kind == ProgressKind::Error;
+                    let shown = match progress.percent {
+                        Some(percent) => div()
+                            .debug_selector(move || format!("tab-progress-{position}-{percent}"))
+                            .child(format!("{percent}%")),
+                        // At work without a percent.
+                        None => div()
+                            .debug_selector(move || {
+                                format!("tab-progress-{position}-indeterminate")
+                            })
+                            .child("…"),
+                    };
                     tab.child(
                         div()
                             .debug_selector(|| format!("tab-progress-{position}"))
                             .text_size(px(crate::theme::small_text(theme.font_size)))
-                            .text_color(hsla(theme.secondary_text))
-                            .child(
-                                div()
-                                    .debug_selector(|| format!("tab-progress-{position}-{percent}"))
-                                    .child(format!("{percent}%")),
-                            ),
+                            .text_color(hsla(if error {
+                                theme.error
+                            } else {
+                                theme.secondary_text
+                            }))
+                            .child(div().child(shown).when(error, |shown| {
+                                shown.debug_selector(move || {
+                                    format!("tab-progress-error-{position}")
+                                })
+                            })),
                     )
                 })
                 .when(panes > 1, |tab| {
@@ -1136,6 +1314,12 @@ impl Render for TabGroup {
             .flex_col()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &MoveToTabOfItsOwn, window, cx| {
+                this.move_focused_pane(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, action: &MoveToTab, window, cx| {
+                this.move_focused_pane(Some(action.0), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
             .on_action(cx.listener(|this, _: &CloseOtherTabs, window, cx| {
                 this.close_other_tabs(this.selected(), window, cx)
@@ -1163,6 +1347,9 @@ impl Render for TabGroup {
                 )
             }))
             .child(self.tab_bar(cx))
+            .when(self.shelf_space > 0., |group| {
+                group.child(div().flex_none().h(px(self.shelf_space)))
+            })
             .child(div().flex_1().min_h_0().child(self.selected_grid().clone()))
     }
 }

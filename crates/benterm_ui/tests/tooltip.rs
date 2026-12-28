@@ -4,6 +4,10 @@
 #[path = "common/pages.rs"]
 mod pages;
 
+#[path = "common/old_look.rs"]
+mod old_look;
+use old_look::old_look;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::rc::Rc;
@@ -62,7 +66,17 @@ fn open_with_claude_session(
     let pty = PtyConfig::command(&script, Vec::<String>::new());
     let start: ipc::StartTerminal = Rc::new(StartedTerminal::spawn);
     let window = cx
-        .update(|cx| ipc::open_window(pty, start, None, ConfigFeed::defaults(), cx))
+        // The window of before, whose sidebar has the rows of the
+        // Sessions part with the icons and the buttons hovered.
+        .update(|cx| {
+            ipc::open_window(
+                pty,
+                start,
+                None,
+                ConfigFeed::new(benterm_config::parse(&old_look("")).unwrap()),
+                cx,
+            )
+        })
         .unwrap();
     let mut vcx = VisualTestContext::from_window(window.into(), cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
